@@ -35,3 +35,9 @@ for (const block of unknown.content) if (block.type === "resource") {
   const body: string = "blob" in block.resource ? block.resource.blob : block.resource.text;
 }
 getContext().principal?.claims.email satisfies string | undefined;
+await apps.orders.tools.hold({ call: apps.orders.tools.get_order.prepare({ orderId, count: 2 }) });
+await apps.orders.tools.hold({ call: apps.checkout.tools.reorder.prepare({ orderId }) });
+// @ts-expect-error
+apps.orders.tools.get_order.prepare({ orderId: 7 });
+// @ts-expect-error
+await apps.checkout.tools.reorder({ orderId });

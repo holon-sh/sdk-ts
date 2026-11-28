@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, ownClient, ToolCallError, type ToolSession } from "holon-sh/runtime";
 import { serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
@@ -91,6 +91,18 @@ test("a session binding passes a call and its signal to the session, and a custo
   assert.deepEqual(calls, [[{ name: "get_order", arguments: { id: "s" } }, true]]);
   const validator = (schema: object) => { assert.deepEqual(schema, contract.resources[0].outputSchema); return Object.assign(() => false, { errors: ["rejected"] }); };
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
+});
+
+test("a prepared call reaches the tool it is handed to as the tool-call object", async () => {
+  const sent: unknown[] = [];
+  const session: ToolSession = {
+    callTool: async request => { sent.push(request.arguments); return { content: [] }; },
+    readResource: async () => ({ contents: [] }),
+  };
+  const contract = { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] };
+  const { orders } = bindApps({ name: "checkout", version: "1" }, { orders: contract }, { orders: { session } });
+  await orders.tools.hold({ calls: [orders.tools.get_order.prepare({ id: "o1" }), ownClient("checkout").tools.reorder.prepare({ orderId: "o2" })] });
+  assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }] }]);
 });
 
 test("a failure carries the server's text and its JSON", { timeout: 10000 }, async t => {

@@ -67,6 +67,18 @@ await apps.huggingface.tools.hub_search({ query: "llama" });
 // error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: (input: { operations: { args: string[]; cmd: "attach" | "cat" | "find" | "ls" | "search" | "stat"; }[]; }, options?: ToolCallOptions | undefined) => Promise<{ results: ({ ...; } | { ...; })[]; truncated?: boolean | undefined; truncation_reason?: "output_budget" | undefined; }>; readonly hf_whoami: ...'.
 ```
 
+### Tool calls as data
+
+`prepare` takes the tool's input and returns a `ToolCall` instead of running the tool, to pass to another app that runs it later. The app's own tools under `apps` can only be prepared.
+
+```ts
+import { apps } from "#holon-sh";
+
+const digest = apps.reports.tools.send_digest.prepare({ channel: "C1" });
+await apps.scheduler.tools.schedule({ cron: "0 17 * * 1", call: digest });
+// call: {"app": "reports", "name": "send_digest", "arguments": {"channel": "C1"}}
+```
+
 ## Events
 
 A server tells its clients what happens with [MCP Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md), a draft extension of the MCP Triggers & Events Working Group. The draft may change, and this follows it, so it lives under `ext`: `holon-sh/ext/events` on a server and `ext.events` on a client. Expect what is there to change.

@@ -5,10 +5,10 @@ import { downloads, prepare, upload } from "./ext/files.client.js";
 import { isCreateTaskResult, tasks } from "./ext/tasks.client.js";
 import { createLink, environment, extensionResult, patient, schemas, sleep, untilAborted, type Link } from "./link.js";
 import { ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, SessionClient, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, SessionClient, SubscribeOptions, Subscription, Task, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AuthProvider, CallOptions, CallMetadata, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -159,11 +159,12 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const callTool = call as RuntimeClient["callTool"];
   const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
   for (const [toolName, { output }] of definitions) if (!reserved.has(toolName)) {
-    tools[toolName] = async (input, options) => {
+    const run = async (input: Record<string, unknown>, options?: ToolCallOptions) => {
       const result = await callTool({ name: toolName, arguments: input }, options);
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       return output ? result.structuredContent : result;
     };
+    tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
   // Generated clients narrow callTool to their contract's tools and outputs, which validation upholds.
   return { callTool, tools: Object.freeze(tools) };
@@ -214,4 +215,10 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     resources[resource.uri] = Object.freeze({ read, watch });
   }
   return Object.freeze(resources);
+}
+
+const toolCall = (app: string, name: string) => (input: Record<string, unknown>): ToolCall => ({ app, name, arguments: input });
+
+export function ownClient(app: string): OwnClient<Record<string, Record<string, unknown>>> {
+  return Object.freeze({ tools: new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !reserved.has(name) ? { prepare: toolCall(app, name) } : undefined }) });
 }
