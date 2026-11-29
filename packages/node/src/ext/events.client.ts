@@ -123,7 +123,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: (s
       [Symbol.asyncIterator]: () => ({
         next: async (): Promise<IteratorResult<EventOccurrence>> => {
           while (!outgoing.length && !incoming.length && !done) await new Promise<void>(resolve => { wake = resolve; });
-          if (!outgoing.length && incoming.length) {
+          if (!outgoing.length) {
             // Reverse each batch once so each next() can pop its oldest event without shifting the rest.
             const empty = outgoing;
             outgoing = incoming.reverse();

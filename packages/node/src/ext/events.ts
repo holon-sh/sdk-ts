@@ -160,9 +160,7 @@ interface Type<A = any, D = any> extends Readonly<EventDefinition<A, D>> {
   readonly order: number;
   readonly delivery: NonNullable<EventDefinition<A, D>["delivery"]>;
   sequence: number;
-  dropped: number;
   readonly kept: Map<number, Kept>;
-  latest: Kept | undefined;
   /** Woken by each emitted event: one for each push stream. */
   readonly sinks: Set<() => void>;
   /** The subscriptions held by streams and poll leases, by id. */
@@ -256,45 +254,45 @@ export function createEvents(): Events {
   // and where it now stands. A null cursor starts where the subscription was opened, and so does one from another
   // process, which says that events were skipped. One past the events still kept starts from the oldest kept, and
   // says so too.
-  const since = (type: Type, subscription: Reader, context: ServerContext, cursor: string | null | undefined, { maxAgeMs, maxEvents: limit = Infinity, opened = type.sequence, until = type.sequence }: { maxAgeMs?: number; maxEvents?: number; opened?: number; until?: number } = {}) => {
+  const since = (type: Type, subscription: Reader, context: ServerContext, cursor: string | null, { maxAgeMs, maxEvents: limit = Infinity, opened, until = type.sequence }: { maxAgeMs?: number; maxEvents?: number; opened: number; until?: number }) => {
     const [process, text] = cursor?.split(".") ?? [];
-    const resumed = cursor != null && process === epoch && Number.isInteger(Number(text)) && Number(text) <= type.sequence;
-    const sequence = resumed ? Number(text) : opened;
-    const floor = maxAgeMs === undefined || !resumed ? undefined : Date.now() - maxAgeMs;
-    let truncated = cursor != null && !resumed || sequence < type.dropped;
+    const parsed = Number(text);
+    const resumed = process === epoch && Number.isInteger(parsed) && parsed <= type.sequence;
+    const sequence = resumed ? parsed : opened;
+    const floor = maxAgeMs === undefined || !resumed ? -Infinity : Date.now() - maxAgeMs;
+    const dropped = type.sequence - type.kept.size;
+    let truncated = cursor != null && !resumed || sequence < dropped;
     const events: EventOccurrence[] = [];
     const failures: EventError[] = [];
     let start: number | undefined;
-    let reached = until;
     let hasMore = false;
-    const first = type.kept.get(Math.max(sequence, type.dropped) + 1);
+    const first = type.kept.get(Math.max(sequence, dropped) + 1);
     // Keep following this range even if match or transform emits and evicts entries from the index.
     for (let kept = first; kept && kept.sequence <= until; kept = kept.next) {
-      if (floor !== undefined && kept.at < floor) {
-        truncated = true;
-        if (hasMore) break;
-        continue;
-      }
-      start ??= kept.sequence - 1;
-      if (events.length === limit) {
+      if (kept.at >= floor) {
+        if (events.length < limit) {
+          start ??= kept.sequence - 1;
+          const event = shape(type, kept, subscription, context, failures);
+          if (event) events.push(event);
+          continue;
+        }
         hasMore = true;
-        // A gap anywhere in the range counts, including after the limit. Wall time can move backwards.
-        if (floor === undefined || truncated) break;
-        continue;
+      } else {
+        truncated = true;
       }
-      reached = kept.sequence;
-      const event = shape(type, kept, subscription, context, error => failures.push(error));
-      if (event) events.push(event);
+      // A gap anywhere in the range counts, including after the limit. Wall time can move backwards.
+      if (hasMore && (floor === -Infinity || truncated)) break;
     }
-    return { events, failures, start: position(start ?? until), cursor: position(hasMore ? reached : until), truncated, hasMore };
+    const pageEnd = hasMore ? events.at(-1)?.cursor : undefined;
+    return { events, failures, start: position(start ?? until), cursor: pageEnd ?? position(until), truncated, hasMore };
   };
 
   // The occurrence a subscription receives, or nothing when it is not for it. An event emitted to one subscription
   // is for that one alone, and its arguments are not asked.
   // An event that cannot be shaped for a subscription, because `match` or `transform` throws or what `transform`
   // returns cannot be sent as JSON, is skipped for that subscription alone, so its cursor moves past it. It is
-  // logged, and `failed` hears of it so a stream can say so once.
-  const shape = (type: Type, { sequence, target, occurrence }: Kept, { id, untargetable, arguments: args }: Reader, context: ServerContext, failed: (error: EventError) => void): EventOccurrence | undefined => {
+  // logged, and a stream can report the failure once.
+  const shape = (type: Type, { sequence, target, occurrence }: Kept, { id, untargetable, arguments: args }: Reader, context: ServerContext, failures: EventError[]): EventOccurrence | undefined => {
     let data: unknown;
     try {
       if (target !== undefined ? untargetable || target !== id : type.match && !type.match(occurrence.data, args, context)) return undefined;
@@ -303,7 +301,7 @@ export function createEvents(): Events {
     } catch (error: any) {
       const { eventId } = occurrence;
       console.error(`holon-sh/ext/events: event ${eventId} of ${type.name} was skipped for a subscription:`, error);
-      failed({ code: ProtocolErrorCode.InternalError, message: `Event ${eventId} could not be delivered and was skipped`, data: { eventId, reason: String(error?.message ?? error) } });
+      failures.push({ code: ProtocolErrorCode.InternalError, message: `Event ${eventId} could not be delivered and was skipped`, data: { eventId, reason: String(error?.message ?? error) } });
       return undefined;
     }
     return { ...occurrence, data, cursor: position(sequence) };
@@ -474,7 +472,7 @@ export function createEvents(): Events {
       if (types.has(name)) throw new Error(`Event ${name} is already declared.`);
       const type: Type<A, D> = {
         ...definition, name, order: ++declared, delivery: definition.delivery ?? OFFERED,
-        sequence: 0, dropped: 0, kept: new Map(), latest: undefined, sinks: new Set(), subscriptions: new Map(), holds: new Map(), present: new Set(),
+        sequence: 0, kept: new Map(), sinks: new Set(), subscriptions: new Map(), holds: new Map(), present: new Set(),
       };
       types.set(name, type);
       const emitter: Emitter<D, A> = {
@@ -482,14 +480,13 @@ export function createEvents(): Events {
           const occurrence = { eventId, name, timestamp, data };
           // Data that cannot be sent as JSON is refused here, before anything is kept or sent.
           JSON.stringify(occurrence);
+          const previous = type.kept.get(type.sequence);
           const kept: Kept = { sequence: ++type.sequence, at: Date.now(), target, occurrence, next: undefined };
-          if (type.latest) type.latest.next = kept;
-          type.latest = kept;
+          if (previous) previous.next = kept;
           type.kept.set(kept.sequence, kept);
-          let oldest = type.kept.get(type.dropped + 1);
+          let oldest = type.kept.get(type.sequence - type.kept.size + 1);
           while (oldest && (type.kept.size > KEPT_EVENTS || oldest.at < kept.at - KEPT_AGE) && !unsent(type, oldest)) {
             type.kept.delete(oldest.sequence);
-            type.dropped = oldest.sequence;
             oldest = oldest.next;
           }
           for (const sink of type.sinks) sink();
