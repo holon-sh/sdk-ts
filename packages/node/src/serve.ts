@@ -256,10 +256,9 @@ async function readPageForHead(name: string): Promise<void> {
     const file = await handle.stat();
     const size = file.isFile() ? file.size : 0;
     if (size >= 2 ** 31) throw new RangeError("Static asset exceeds the readFile size limit");
-    const chunkSize = 512 * 1024;
     // A zero size can also mean the file's length is unknown. Read those files through EOF.
-    const buffer = Buffer.allocUnsafe(size === 0 ? 64 * 1024 : Math.min(size, chunkSize));
-    const singleRead = size > 0 && size <= chunkSize;
+    const buffer = Buffer.allocUnsafe(Math.min(size || 64 * 1024, 512 * 1024));
+    const singleRead = size === buffer.length;
     let remaining = size || Infinity;
     while (remaining > 0) {
       const { bytesRead } = await handle.read(buffer, 0, Math.min(remaining, buffer.length), null);
