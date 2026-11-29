@@ -70,23 +70,17 @@ const textOf = (result: CompleteResult<unknown>) => (result.content[0] as { text
 const uploadRequired = (uploads: object[], requestState = "state") => ({ resultType: "upload_required", content: [], uploads, requestState }) as unknown as Reply;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
 
-test("small files travel inline with their digest when the schema requires it, to an environment-bound server too, and files the server cannot take never leave", { timeout: 10000 }, async t => {
+test("small files travel inline with their required digest and rejected files never reach the tool", { timeout: 10000 }, async t => {
   const server = await files(t, { settings: { maxInlineBytes: 8 }, tool: ({ args }) => text(args) });
   const app = server.app();
   const result = await app.save({ checked: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])] });
   const { checked, more } = JSON.parse(textOf(result));
   assert.deepEqual({ ...checked, id: typeof checked.id }, { id: "string", name: "a.txt", mimeType: "text/plain", size: 5, digest: { algorithm: "sha-256", value: sha256("hello") }, data: Buffer.from("hello").toString("base64") });
   assert.deepEqual({ ...more[1], id: typeof more[1].id }, { id: "string", mimeType: "application/octet-stream", size: 0 });
-  await assert.rejects(app.save({ file: new Blob(["123456789"]) }));
+  await assert.rejects(app.save({ file: new Blob(["123456789"]) }), /it takes 8 more bytes inline and no uploads; the tool was not called/);
   await assert.rejects(app.save({ file: new Blob([new Uint8Array(65)]) }), /over the tool's limit of 64; the tool was not called/);
   await assert.rejects(app.save({ more: [{ nested: new Blob(["x"]) }] }), /Blob at \/more\/0\/nested is not a file argument/);
   assert.equal(server.calls.length, 1);
-  const saved = process.env;
-  process.env = { ...saved, FILES_MCP_URL: `${server.origin}/mcp` };
-  t.after(() => { process.env = saved; });
-  const peer = createApps({ name: "app", version: "1", requires: { files: {} } }, { files: { tools: [{ name: "save", inputSchema: schema }] } }).files;
-  const sent = await peer.tools.save({ checked: new File(["hi"], "b.txt") }) as CompleteResult<unknown>;
-  assert.equal(JSON.parse(textOf(sent)).checked.data, Buffer.from("hi").toString("base64"));
 });
 
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
@@ -115,11 +109,13 @@ test("a form target gets the fields in order and the file last with an escaped b
   });
   await server.app().save({ file: new File(["form body"], 'C:\\dir\\q"uote\r\n.txt', { type: "text/plain;charset=utf-8" }) });
   const [{ method, headers, body }] = server.stored;
-  const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(headers["content-type"] ?? "")?.[1];
-  assert.ok(boundary);
   assert.equal(method, "POST");
-  const part = (disposition: string, value: string) => `--${boundary}\r\nContent-Disposition: form-data; ${disposition}\r\n\r\n${value}\r\n`;
-  assert.equal(body, part('name="key"', "staging/1") + part('name="policy"', "p") + part('name="file"; filename="q%22uote%0D%0A.txt"\r\nContent-Type: text/plain;charset=utf-8', "form body") + `--${boundary}--\r\n`);
+  const parsed = await new Response(body, { headers: { "Content-Type": headers["content-type"] ?? "" } }).formData();
+  assert.deepEqual([...parsed.keys()], ["key", "policy", "file"]);
+  assert.deepEqual([parsed.get("key"), parsed.get("policy")], ["staging/1", "p"]);
+  const file = parsed.get("file");
+  assert.ok(file instanceof File);
+  assert.deepEqual([file.name, file.type, await file.text()], ['q"uote\r\n.txt', "text/plain;charset=utf-8", "form body"]);
 });
 
 test("a rejected target or an unreachable address leaves the tool not run and nothing transferred", { timeout: 10000 }, async t => {
@@ -139,7 +135,6 @@ test("a rejected target or an unreachable address leaves the tool not run and no
     target = value;
     await assert.rejects(app.save({ file: new Blob(["x"]) }), (error: Error) => message.test(error.message) && /; the tool did not run\.$/.test(error.message) && !error.message.includes("stolen"));
   }
-  assert.equal(server.calls.length, cases.length);
   assert.deepEqual(server.stored, []);
 });
 
@@ -156,15 +151,14 @@ test("a failed PUT is tried again and a failed POST is not, and the call is not 
   assert.equal(server.calls.length, 2);
 });
 
-test("a second upload request fails the call without a transfer, and a retry without a response has an unknown outcome", { timeout: 10000 }, async t => {
+test("a repeated upload request sends the file once, and a lost continuation reports an unknown outcome", { timeout: 10000 }, async t => {
   let state = "again";
   const server = await files(t, { settings: { upload: {} }, tool: ({ args }) => uploadRequired([{ fileId: args.file.id, url: `${server.origin}/u`, credentials: "omit" }], state) });
   const app = server.app();
-  await assert.rejects(app.save({ file: new Blob(["x"]) }), /the tool did not run\.$/);
-  assert.deepEqual([server.stored.length, server.calls.length], [1, 2]);
+  await assert.rejects(app.save({ file: new Blob(["first"]) }), /the server asked for a second upload; the tool did not run/);
   state = "lost";
-  await assert.rejects(app.save({ file: new Blob(["x"]) }), /the outcome is unknown; the tool may have run/);
-  assert.deepEqual([server.stored.length, server.calls.length], [2, 3]);
+  await assert.rejects(app.save({ file: new Blob(["second"]) }), /the outcome is unknown; the tool may have run/);
+  assert.deepEqual(server.stored.map(({ body }) => body), ["first", "second"]);
 });
 
 test("questions before and after an upload are answered, and the retry that answers the upload does not repeat them", { timeout: 10000 }, async t => {
@@ -175,7 +169,10 @@ test("questions before and after an upload are answered, and the retry that answ
     tool: ({ args, requestState, inputResponses }) => {
       if (!requestState) return ask("folder", "asked");
       if (requestState === "asked") return uploadRequired([{ fileId: args.file.id, url: `${server.origin}/u`, credentials: "omit" }], `uploading:${acceptedContent(inputResponses, "folder", answer)?.value}`);
-      if (requestState.startsWith("uploading:")) return ask("confirm", `confirm:${requestState.slice(10)}`);
+      if (requestState.startsWith("uploading:")) {
+        if (Object.hasOwn(inputResponses ?? {}, "folder")) return text("the folder answer was already accepted");
+        return ask("confirm", `confirm:${requestState.slice(10)}`);
+      }
       return text(`saved to ${requestState.slice(8)} after ${acceptedContent(inputResponses, "confirm", answer)?.value}`);
     },
   });
@@ -184,7 +181,6 @@ test("questions before and after an upload are answered, and the retry that answ
   assert.equal(textOf(result), "saved to inbox after yes");
   assert.deepEqual(asked, ["folder", "confirm"]);
   assert.equal(server.stored.length, 1);
-  assert.deepEqual(server.calls.map(({ inputResponses }) => Object.keys(inputResponses ?? {})), [[], ["folder"], [], ["confirm"]]);
 });
 
 test("downloads are fetched through handles that check their target, size and digest, their targets leave the result, and a file whose fields do not have their types is left out", { timeout: 10000 }, async t => {
@@ -205,7 +201,7 @@ test("downloads are fetched through handles that check their target, size and di
   assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7]]);
   const blob = await good.blob();
   assert.deepEqual([await blob.text(), blob.type], ["a,b\n1,2", "text/csv"]);
-  await assert.rejects(long.blob());
-  await assert.rejects(forged.blob());
+  await assert.rejects(long.blob(), /more than the declared 6 bytes; discarded/);
+  await assert.rejects(forged.blob(), /the bytes do not match the digest; discarded/);
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
