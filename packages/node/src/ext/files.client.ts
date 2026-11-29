@@ -16,6 +16,26 @@ interface FileInput { id: string; name?: string; mimeType: string; size: number;
 interface Attachment { blob: Blob; input: FileInput }
 type Files = Map<string, Attachment>;
 
+const MAX_ACTIVE_FILES = 8;
+
+async function forEachFile<T>(items: readonly T[], visit: (item: T) => Promise<void>, signal?: AbortSignal): Promise<void> {
+  const queue = items.values();
+  let failed = false;
+  const work = async () => {
+    try {
+      for (const item of queue) {
+        if (failed) return;
+        signal?.throwIfAborted();
+        await visit(item);
+      }
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_ACTIVE_FILES, items.length) }, work));
+}
+
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const isPlain = (value: unknown): value is Json => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -82,14 +102,20 @@ export async function prepare<C extends FileConnection>(args: Json | undefined, 
   const root = await schema(connection);
   const found: Found[] = [];
   const replaced = replace(args, [root], root, "", found, label) as Json;
-  await Promise.all(found.map(async ({ blob, schema, input }) => {
+  const digests: Attachment[] = [];
+  for (const { blob, schema, input } of found) {
     const descriptor = present(schema["x-mcp-file"]) ?? {};
     const name = baseName((blob as { name?: unknown }).name);
     if (blob.size > (descriptor.maxSize as number)) throw new Error(`${label}: ${quoted(name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
     Object.assign(input, { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: blob.type || "application/octet-stream", size: blob.size });
-    if (list(schema.required).includes("digest")) input.digest = { algorithm: "sha-256", value: await sha256(blob) };
+    if (list(schema.required).includes("digest")) digests.push({ blob, input });
+    else files.set(input.id, { blob, input });
+  }
+  // The stable size sort below considers undigested files before completed digests on ties.
+  await forEachFile(digests, async ({ blob, input }) => {
+    input.digest = { algorithm: "sha-256", value: await sha256(blob) };
     files.set(input.id, { blob, input });
-  }));
+  });
   let budget = Number.isSafeInteger(server.maxInlineBytes) ? server.maxInlineBytes as number : 0;
   for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
     if (blob.size === 0) continue;
@@ -212,6 +238,7 @@ function multipart({ fields, fileField }: Form, { blob, input }: Attachment): { 
 async function transfer(target: Target, file: Attachment, connection: FileConnection, signal: AbortSignal): Promise<void> {
   const { body, type } = target.form ? multipart(target.form, file) : { body: file.blob.slice(0, file.blob.size, ""), type: undefined };
   for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
     if (expired(target)) throw new Error("its target expired");
     let response: Response | undefined;
     try {
@@ -244,14 +271,19 @@ export async function upload(request: Json, files: Files, connection: FileConnec
   });
   const controller = new AbortController();
   const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  await Promise.all(targets.map(async ({ file, target }) => {
-    try {
-      await transfer(target, file, connection, stop);
-    } catch (error) {
-      controller.abort();
-      throw fail(signal?.aborted ? "the call was cancelled during the upload" : `uploading ${quoted(file.input.name)} failed (${(error as Error).message})`);
-    }
-  }));
+  try {
+    await forEachFile(targets, async ({ file, target }) => {
+      try {
+        await transfer(target, file, connection, stop);
+      } catch (error) {
+        throw fail(`uploading ${quoted(file.input.name)} failed (${(error as Error).message})`);
+      }
+    }, stop);
+  } catch (error) {
+    controller.abort();
+    if (signal?.aborted) throw fail("the call was cancelled during the upload");
+    throw error;
+  }
   return requestState;
 }
 
