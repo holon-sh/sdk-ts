@@ -131,7 +131,13 @@ export interface Events {
 export const EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 
 /** An emitted event, kept at its sequence for polls and reconnecting streams. */
-interface Kept { sequence: number; at: number; target: string | undefined; occurrence: EventOccurrence }
+interface Kept {
+  readonly sequence: number;
+  readonly at: number;
+  readonly target: string | undefined;
+  readonly occurrence: EventOccurrence;
+  next: Kept | undefined;
+}
 /** A subscription held by a push stream or a poll lease. */
 interface Held {
   readonly id: string;
@@ -155,7 +161,8 @@ interface Type<A = any, D = any> extends Readonly<EventDefinition<A, D>> {
   readonly delivery: NonNullable<EventDefinition<A, D>["delivery"]>;
   sequence: number;
   dropped: number;
-  kept: Kept[];
+  readonly kept: Map<number, Kept>;
+  latest: Kept | undefined;
   /** Woken by each emitted event: one for each push stream. */
   readonly sinks: Set<() => void>;
   /** The subscriptions held by streams and poll leases, by id. */
@@ -253,21 +260,33 @@ export function createEvents(): Events {
     const [process, text] = cursor?.split(".") ?? [];
     const resumed = cursor != null && process === epoch && Number.isInteger(Number(text)) && Number(text) <= type.sequence;
     const sequence = resumed ? Number(text) : opened;
-    const floor = maxAgeMs === undefined || !resumed ? -Infinity : Date.now() - maxAgeMs;
-    const later = type.kept.filter(kept => kept.sequence > sequence && kept.sequence <= until);
-    const recent = later.filter(kept => kept.at >= floor);
-    const truncated = cursor != null && !resumed || sequence < type.dropped || recent.length < later.length;
+    const floor = maxAgeMs === undefined || !resumed ? undefined : Date.now() - maxAgeMs;
+    let truncated = cursor != null && !resumed || sequence < type.dropped;
     const events: EventOccurrence[] = [];
     const failures: EventError[] = [];
-    let reached = recent.length ? recent[0]!.sequence - 1 : until;
-    const start = position(reached);
-    for (const kept of recent) {
-      if (events.length === limit) return { events, failures, start, cursor: position(reached), truncated, hasMore: true };
+    let start: number | undefined;
+    let reached = until;
+    let hasMore = false;
+    const first = type.kept.get(Math.max(sequence, type.dropped) + 1);
+    // Keep following this range even if match or transform emits and evicts entries from the index.
+    for (let kept = first; kept && kept.sequence <= until; kept = kept.next) {
+      if (floor !== undefined && kept.at < floor) {
+        truncated = true;
+        if (hasMore) break;
+        continue;
+      }
+      start ??= kept.sequence - 1;
+      if (events.length === limit) {
+        hasMore = true;
+        // A gap anywhere in the range counts, including after the limit. Wall time can move backwards.
+        if (floor === undefined || truncated) break;
+        continue;
+      }
       reached = kept.sequence;
       const event = shape(type, kept, subscription, context, error => failures.push(error));
       if (event) events.push(event);
     }
-    return { events, failures, start, cursor: position(until), truncated, hasMore: false };
+    return { events, failures, start: position(start ?? until), cursor: position(hasMore ? reached : until), truncated, hasMore };
   };
 
   // The occurrence a subscription receives, or nothing when it is not for it. An event emitted to one subscription
@@ -290,7 +309,15 @@ export function createEvents(): Events {
     return { ...occurrence, data, cursor: position(sequence) };
   };
 
-  const unsent = (type: Type, { target, sequence }: Kept) => target !== undefined && [...type.subscriptions.get(target)?.held ?? []].some(held => held.sent !== undefined && held.sent < sequence);
+  const unsent = (type: Type, { target, sequence }: Kept) => {
+    if (target === undefined) return false;
+    const holds = type.subscriptions.get(target)?.held;
+    if (!holds) return false;
+    for (const held of holds) {
+      if (held.sent !== undefined && held.sent < sequence) return true;
+    }
+    return false;
+  };
 
   // The event type and arguments a request names, checked as the sketch's errors require, in its order: the type,
   // the delivery mode, the request's own fields, the arguments, and then whether the caller may subscribe. A caller
@@ -447,7 +474,7 @@ export function createEvents(): Events {
       if (types.has(name)) throw new Error(`Event ${name} is already declared.`);
       const type: Type<A, D> = {
         ...definition, name, order: ++declared, delivery: definition.delivery ?? OFFERED,
-        sequence: 0, dropped: 0, kept: [], sinks: new Set(), subscriptions: new Map(), holds: new Map(), present: new Set(),
+        sequence: 0, dropped: 0, kept: new Map(), latest: undefined, sinks: new Set(), subscriptions: new Map(), holds: new Map(), present: new Set(),
       };
       types.set(name, type);
       const emitter: Emitter<D, A> = {
@@ -455,9 +482,16 @@ export function createEvents(): Events {
           const occurrence = { eventId, name, timestamp, data };
           // Data that cannot be sent as JSON is refused here, before anything is kept or sent.
           JSON.stringify(occurrence);
-          const kept = { sequence: ++type.sequence, at: Date.now(), target, occurrence };
-          type.kept.push(kept);
-          while ((type.kept.length > KEPT_EVENTS || type.kept[0]!.at < kept.at - KEPT_AGE) && !unsent(type, type.kept[0]!)) type.dropped = type.kept.shift()!.sequence;
+          const kept: Kept = { sequence: ++type.sequence, at: Date.now(), target, occurrence, next: undefined };
+          if (type.latest) type.latest.next = kept;
+          type.latest = kept;
+          type.kept.set(kept.sequence, kept);
+          let oldest = type.kept.get(type.dropped + 1);
+          while (oldest && (type.kept.size > KEPT_EVENTS || oldest.at < kept.at - KEPT_AGE) && !unsent(type, oldest)) {
+            type.kept.delete(oldest.sequence);
+            type.dropped = oldest.sequence;
+            oldest = oldest.next;
+          }
           for (const sink of type.sinks) sink();
         },
         cursor() {

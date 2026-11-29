@@ -34,7 +34,8 @@ export function events(link: EndpointLink, contract: Contract | null, expect: (s
     const cancelled = new AbortController();
     const ended = signal ? AbortSignal.any([signal, cancelled.signal]) : cancelled.signal;
     let cursor = options.cursor ?? null;
-    const queue: EventOccurrence[] = [];
+    let incoming: EventOccurrence[] = [];
+    let outgoing: EventOccurrence[] = [];
     const seen = new Set<string>();
     let wake = () => {};
     let done = false;
@@ -50,7 +51,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: (s
       seen.add(occurrence.eventId);
       if (seen.size > 1024) seen.delete(seen.values().next().value!);
       check?.(occurrence.data);
-      queue.push(occurrence);
+      incoming.push(occurrence);
       wake();
     };
     const request = { name: event, arguments: args, ...(maxAgeMs !== undefined && { maxAgeMs }) };
@@ -121,8 +122,14 @@ export function events(link: EndpointLink, contract: Contract | null, expect: (s
       cancel: () => cancelled.abort(),
       [Symbol.asyncIterator]: () => ({
         next: async (): Promise<IteratorResult<EventOccurrence>> => {
-          while (!queue.length && !done) await new Promise<void>(resolve => { wake = resolve; });
-          const value = queue.shift();
+          while (!outgoing.length && !incoming.length && !done) await new Promise<void>(resolve => { wake = resolve; });
+          if (!outgoing.length && incoming.length) {
+            // Reverse each batch once so each next() can pop its oldest event without shifting the rest.
+            const empty = outgoing;
+            outgoing = incoming.reverse();
+            incoming = empty;
+          }
+          const value = outgoing.pop();
           if (value) return { value, done: false };
           if (failure) throw failure;
           return { value: undefined, done: true };
