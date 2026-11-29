@@ -41,44 +41,18 @@ const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
   .reduce<unknown>((node, token) => node === null || typeof node !== "object" ? undefined : (node as Json)[decodeURIComponent(token).replaceAll("~1", "/").replaceAll("~0", "~")], root);
 
 function expand(schemas: unknown[], root: unknown): Json[] {
-  const expanded: Json[] = [];
   const seen = new Set<Json>();
   const pending = schemas.slice().reverse();
   while (pending.length) {
     const schema = pending.pop();
     if (!isObject(schema) || seen.has(schema)) continue;
     seen.add(schema);
-    expanded.push(schema);
-    const { $ref } = schema;
-    const target = typeof $ref === "string" && $ref.startsWith("#") ? resolve(root, $ref) : undefined;
-    const { anyOf, oneOf, allOf } = schema;
+    const target = typeof schema.$ref === "string" && schema.$ref.startsWith("#") ? resolve(root, schema.$ref) : undefined;
+    const children = [target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)];
     // Push in reverse so the reference and alternatives are visited in their original order.
-    for (const group of [allOf, oneOf, anyOf]) {
-      if (!Array.isArray(group)) continue;
-      for (let i = group.length - 1; i >= 0; i--) pending.push(group[i]);
-    }
-    if (target !== undefined) pending.push(target);
+    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
   }
-  return expanded;
-}
-
-function applicableProperties(schemas: Json[], entries: [string, unknown][]): (key: string) => unknown[] {
-  if (entries.length < 2) return key => schemas.map(({ properties }) => isObject(properties) ? properties[key] : undefined);
-  const maps = schemas.map(schema => schema.properties).filter(isObject);
-  if (maps.length < 2) return key => maps.map(properties => properties[key]);
-
-  const byKey = new Map<string, Json[]>();
-  for (const [key] of entries) byKey.set(key, []);
-  for (const properties of maps) {
-    // Index inherited names too, so subsequent lookups retain ordinary property access semantics.
-    for (let source: object | null = properties; source; source = Object.getPrototypeOf(source)) {
-      for (const key of Object.getOwnPropertyNames(source)) {
-        const candidates = byKey.get(key);
-        if (candidates && candidates.at(-1) !== properties) candidates.push(properties);
-      }
-    }
-  }
-  return key => byKey.get(key)?.map(properties => properties[key]) ?? [];
+  return [...seen];
 }
 
 interface Found { blob: Blob; schema: Json; input: FileInput }
@@ -97,9 +71,15 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
   }
   if (!isPlain(value)) return value;
   const all = expand(schemas, root);
-  const entries = Object.entries(value);
-  const children = applicableProperties(all, entries);
-  return Object.fromEntries(entries.map(([key, item]) => [key, replace(item, children(key), root, `${path}/${key}`, found, label)]));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    const children: unknown[] = [];
+    for (const schema of all) {
+      if (!isObject(schema.properties)) continue;
+      const child = schema.properties[key];
+      if (child !== undefined) children.push(child);
+    }
+    return [key, replace(item, children, root, `${path}/${key}`, found, label)];
+  }));
 }
 
 function baseName(name: unknown): string | undefined {
