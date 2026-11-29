@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -141,7 +141,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     return;
   }
   if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void res.writeHead(404).end();
-  const file = await page(directory, url.pathname);
+  const file = await page(directory, url.pathname, req.method === "HEAD");
   if (!file) return void res.writeHead(404).end();
   // Like Holon, take the type from the MIME database, and call text UTF-8, which a built page is.
   const type = mime.getType(file.name) ?? "application/octet-stream";
@@ -232,7 +232,7 @@ function principalOf(token: string): Fields | null | undefined {
   return typed ? principal : undefined;
 }
 
-async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer } | undefined> {
+async function page(directory: URL, pathname: string, head: boolean): Promise<{ name: string; contents?: Buffer } | undefined> {
   if (/\/(\.|%2e)/i.test(pathname)) return;
   try {
     const root = await realpath(fileURLToPath(directory));
@@ -241,8 +241,32 @@ async function page(directory: URL, pathname: string): Promise<{ name: string; c
     if ((await stat(name)).isDirectory()) name = await realpath(join(name, "index.html"));
     const path = relative(root, name);
     if (isAbsolute(path) || path.split(sep)[0] === ".." || !(await stat(name)).isFile()) return;
-    return { name, contents: await readFile(name) };
+    if (!head) return { name, contents: await readFile(name) };
+    await readPageForHead(name);
+    return { name };
   } catch {
     return undefined;
+  }
+}
+
+async function readPageForHead(name: string): Promise<void> {
+  const handle = await open(name, "r");
+  try {
+    // Match readFile's size limit and read boundaries so HEAD observes the same I/O failures as GET.
+    const file = await handle.stat();
+    const size = file.isFile() ? file.size : 0;
+    if (size >= 2 ** 31) throw new RangeError("Static asset exceeds the readFile size limit");
+    const chunkSize = 512 * 1024;
+    // A zero size can also mean the file's length is unknown. Read those files through EOF.
+    const buffer = Buffer.allocUnsafe(size === 0 ? 64 * 1024 : Math.min(size, chunkSize));
+    const singleRead = size > 0 && size <= chunkSize;
+    let remaining = size || Infinity;
+    while (remaining > 0) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(remaining, buffer.length), null);
+      if (bytesRead === 0 || singleRead) return;
+      remaining -= bytesRead;
+    }
+  } finally {
+    await handle.close();
   }
 }
