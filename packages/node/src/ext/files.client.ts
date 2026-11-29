@@ -265,10 +265,17 @@ export async function upload(request: Json, files: Files, connection: FileConnec
   if (!Array.isArray(uploads) || ids.length !== waiting.size || new Set(ids).size !== ids.length || !ids.every(id => waiting.has(id))) {
     throw fail("the server's upload request does not list each file sent without data exactly once");
   }
-  const targets = uploads.map((target: { fileId: string }) => {
-    const file = files.get(target.fileId)!;
-    try { return { file, target: check(target, "upload", connection) }; } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
+  const targets = uploads.map((raw: { fileId: string }) => {
+    const file = files.get(raw.fileId)!;
+    try {
+      const target = check(raw, "upload", connection);
+      const deadline = target.expiresAt === undefined ? Infinity : Date.parse(target.expiresAt);
+      return { file, target, deadline };
+    } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
   });
+  if (targets.length > MAX_ACTIVE_FILES) {
+    targets.sort((a, b) => a.deadline - b.deadline || 0);
+  }
   const controller = new AbortController();
   const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
