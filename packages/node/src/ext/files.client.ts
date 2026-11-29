@@ -40,13 +40,19 @@ function contains(value: unknown): boolean {
 const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
   .reduce<unknown>((node, token) => node === null || typeof node !== "object" ? undefined : (node as Json)[decodeURIComponent(token).replaceAll("~1", "/").replaceAll("~0", "~")], root);
 
-function expand(schemas: unknown[], root: unknown, seen = new Set<object>()): Json[] {
-  return schemas.flatMap(schema => {
-    if (!isObject(schema) || seen.has(schema)) return [];
+function expand(schemas: unknown[], root: unknown): Json[] {
+  const seen = new Set<Json>();
+  const pending = schemas.slice().reverse();
+  while (pending.length) {
+    const schema = pending.pop();
+    if (!isObject(schema) || seen.has(schema)) continue;
     seen.add(schema);
     const target = typeof schema.$ref === "string" && schema.$ref.startsWith("#") ? resolve(root, schema.$ref) : undefined;
-    return [schema, ...expand([target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)], root, seen)];
-  });
+    const children = [target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)];
+    // Push in reverse so the reference and alternatives are visited in their original order.
+    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+  }
+  return [...seen];
 }
 
 interface Found { blob: Blob; schema: Json; input: FileInput }
@@ -65,7 +71,15 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
   }
   if (!isPlain(value)) return value;
   const all = expand(schemas, root);
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item, all.map(schema => isObject(schema.properties) ? schema.properties[key] : undefined), root, `${path}/${key}`, found, label)]));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    const children: unknown[] = [];
+    for (const schema of all) {
+      if (!isObject(schema.properties)) continue;
+      const child = schema.properties[key];
+      if (child !== undefined) children.push(child);
+    }
+    return [key, replace(item, children, root, `${path}/${key}`, found, label)];
+  }));
 }
 
 function baseName(name: unknown): string | undefined {
