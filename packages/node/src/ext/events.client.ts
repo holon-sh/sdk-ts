@@ -16,17 +16,37 @@ const refused = (error: any): boolean => error?.status >= 400 && error.status < 
 
 export function events(link: EndpointLink, contract: Contract | null, expect: (schema: object, label: string) => (value: unknown) => void): RuntimeClient["ext"]["events"] {
   const { name } = link;
-  const list = (options?: CallOptions) => link.connected(options, async ({ client }) => {
-    const events: EventType[] = [];
-    for (let cursor: string | undefined; ;) {
+  const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.connected(options, async ({ client }) => {
+    let cursor: string | undefined;
+    do {
       const page = await client.request({ method: "events/list", params: { ...(cursor && { cursor }) } }, unchecked<Listed>(), patient(options));
-      events.push(...page.events ?? []);
-      if (!(cursor = page.nextCursor)) return events;
-    }
+      visit(page.events ?? []);
+      cursor = page.nextCursor;
+    } while (cursor);
   });
+  const list = async (options?: CallOptions) => {
+    const events: EventType[] = [];
+    await visitPages(options, page => { events.push(...page); });
+    return events;
+  };
+  const discover = async (event: string, options?: CallOptions) => {
+    let first: { type: EventType } | { error: unknown } | undefined;
+    await visitPages(options, page => {
+      for (const type of page) {
+        if (first) break;
+        try {
+          if (type.name === event) first = { type };
+        } catch (error) {
+          first = { error };
+        }
+      }
+    });
+    if (first && "error" in first) throw first.error;
+    return first?.type.delivery;
+  };
   const subscribe = async (event: string, args: unknown = {}, { signal, onGap, maxAgeMs, ...options }: SubscribeOptions = {}): Promise<Subscription> => {
     const resolved = link.endpoint();
-    const offered = options.delivery ? [options.delivery] : (await list(signal && { signal })).find(type => type.name === event)?.delivery;
+    const offered = options.delivery ? [options.delivery] : await discover(event, signal && { signal });
     if (!offered) throw new Error(`${name} has no event ${event}.`);
     const delivery = (["push", "poll"] as const).find(mode => offered.includes(mode));
     // The sketch's NoCompatibleDeliveryMode: none of the modes the server offers is one this client uses.
