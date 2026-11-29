@@ -108,13 +108,14 @@ export async function prepare<C extends FileConnection>(args: Json | undefined, 
     const name = baseName((blob as { name?: unknown }).name);
     if (blob.size > (descriptor.maxSize as number)) throw new Error(`${label}: ${quoted(name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
     Object.assign(input, { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: blob.type || "application/octet-stream", size: blob.size });
-    if (list(schema.required).includes("digest")) digests.push({ blob, input });
-    else files.set(input.id, { blob, input });
+    const file = { blob, input };
+    if (list(schema.required).includes("digest")) digests.push(file);
+    else files.set(input.id, file);
   }
   // The stable size sort below considers undigested files before completed digests on ties.
-  await forEachFile(digests, async ({ blob, input }) => {
-    input.digest = { algorithm: "sha-256", value: await sha256(blob) };
-    files.set(input.id, { blob, input });
+  await forEachFile(digests, async file => {
+    file.input.digest = { algorithm: "sha-256", value: await sha256(file.blob) };
+    files.set(file.input.id, file);
   });
   let budget = Number.isSafeInteger(server.maxInlineBytes) ? server.maxInlineBytes as number : 0;
   for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
@@ -130,7 +131,7 @@ export async function prepare<C extends FileConnection>(args: Json | undefined, 
 }
 
 interface Form { fileField: string; fields: Array<{ name: string; value: string }> }
-interface Target { url: string; path: boolean; allowlisted: boolean; include: boolean; headers: Record<string, string>; method: string; form?: Form; expiresAt?: string }
+interface Target { url: string; path: boolean; allowlisted: boolean; include: boolean; headers: Record<string, string>; method: string; form?: Form; deadline: number }
 
 const UPLOAD = new Set(["fileId", "url", "path", "method", "form", "headers", "credentials", "expiresAt", "_meta"]);
 const DOWNLOAD = new Set(["name", "mimeType", "size", "digest", "url", "path", "headers", "credentials", "expiresAt", "_meta"]);
@@ -145,8 +146,14 @@ const FORM_NAME = /^[^\p{Cc}"\\]+$/u;
 const PATH = /^(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9\-_~.]+)+$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
 const loopback = (host: string) => host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "[::1]";
-const expired = (target: { expiresAt?: string }) => target.expiresAt !== undefined && Date.parse(target.expiresAt) <= Date.now();
-const timestamp = (value: unknown): value is string | undefined => value === undefined || typeof value === "string" && TIMESTAMP.test(value) && !Number.isNaN(Date.parse(value));
+const expired = (target: Target) => target.deadline !== Infinity && target.deadline <= Date.now();
+
+function parseDeadline(value: unknown): number {
+  if (value === undefined) return Infinity;
+  return typeof value === "string" && TIMESTAMP.test(value) ? Date.parse(value) : NaN;
+}
+
+const isTimestamp = (value: unknown): value is string | undefined => !Number.isNaN(parseDeadline(value));
 
 function parse(url: string): URL | undefined {
   try { return new URL(url); } catch { return undefined; }
@@ -159,8 +166,8 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConn
   if (unknown !== undefined) refuse(`unknown member ${JSON.stringify(unknown)}`);
   if (typeof target.url === "string" === (typeof target.path === "string") || [target.url, target.path].some(value => value !== undefined && typeof value !== "string")) refuse("needs exactly one of url and path");
   if (target.credentials !== "omit" && target.credentials !== "include") refuse("credentials must be omit or include");
-  const { expiresAt } = target;
-  if (!timestamp(expiresAt)) refuse("expiresAt is not an RFC 3339 timestamp");
+  const deadline = parseDeadline(target.expiresAt);
+  if (Number.isNaN(deadline)) refuse("expiresAt is not an RFC 3339 timestamp");
   if (target.headers !== undefined && !(isObject(target.headers) && Object.values(target.headers).every(value => typeof value === "string"))) refuse("headers must map names to strings");
   const headers = (target.headers ?? {}) as Record<string, string>;
   let form: Form | undefined;
@@ -209,7 +216,7 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConn
     url.pathname = url.pathname.replace(/\/$/, "") + path;
     url.hash = "";
   }
-  return { url: url.href, path: target.path !== undefined, allowlisted, include, headers, method: (target.method ?? "PUT") as string, form, expiresAt };
+  return { url: url.href, path: target.path !== undefined, allowlisted, include, headers, method: (target.method ?? "PUT") as string, form, deadline };
 }
 
 function send(target: Target, init: RequestInit, { resolved, authorization }: FileConnection): Promise<Response> {
@@ -240,17 +247,18 @@ async function transfer(target: Target, file: Attachment, connection: FileConnec
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     if (expired(target)) throw new Error("its target expired");
+    const canRetry = target.method === "PUT" && attempt < 2;
     let response: Response | undefined;
     try {
       response = await send(type ? { ...target, headers: { ...target.headers, "Content-Type": type } } : target, { method: target.method, body, signal }, connection);
     } catch (error) {
-      if (signal.aborted || target.method !== "PUT" || attempt === 2) throw new Error(reason(error));
+      if (signal.aborted || !canRetry) throw new Error(reason(error));
     }
     if (response) {
       await response.body?.cancel();
       if (response.ok) return;
       const retry = response.status >= 500 || response.status === 408 || response.status === 429;
-      if (target.method !== "PUT" || !retry || attempt === 2) throw new Error(`HTTP ${response.status}`);
+      if (!canRetry || !retry) throw new Error(`HTTP ${response.status}`);
     }
     await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
   }
@@ -260,21 +268,20 @@ export async function upload(request: Json, files: Files, connection: FileConnec
   const fail = (reason: string) => new Error(`${label}: ${reason}; the tool did not run.`);
   const { requestState, uploads } = request;
   if (typeof requestState !== "string") throw fail("the server's upload request has no requestState");
-  const waiting = new Set<unknown>([...files.values()].filter(({ input }) => input.size > 0 && input.data === undefined).map(({ input }) => input.id));
+  const waiting = new Set<unknown>();
+  for (const { input } of files.values()) {
+    if (input.size > 0 && input.data === undefined) waiting.add(input.id);
+  }
   const ids = list(uploads).map(target => (target as { fileId?: unknown } | null | undefined)?.fileId);
-  if (!Array.isArray(uploads) || ids.length !== waiting.size || new Set(ids).size !== ids.length || !ids.every(id => waiting.has(id))) {
+  if (!Array.isArray(uploads) || ids.length !== waiting.size || !ids.every(id => waiting.delete(id)) || waiting.size !== 0) {
     throw fail("the server's upload request does not list each file sent without data exactly once");
   }
   const targets = uploads.map((raw: { fileId: string }) => {
     const file = files.get(raw.fileId)!;
-    try {
-      const target = check(raw, "upload", connection);
-      const deadline = target.expiresAt === undefined ? Infinity : Date.parse(target.expiresAt);
-      return { file, target, deadline };
-    } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
+    try { return { file, target: check(raw, "upload", connection) }; } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
   });
   if (targets.length > MAX_ACTIVE_FILES) {
-    targets.sort((a, b) => a.deadline - b.deadline || 0);
+    targets.sort((a, b) => a.target.deadline - b.target.deadline || 0);
   }
   const controller = new AbortController();
   const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -296,7 +303,7 @@ export async function upload(request: Json, files: Files, connection: FileConnec
 
 function download(raw: unknown, connection: FileConnection): Download | undefined {
   const { name, mimeType, size, digest, expiresAt }: Json = present(raw) ?? {};
-  if (name !== undefined && typeof name !== "string" || typeof mimeType !== "string" || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || !timestamp(expiresAt)) return undefined;
+  if (name !== undefined && typeof name !== "string" || typeof mimeType !== "string" || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || !isTimestamp(expiresAt)) return undefined;
   let value: string | undefined;
   if (digest !== undefined) {
     const given = present(digest);
