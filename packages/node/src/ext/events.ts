@@ -514,15 +514,22 @@ export function createEvents(): Events {
       server.registerCapabilities({ events: { listChanged: false }, extensions: { [EVENTS_EXTENSION]: { listChanged: false } } } as ServerCapabilities);
       const json = (schema: StandardSchemaWithJSON) => schema["~standard"].jsonSchema.input({ target: "draft-2020-12" });
       server.setRequestHandler("events/list", { params }, request => {
-        const all = [...types.values()];
-        let start = 0;
+        let after = -Infinity;
         if (request.cursor != null) {
-          const after = Number(request.cursor);
+          after = Number(request.cursor);
           if (typeof request.cursor !== "string" || !Number.isInteger(after)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Invalid cursor for events/list");
-          start = all.findIndex(type => type.order > after);
-          if (start < 0) start = all.length;
         }
-        const page = all.slice(start, start + PAGE_SIZE);
+        const page: Type[] = [];
+        let hasMore = false;
+        for (const type of types.values()) {
+          // A definition getter can declare another event, so declaration numbers only select the start.
+          if (!page.length && type.order <= after) continue;
+          if (page.length === PAGE_SIZE) {
+            hasMore = true;
+            break;
+          }
+          page.push(type);
+        }
         return {
           events: page.map(type => ({
             name: type.name,
@@ -532,7 +539,7 @@ export function createEvents(): Events {
             payloadSchema: json(type.payloadSchema),
             ...(type._meta && { _meta: type._meta }),
           })),
-          ...(start + PAGE_SIZE < all.length && { nextCursor: String(page.at(-1)!.order) }),
+          ...(hasMore && { nextCursor: String(page.at(-1)!.order) }),
         };
       });
 
