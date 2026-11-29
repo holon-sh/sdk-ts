@@ -126,11 +126,7 @@ function parse(url: string): URL | undefined {
   try { return new URL(url); } catch { return undefined; }
 }
 
-function normalizeOrigins({ fileOrigins }: FileConnection["resolved"]): ReadonlySet<string> | undefined {
-  return fileOrigins && new Set(fileOrigins.map(origin => new URL(origin).origin));
-}
-
-function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConnection, getOrigins = normalizeOrigins): Target {
+function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConnection, originState: { allowlist?: ReadonlySet<string> } = {}): Target {
   const target = present(raw);
   if (!target) refuse("not an object");
   const unknown = Object.keys(target).find(key => !(kind === "upload" ? UPLOAD : DOWNLOAD).has(key));
@@ -168,7 +164,7 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConn
     if (form && FORM_HEADERS.has(lower)) refuse(`header ${name} is not allowed with a form`);
   }
   const endpoint = new URL(resolved.endpoint);
-  const origins = getOrigins(resolved);
+  const origins = originState.allowlist ??= resolved.fileOrigins && new Set(resolved.fileOrigins.map(origin => new URL(origin).origin));
   let url: URL;
   let allowlisted = false;
   if (typeof target.url === "string") {
@@ -183,7 +179,7 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConn
     const path = target.path as string;
     if (!PATH.test(path)) refuse("path is not a valid path");
     if (endpoint.protocol !== "https:" && !loopback(endpoint.hostname) && !origins?.has(endpoint.origin)) refuse("a path under an http MCP address needs loopback or fileOrigins");
-    url = new URL(endpoint);
+    url = endpoint;
     url.pathname = url.pathname.replace(/\/$/, "") + path;
     url.hash = "";
   }
@@ -243,11 +239,10 @@ export async function upload(request: Json, files: Files, connection: FileConnec
     throw fail("the server's upload request does not list each file sent without data exactly once");
   }
   // Normalize on the first target's origin check to preserve validation and error order.
-  let origins: ReadonlySet<string> | undefined;
-  const getOrigins: typeof normalizeOrigins = resolved => origins ??= normalizeOrigins(resolved);
+  const originState = {};
   const targets = uploads.map((target: { fileId: string }) => {
     const file = files.get(target.fileId)!;
-    try { return { file, target: check(target, "upload", connection, getOrigins) }; } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
+    try { return { file, target: check(target, "upload", connection, originState) }; } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
   });
   const controller = new AbortController();
   const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
