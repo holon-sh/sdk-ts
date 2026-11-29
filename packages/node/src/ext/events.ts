@@ -520,12 +520,12 @@ export function createEvents(): Events {
           if (typeof request.cursor !== "string" || !Number.isInteger(after)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Invalid cursor for events/list");
         }
         const page: Type[] = [];
-        let hasMore = false;
+        let nextOrder: number | undefined;
         for (const type of types.values()) {
           // A definition getter can declare another event, so declaration numbers only select the start.
           if (!page.length && type.order <= after) continue;
           if (page.length === PAGE_SIZE) {
-            hasMore = true;
+            nextOrder = page.at(-1)!.order;
             break;
           }
           page.push(type);
@@ -539,7 +539,7 @@ export function createEvents(): Events {
             payloadSchema: json(type.payloadSchema),
             ...(type._meta && { _meta: type._meta }),
           })),
-          ...(hasMore && { nextCursor: String(page.at(-1)!.order) }),
+          ...(nextOrder !== undefined && { nextCursor: String(nextOrder) }),
         };
       });
 

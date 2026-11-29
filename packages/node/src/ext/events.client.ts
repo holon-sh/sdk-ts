@@ -17,11 +17,12 @@ const refused = (error: any): boolean => error?.status >= 400 && error.status < 
 export function events(link: EndpointLink, contract: Contract | null, expect: (schema: object, label: string) => (value: unknown) => void): RuntimeClient["ext"]["events"] {
   const { name } = link;
   const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.connected(options, async ({ client }) => {
-    for (let cursor: string | undefined; ;) {
+    let cursor: string | undefined;
+    do {
       const page = await client.request({ method: "events/list", params: { ...(cursor && { cursor }) } }, unchecked<Listed>(), patient(options));
       visit(page.events ?? []);
-      if (!(cursor = page.nextCursor)) return;
-    }
+      cursor = page.nextCursor;
+    } while (cursor);
   });
   const list = async (options?: CallOptions) => {
     const events: EventType[] = [];
