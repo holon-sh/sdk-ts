@@ -12,7 +12,8 @@
     "build": "npm run build -w packages/node",
     "typecheck": "npm run build && tsc",
     "lint:package": "tarball=$(npm pack -w packages/node --silent) && publint run \"$tarball\" && attw \"$tarball\" --ignore-rules cjs-resolves-to-esm",
-    "test": "npm run typecheck && node --test \"tests/*.test.ts\""
+    "test": "npm run typecheck && node --test \"tests/*.test.ts\"",
+    "typ": "node scripts/typ.ts"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

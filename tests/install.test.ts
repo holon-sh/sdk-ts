@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync, cpSync, copyFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { temporary, typecheck } from "./helpers.ts";
+import { generate } from "./typ.ts";
 
 const repository = dirname(import.meta.dirname);
 const manifest = JSON.parse(readFileSync(join(repository, "package.json"), "utf8"));
@@ -22,7 +23,7 @@ test("clients generated into a CommonJS project run on the packed package in Nod
   const installed = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline"], { cwd: consumer, encoding: "utf8" });
   assert.equal(installed.status, 0, installed.stderr);
   // holon writes the clients into the project and maps #holon-sh to them; nothing is copied into node_modules.
-  cpSync(new URL("./fixtures/checkout/", import.meta.url), join(consumer, "generated/holon-sh"), { recursive: true });
+  generate(new URL("./fixtures/checkout.json", import.meta.url), join(consumer, "generated/holon-sh"));
   const source = join(consumer, "consumer.mts");
   copyFileSync(new URL("./fixtures/consumer.ts", import.meta.url), source);
   typecheck(source);
