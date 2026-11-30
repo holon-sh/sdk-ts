@@ -15,7 +15,7 @@ npm install holon-sh
 npm install -D holon-types typescript
 ```
 
-`holon-types` is the `holon` CLI. `holon types check` brings its own TypeScript compiler and uses the project's `typescript` when one is installed.
+`holon-types` installs the `holon` command, which type-checks your calls to other MCP servers.
 
 ## Create an app
 
@@ -23,9 +23,9 @@ npm install -D holon-types typescript
 npx create-holon-app foo
 ```
 
-## Invoking MCP Servers
+## Invoking MCP servers
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server, here the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
+List the MCP servers your app uses under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) next to your server. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
 
 ```json
 {
@@ -50,7 +50,7 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 npx holon types check
 ```
 
-A wrong tool name or argument is a type error:
+This checks your calls against each server's tools. A misspelled tool name or a wrong argument fails the check:
 
 ```ts
 import { apps } from "#holon-sh";
@@ -61,29 +61,28 @@ await apps.huggingface.tools.hub_repo_search({ limit: "3" });
 // error TS2322: Type 'string' is not assignable to type 'number'.
 
 await apps.huggingface.tools.hub_repo_details({});
-// error TS2741: Property '"repo_ids"' is missing in type '{}' but required in type '{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: string[]; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }'.
+// error TS2741: Property '"repo_ids"' is missing in type '{}' but required in type '{ ... }'.
 
 await apps.huggingface.tools.hub_search({ query: "llama" });
-// error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: (input: { operations: { args: string[]; cmd: "attach" | "cat" | "find" | "ls" | "search" | "stat"; }[]; }, options?: ToolCallOptions | undefined) => Promise<{ results: ({ ...; } | { ...; })[]; truncated?: boolean | undefined; truncation_reason?: "output_budget" | undefined; }>; readonly hf_whoami: ...'.
+// error TS2339: Property 'hub_search' does not exist on type '{ ... }'.
 ```
 
 ### Tool calls as data
 
-`prepare` takes the tool's input and returns a `ToolCall` instead of running the tool, to pass to another app that runs it later. The app's own tools under `apps` can only be prepared.
+Sometimes another app should run a tool later instead of you running it now, for example a scheduler. `prepare` builds the call without running it, so you can hand it over:
 
 ```ts
 import { apps } from "#holon-sh";
 
 const digest = apps.reports.tools.send_digest.prepare({ channel: "C1" });
 await apps.scheduler.tools.schedule({ cron: "0 17 * * 1", call: digest });
-// call: {"app": "reports", "name": "send_digest", "arguments": {"channel": "C1"}}
 ```
+
+Your app's own tools are under `apps` too, so you can hand another app a call to one of them, such as a scheduled job that runs your tool later. To run one of your own tools now, call your own code directly.
 
 ## Events
 
-A server tells its clients what happens with [MCP Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md), a draft extension of the MCP Triggers & Events Working Group. The draft may change, and this follows it, so it lives under `ext`: `holon-sh/ext/events` on a server and `ext.events` on a client. Expect what is there to change.
-
-A server declares an event type and emits its occurrences:
+[Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md) let a server tell its clients when something happens, such as a new message in a chat room.
 
 ```ts
 import { createEvents } from "holon-sh/ext/events";
@@ -103,18 +102,16 @@ events.serve(server);
 said.emit({ room: "lobby", text: "hello" });
 ```
 
-A client subscribes and iterates:
+A client subscribes and reads events as they arrive:
 
 ```ts
 const subscription = await apps.rooms.ext.events.subscribe("room.said", { room: "lobby" });
 for await (const { data } of subscription) console.log(data.text);
 ```
 
-The client is pushed each event on a stream where the server offers one and polls otherwise. It reconnects by itself, as soon as its stream ends or its connection drops, and resumes from its cursor; a stream that has said nothing for a minute is taken as lost too. Emitted events are kept in the server's memory, so after a restart the client's `onGap` is called: read the current state again. A server that refuses or ends a subscription rejects it with the MCP client's `ProtocolError`, carrying the server's code and data.
+If the connection drops, the client reconnects and picks up where it left off.
 
-To hand a page its state and then its changes, a tool returns the state together with `said.cursor()`, read in the same synchronous run, and the page subscribes from that cursor: it hears every change after the state, and none twice. Occurrences emitted one after another in one run reach each subscriber in that order with nothing of the same type between them, so a group of changes is emitted together or sent as one occurrence holding a list.
-
-An event type may also say who may subscribe, and set up what a subscription's events come from, returning what undoes it when the subscription ends:
+An event type can also decide who may subscribe, and run setup code when a subscription starts. The function that `onSubscribe` returns runs when the subscription ends:
 
 ```ts
 const said = events.event("room.said", {
@@ -126,17 +123,13 @@ const said = events.event("room.said", {
   },
 });
 
-said.terminate(subscriptionId);  // terminates one subscription; said.terminate() terminates them all
-said.remove();                   // stops offering the type
+said.terminate(subscriptionId);  // ends one subscription; said.terminate() ends them all
+said.remove();                   // stops offering the event type
 ```
-
-Each hook gets the server's context of the request it runs in. A subscription outlives the request that set it up, so keep what a hook reads from its context, not the context. A refused subscription is answered Forbidden, and access is checked again at each poll and heartbeat. A subscription begins when its stream opens or its first poll arrives, and ends when its last stream closes or polls stop for a while. For a signed-in caller its `id` is the same for the same user, client, agent, scopes, event type and arguments, so what is emitted to it while its client reconnects is still delivered. A caller without an identity gets a new id for each stream, and its polls share one lease per arguments with every such caller, to which nothing is emitted alone. Each type keeps its last ten thousand events for ten minutes, and one emitted to a subscription until its open streams have sent it; polls are told to come back every second, a poll subscription ends a minute after its last poll, and subscriptions are limited to ten thousand in all and a thousand per signed-in caller. Names follow the design sketch.
-
-Poll and push delivery are here, with targeted emits, subscription hooks, authorization, ending subscriptions, limits, paged listing and removing event types. Webhook delivery and check functions, which read a source that keeps its own history, are not, and neither are typed event names. Clients are not told when the event types change: they list them again.
 
 ## Run an app without Holon
 
-`holon-sh/serve` serves an app's module at the paths Holon gives it, so the app also runs wherever Node does:
+`holon-sh/serve` runs your app as a plain Node server, so it works anywhere Node does:
 
 ```ts
 import { serve } from "holon-sh/serve";
@@ -144,11 +137,11 @@ import { serve } from "holon-sh/serve";
 await serve(await import("./server.ts"));
 ```
 
-The MCP endpoint is at `/mcp` and `/mcp/<app>`, and the files of `frontend` are at every other path. `PORT` and `HOST` change where it listens, 127.0.0.1:3000 unless they are set. Holon answers clients of the 2025 MCP versions in front of an app, and here the app's handler answers them, so create it without `legacy: "reject"`.
+It serves MCP at `/mcp` and your app's frontend at every other path. It listens on 127.0.0.1:3000 unless you set `PORT` or `HOST`.
 
 ## The caller and the origin
 
-`getContext` reads who called a tool, and where the app was reached, so a link the app makes works wherever it runs:
+`getContext` tells a tool who called it and which address the app was reached at. Use the address to build links that work wherever the app runs:
 
 ```ts
 import { getContext } from "holon-sh/context";
@@ -159,11 +152,11 @@ server.registerTool("share", { description: "Links to the page" }, ctx => {
 });
 ```
 
-`principal` is the user Holon admitted, or null. `origin` is the one Holon or a proxy forwards, or else the one the request reached.
+`principal` is the signed-in user, or null when there is none.
 
 ## A page in MCP Apps hosts
 
-`holon-sh/page` offers an app's page, built as one HTML file, as the view an MCP Apps host shows with a tool's result:
+An MCP Apps host can show your app's page next to a tool's result. Build the page as one HTML file, then attach it with `holon-sh/page` to the tools that should open it:
 
 ```ts
 import { createPage } from "holon-sh/page";
