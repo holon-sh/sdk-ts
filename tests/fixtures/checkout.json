@@ -114,24 +114,6 @@
         ]
       },
       "with-hyphen": {
-        "resources": [
-          {
-            "outputSchema": {
-              "$schema": "https://json-schema.org/draft/2020-12/schema",
-              "additionalProperties": false,
-              "properties": {
-                "total": {
-                  "type": "number"
-                }
-              },
-              "required": [
-                "total"
-              ],
-              "type": "object"
-            },
-            "uri": "orders://summary"
-          }
-        ],
         "tools": [
           {
             "inputSchema": {
@@ -179,20 +161,6 @@
               "type": "object"
             },
             "name": "then"
-          },
-          {
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "toJSON"
-          },
-          {
-            "inputSchema": {
-              "additionalProperties": false,
-              "type": "object"
-            },
-            "name": "unknown_output"
           }
         ]
       }
