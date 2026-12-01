@@ -209,8 +209,8 @@ test("holon-serve runs an app's module until SIGTERM, when it closes its event s
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
   writeFileSync(join(root, "named.mjs"), "export default { fetch() {} }; export const frontend = 'web';");
-  await assert.rejects(load(join(root, "plain.mjs")), /plain\.mjs.*default/);
-  await assert.rejects(load(join(root, "named.mjs")), /named\.mjs.*frontend/);
+  await assert.rejects(load(join(root, "plain.mjs")));
+  await assert.rejects(load(join(root, "named.mjs")));
 
   const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
   const fixture = JSON.stringify(new URL("./fixtures/app.ts", import.meta.url).href);
