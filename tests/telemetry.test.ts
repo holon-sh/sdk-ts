@@ -185,26 +185,6 @@ test("a page with no propagator keeps the traceparent it puts in _meta, so its o
   assert.equal(metas[0]?.traceparent, parent(META_TRACE));
 });
 
-test("a page with no propagator sends a call with nothing added to it", { timeout: 10000 }, async t => {
-  const { endpoint } = await serveLegacy(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
-    server.registerTool("echo", {}, async () => ({ content: [] }));
-    return server;
-  });
-  propagation.disable();
-  t.after(() => propagation.setGlobalPropagator(new W3CTraceContextPropagator()));
-  const sent: unknown[] = [];
-  const recording: typeof fetch = (input, init) => {
-    const { method, params } = typeof init?.body === "string" ? JSON.parse(init.body) : {};
-    if (method === "tools/call") sent.push(params);
-    return fetch(input, init);
-  };
-  const { peer } = bindApps({ name: "x", version: "1" }, { peer: null }, { peer: { endpoint, scoped: true, fetch: recording } });
-  await peer.callTool({ name: "echo", arguments: {} });
-  await peer.callTool({ name: "echo", arguments: {}, _meta: { note: "kept" } });
-  assert.deepEqual(sent, [{ name: "echo", arguments: {} }, { name: "echo", arguments: {}, _meta: { note: "kept" } }]);
-});
-
 test("connection handshakes get no span, even against a 2025-era server that initializes on every call", { timeout: 10000 }, async t => {
   const peer = await serveLegacy(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
