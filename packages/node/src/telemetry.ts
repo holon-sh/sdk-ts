@@ -61,14 +61,12 @@ export function incoming(headers: Record<string, string | string[] | undefined>,
  */
 export function withTraceMeta(params: unknown, active: Context = context.active()): Fields {
   const base = isObject(params) ? params : {};
-  const meta: Fields = isObject(base._meta) ? { ...base._meta } : {};
   const injected: Fields = {};
   propagation.inject(active, injected);
-  if (injected.traceparent !== undefined) {
-    for (const key of TRACE_KEYS) delete meta[key];
-    Object.assign(meta, injected);
-  }
-  return { ...base, _meta: meta };
+  if (injected.traceparent === undefined) return base;
+  const meta: Fields = isObject(base._meta) ? { ...base._meta } : {};
+  for (const key of TRACE_KEYS) delete meta[key];
+  return { ...base, _meta: { ...meta, ...injected } };
 }
 
 /** Add the active context's trace context to HTTP headers. */
