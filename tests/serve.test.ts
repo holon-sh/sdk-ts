@@ -12,8 +12,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { actAs } from "holon-sh/context";
-import { bindApps, createApps } from "holon-sh/runtime";
-import type { CompleteResult } from "holon-sh/protocol";
+import { bindApps, createApps, type CompleteResult } from "holon-sh/runtime";
 import { load, serve, type App } from "holon-sh/serve";
 import { serve as serveMcp, temporary } from "./helpers.ts";
 
@@ -156,9 +155,9 @@ test("an environment-bound dependency acts for a delegated person or the caller 
   }, req => sent.push(`${req.headers["x-holon-subject"]} ${req.headers["x-holon-actor"]} ${req.headers["x-holon-context"]} ${req.headers.authorization}`));
   const received = () => [...new Set(sent.splice(0))];
   environment(t, { PEER_MCP_URL: peer.endpoint, PEER_MCP_TOKEN: "peer-secret" });
-  const identity = { name: "app", version: "1.0.0", requires: { peer: {} } };
-  const peers = createApps(identity, {});
-  const ping = (apps = peers) => apps.peer!.callTool({ name: "ping", arguments: {} });
+  const identity = { name: "app", version: "1.0.0" };
+  const peers = createApps(identity, { peer: null });
+  const ping = (apps = peers) => apps.peer.callTool({ name: "ping", arguments: {} });
 
   let release!: () => void;
   const released = new Promise<void>(resolve => (release = resolve));
@@ -172,7 +171,7 @@ test("an environment-bound dependency acts for a delegated person or the caller 
       phases.push(received());
       await ping();
       phases.push(received());
-      await actAs("bob", () => ping(bindApps(identity, {}, { peer: { endpoint: peer.endpoint, scoped: true } })));
+      await actAs("bob", () => ping(bindApps(identity, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } })));
       phases.push(received());
       late = released.then(() => ping());
       return { content: [] };

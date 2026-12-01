@@ -101,8 +101,12 @@ export type ToolCall = { readonly app: string; readonly name: string; readonly a
 interface Preparable<P> { readonly prepare: (input: P) => ToolCall }
 export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
 
-/** Client operations shared by generated app clients. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
-export interface ToolClient<I, O, R, E extends Record<string, { arguments: unknown; data: unknown }> = Record<string, { arguments: Record<string, unknown>; data: unknown }>> {
+type FileInput = { id: string; mimeType: string; size: number };
+type WithFiles<T> = T extends FileInput ? T | Blob : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
+type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
+
+/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, and its events' arguments and data. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
+export interface ToolClient<I, O, R, A, D> {
   /** Close the client's connection to its endpoint. */
   readonly close: () => Promise<void>;
   /** Fetch the live tool catalog. */
@@ -118,7 +122,7 @@ export interface ToolClient<I, O, R, E extends Record<string, { arguments: unkno
      */
     readonly events: {
       readonly list: (options?: CallOptions) => Promise<EventType[]>;
-      readonly subscribe: <K extends keyof E & string>(name: K, args: E[K]["arguments"], options?: SubscribeOptions) => Promise<Subscription<E[K]["data"]>>;
+      readonly subscribe: <K extends keyof A & string>(name: K, args: A[K], options?: SubscribeOptions) => Promise<Subscription<K extends keyof D ? D[K] : unknown>>;
     };
   };
   /** Contracted JSON resources. read validates the first text content as JSON. watch needs a server that supports subscriptions; it reads the initial value, then listens for updates until aborted. */
@@ -127,11 +131,11 @@ export interface ToolClient<I, O, R, E extends Record<string, { arguments: unkno
     readonly watch: (onChange: (value: R[U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
   } };
   /** Convenience methods returning structured output, or the complete MCP result, with its content blocks typed, for a tool without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
-  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((input: I[K], options?: ToolCallOptions) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
+  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((input: WithFiles<I[K]>, options?: ToolCallOptions) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
   /** Return the full MCP result, preserving error results and questions left unanswered. Successful output is contract-validated; the server validates arguments. */
-  readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: I[K] }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
+  readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
-  readonly startTask: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: I[K] }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown> | CreateTaskResult>;
+  readonly startTask: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown> | CreateTaskResult>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
   readonly getTask: (taskId: string, options?: CallOptions) => Promise<Task>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */
@@ -141,4 +145,4 @@ export interface ToolClient<I, O, R, E extends Record<string, { arguments: unkno
 }
 
 /** What the client C can do through a session something else owns, such as an MCP Apps host relaying for a view: call its tools and read its resources. */
-export type SessionClient<C extends ToolClient<any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };
+export type SessionClient<C extends ToolClient<any, any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };

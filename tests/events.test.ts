@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { Client, ProtocolError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { createApps, type SubscribeOptions, type Subscription } from "holon-sh/runtime";
+import { bindApps, type Contract, type SubscribeOptions, type Subscription } from "holon-sh/runtime";
 import { createEvents, type EventDefinition, type Events } from "holon-sh/ext/events";
 import { serve, serveLegacy } from "./helpers.ts";
 
@@ -39,8 +39,8 @@ function rooms(definition: Partial<EventDefinition<Listener, Said>> = {}) {
 
 // The events of the app at an endpoint, as a Holon client reaches them. Its subscriptions end with the test, or they
 // would keep reconnecting to a server that is gone, and the test would never exit.
-function connect(t: TestContext, endpoint: string, { contract = null, fetch }: { contract?: Parameters<typeof createApps>[1][string]; fetch?: typeof globalThis.fetch } = {}) {
-  const { app } = createApps(identity, { app: contract }, { app: { endpoint, ...(fetch && { fetch }) } });
+function connect(t: TestContext, endpoint: string, { contract = null, fetch }: { contract?: Contract | null; fetch?: typeof globalThis.fetch } = {}) {
+  const { app } = bindApps(identity, { app: contract }, { app: { endpoint, ...(fetch && { fetch }) } });
   const ended = new AbortController();
   t.after(() => { ended.abort(); return app.close(); });
   const { list, subscribe } = app.ext.events;
@@ -157,7 +157,7 @@ test("the client lists every event type a page at a time, and is refused what th
   await assert.rejects(app.subscribe("alarm.rang", {}, { delivery: "poll" }), refusedWith(-32026, { feature: "deliveryMode", value: "poll" }));
   await assert.rejects(app.subscribe("room.said", { room: 1 }), refusedWith(-32602));
   // A contract's schema for the event's data is held against what arrives.
-  const typed = connect(t, endpoint, { contract: { tools: [], events: [{ name: "room.said", payloadSchema: { type: "object", required: ["volume"] } }] } });
+  const typed = connect(t, endpoint, { contract: { tools: [], events: [{ name: "room.said", outputSchema: { type: "object", required: ["volume"] } }] } });
   const strict = await typed.subscribe("room.said", { room: "a", listener: "bob" });
   say("a", "ann", "quietly");
   await assert.rejects(take(strict, 1));

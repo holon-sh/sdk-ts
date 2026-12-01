@@ -7,7 +7,7 @@ import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider, type ReadableSpan } from "@opentelemetry/sdk-trace";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-import { createApps } from "holon-sh/runtime";
+import { bindApps, createApps } from "holon-sh/runtime";
 import { serve, type App } from "holon-sh/serve";
 import { EXTENSION } from "holon-sh/ext/files";
 import { createServer } from "node:http";
@@ -96,14 +96,14 @@ test("a call a handler makes carries its trace to the dependency in _meta and he
   }, req => { if (typeof req.headers.traceparent === "string") headers.push(req.headers.traceparent); });
   environment(t, { PEER_MCP_URL: peer.endpoint });
   // A generated identity's name may differ from the app's; OTEL_SERVICE_NAME, which Holon sets, names the caller.
-  const identity = { name: "generated-name", version: "1.0.0", requires: { peer: {} } };
+  const identity = { name: "generated-name", version: "1.0.0" };
   const endpoint = await start(t, () => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("relay", {}, async () => {
       // Off the handler's own promise chain, as a tool's work often is.
       await new Promise(resolve => setTimeout(resolve, 1));
-      await createApps(identity, {}).peer!.callTool({ name: "echo", arguments: {}, _meta: { custom: "kept", traceparent: "00-ffffffffffffffffffffffffffffffff-ffffffffffffffff-01" } });
-      await createApps(identity, {}).peer!.callTool({ name: "fail", arguments: {} });
+      await createApps(identity, { peer: null }).peer.callTool({ name: "echo", arguments: {}, _meta: { custom: "kept", traceparent: "00-ffffffffffffffffffffffffffffffff-ffffffffffffffff-01" } });
+      await createApps(identity, { peer: null }).peer.callTool({ name: "fail", arguments: {} });
       return { content: [] };
     });
     return server;
@@ -161,7 +161,7 @@ test("a dependency call outside any request starts its own trace at its client s
   });
   environment(t, { PEER_MCP_URL: peer.endpoint, OTEL_SERVICE_NAME: "" });
   exporter.reset();
-  await context.with(ROOT_CONTEXT, () => createApps({ name: "x", version: "1", requires: { peer: {} } }, {}).peer!.callTool({ name: "echo", arguments: {} }));
+  await context.with(ROOT_CONTEXT, () => createApps({ name: "x", version: "1" }, { peer: null }).peer.callTool({ name: "echo", arguments: {} }));
   // Its own client span is the root, so the dependency's parent is that span: one trace starting at the caller.
   const [client] = exporter.getFinishedSpans().filter(named("tools/call echo", SpanKind.CLIENT));
   assert.ok(client);
@@ -181,7 +181,7 @@ test("a page with no propagator keeps the traceparent it puts in _meta, so its o
   environment(t, { PEER_MCP_URL: peer.endpoint });
   propagation.disable();
   t.after(() => propagation.setGlobalPropagator(new W3CTraceContextPropagator()));
-  await createApps({ name: "x", version: "1", requires: { peer: {} } }, {}).peer!.callTool({ name: "echo", arguments: {}, _meta: { traceparent: parent(META_TRACE) } });
+  await createApps({ name: "x", version: "1" }, { peer: null }).peer.callTool({ name: "echo", arguments: {}, _meta: { traceparent: parent(META_TRACE) } });
   assert.equal(metas[0]?.traceparent, parent(META_TRACE));
 });
 
@@ -191,9 +191,9 @@ test("connection handshakes get no span, even against a 2025-era server that ini
     server.registerTool("echo", {}, async () => ({ content: [] }));
     return server;
   });
-  const { peer: client } = createApps({ name: "x", version: "1" }, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } });
+  const { peer: client } = bindApps({ name: "x", version: "1" }, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } });
   exporter.reset();
-  for (let call = 0; call < 3; call++) await client!.callTool({ name: "echo", arguments: {} });
+  for (let call = 0; call < 3; call++) await client.callTool({ name: "echo", arguments: {} });
   assert.deepEqual(exporter.getFinishedSpans().map(({ name }) => name), ["tools/call echo", "tools/call echo", "tools/call echo"]);
 });
 
@@ -215,12 +215,12 @@ test("a call cancelled after its response stream opened, on a kept connection, e
     });
     return server;
   });
-  const { peer: client } = createApps({ name: "x", version: "1" }, { peer: null }, { peer: { endpoint: peer.endpoint } });
-  t.after(() => client!.close());
+  const { peer: client } = bindApps({ name: "x", version: "1" }, { peer: null }, { peer: { endpoint: peer.endpoint } });
+  t.after(() => client.close());
   exporter.reset();
   const controller = new AbortController();
   // Progress arrives on the call's open event stream, so the transport's send has already resolved.
-  await assert.rejects(client!.callTool({ name: "wait", arguments: {} }, { signal: controller.signal, onprogress: () => controller.abort() }));
+  await assert.rejects(client.callTool({ name: "wait", arguments: {} }, { signal: controller.signal, onprogress: () => controller.abort() }));
   const span = exporter.getFinishedSpans().find(named("tools/call wait", SpanKind.CLIENT));
   assert.equal(span?.attributes["error.type"], "cancelled");
 });
@@ -243,10 +243,10 @@ test("a call whose files go out of band records the upload request as a result, 
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
   const endpoint = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
-  const { files } = createApps({ name: "x", version: "1" }, { files: { tools: [{ name: "save", inputSchema: fileSchema }] } }, { files: { endpoint } });
-  t.after(() => files!.close());
+  const { files } = bindApps({ name: "x", version: "1" }, { files: { tools: [{ name: "save", inputSchema: fileSchema }] } }, { files: { endpoint } });
+  t.after(() => files.close());
   exporter.reset();
-  await files!.callTool({ name: "save", arguments: { file: new Blob(["hello"]) } });
+  await files.callTool({ name: "save", arguments: { file: new Blob(["hello"]) } });
   const spans = exporter.getFinishedSpans().filter(named("tools/call save", SpanKind.CLIENT));
   assert.equal(spans.length, 2);
   for (const span of spans) assert.equal(span.attributes["error.type"], undefined);

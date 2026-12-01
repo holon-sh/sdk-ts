@@ -5,7 +5,7 @@ import { fetchPeer } from "#platform";
 import { EXTENSION } from "./ext/files.js";
 import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
-import type { Binding, EndpointBinding, Identity, ToolSession } from "./runtime.js";
+import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
 interface Connection {
   client: Client;
@@ -190,16 +190,11 @@ function connect(identity: Identity, callee: string, resolved: Endpoint, onclose
   return connection;
 }
 
-export function createLink(identity: Identity, name: string, { binding, resolve }: { binding?: Binding; resolve?: (app: string) => EndpointBinding | undefined }): Link {
-  if (binding && !("endpoint" in binding)) {
-    const { session } = binding;
-    return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
-  }
-  const endpoint = (): Endpoint => {
-    const resolved: Endpoint | undefined = binding ?? resolve?.(name);
-    if (!resolved?.endpoint) throw new Error(`Dependency ${name} is unavailable. Provide a binding.`);
-    return resolved;
-  };
+export function hostedLink(name: string, session: ToolSession): HostedLink {
+  return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
+}
+
+export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
   let kept: Connection | undefined;
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>): Promise<T> => {
     options?.signal?.throwIfAborted();
@@ -250,5 +245,7 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     ? { ...options, timeout: 2 ** 31 - 1 }
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
+
+export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;
 
 export const unchecked = <T>(): StandardSchemaV1<unknown, T> => ({ "~standard": { version: 1, vendor: "holon-sh", validate: value => ({ value: (value ?? {}) as T }) } });

@@ -31,10 +31,6 @@
       "types": "./dist/ext/events.d.ts",
       "import": "./dist/ext/events.js"
     },
-    "./protocol": {
-      "types": "./dist/protocol.d.ts",
-      "import": "./dist/protocol.js"
-    },
     "./ext/files": {
       "types": "./dist/ext/files.d.ts",
       "import": "./dist/ext/files.js"
@@ -53,7 +49,6 @@
       "runtime": ["./dist/runtime.d.ts"],
       "context": ["./dist/context.d.ts"],
       "ext/events": ["./dist/ext/events.d.ts"],
-      "protocol": ["./dist/protocol.d.ts"],
       "ext/files": ["./dist/ext/files.d.ts"],
       "serve": ["./dist/serve.d.ts"],
       "page": ["./dist/page.d.ts"]

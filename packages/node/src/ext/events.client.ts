@@ -1,7 +1,7 @@
 // The client side of MCP Events, the draft extension of the Triggers & Events Working Group:
 // https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md
 import { ProtocolError } from "@modelcontextprotocol/client";
-import { patient, sleep, unchecked, untilAborted, type EndpointLink } from "../link.js";
+import { patient, sleep, unchecked, untilAborted, type EndpointLink, type Expect } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
 import type { Contract, RuntimeClient } from "../runtime.js";
 
@@ -14,7 +14,7 @@ type Polled = { events?: Sent[]; cursor?: string | null; truncated?: boolean; ha
 // lost, or that the request is no longer valid. Anything else is tried again from the cursor.
 const refused = (error: any): boolean => error?.status >= 400 && error.status < 500 || error?.data?.status >= 400 && error.data.status < 500 || [-32602, -32023, -32024, -32026].includes(error?.code);
 
-export function events(link: EndpointLink, contract: Contract | null, expect: (schema: object, label: string) => (value: unknown) => void): RuntimeClient["ext"]["events"] {
+export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
   const { name } = link;
   const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.connected(options, async ({ client }) => {
     let cursor: string | undefined;
@@ -63,13 +63,12 @@ export function events(link: EndpointLink, contract: Contract | null, expect: (s
       cursor = next ?? null;
       if (truncated) onGap?.();
     };
-    const expected = contract?.events?.find(type => type.name === event)?.payloadSchema;
-    const check = expected && expect(expected, `data of ${name} ${event}`);
+    const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${name} ${event}`);
     const deliver = ({ cursor: _, _meta, ...occurrence }: Sent) => {
       if (seen.has(occurrence.eventId)) return;
       seen.add(occurrence.eventId);
       if (seen.size > 1024) seen.delete(seen.values().next().value!);
-      check?.(occurrence.data);
+      check(occurrence.data);
       queue.push(occurrence);
       wake();
     };

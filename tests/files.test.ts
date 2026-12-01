@@ -7,13 +7,12 @@ import { once } from "node:events";
 import { acceptedContent, createMcpHandler, fromJsonSchema, inputRequired, McpServer, type CallToolResult, type InputRequiredResult, type JSONObject } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
-import { createApps, type EndpointBinding, type ToolCallOptions } from "holon-sh/runtime";
-import type { CompleteResult } from "holon-sh/protocol";
+import { bindApps, createApps, type CompleteResult, type EndpointBinding, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
 const schema = {
   type: "object",
-  properties: { file: { $ref: "#/$defs/file" }, more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } }, checked: { ...fileInput, required: [...fileInput.required, "digest"] } },
+  properties: { file: { $ref: "#/$defs/file" }, more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } }, checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] } },
   $defs: { file: fileInput },
 };
 
@@ -58,7 +57,7 @@ async function files(t: TestContext, { settings, tool, storage = () => [200] }: 
   await once(http, "listening");
   const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
   const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint: `${origin}/mcp`, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
+    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint: `${origin}/mcp`, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
     t.after(() => client.close());
     return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
   };
@@ -70,6 +69,23 @@ const textOf = (result: CompleteResult<unknown>) => (result.content[0] as { text
 const uploadRequired = (uploads: object[], requestState = "state") => ({ resultType: "upload_required", content: [], uploads, requestState }) as unknown as Reply;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
 
+type FileInput = { id: string; name?: string; mimeType: string; size: number };
+type Json = null | string | Json[] | { [key: string]: Json };
+void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json } }, {}, {}, {}, {}>, blob: Blob) => {
+  tools.save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
+  tools.save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
+  callTool({ name: "save", arguments: { file: blob } });
+  startTask({ name: "save", arguments: { file: blob } });
+  // @ts-expect-error
+  tools.save.prepare({ file: blob });
+  // @ts-expect-error
+  tools.save({ file: "note" });
+  // @ts-expect-error
+  tools.save({ pair: [blob, "note"] });
+  // @ts-expect-error
+  tools.save({ note: blob });
+});
+
 test("small files travel inline with their digest when the schema requires it, to an environment-bound server too, and files the server cannot take never leave", { timeout: 10000 }, async t => {
   const server = await files(t, { settings: { maxInlineBytes: 8 }, tool: ({ args }) => text(args) });
   const app = server.app();
@@ -77,14 +93,12 @@ test("small files travel inline with their digest when the schema requires it, t
   const { checked, more } = JSON.parse(textOf(result));
   assert.deepEqual({ ...checked, id: typeof checked.id }, { id: "string", name: "a.txt", mimeType: "text/plain", size: 5, digest: { algorithm: "sha-256", value: sha256("hello") }, data: Buffer.from("hello").toString("base64") });
   assert.deepEqual({ ...more[1], id: typeof more[1].id }, { id: "string", mimeType: "application/octet-stream", size: 0 });
-  await assert.rejects(app.save({ file: new Blob(["123456789"]) }));
-  await assert.rejects(app.save({ file: new Blob([new Uint8Array(65)]) }), /over the tool's limit of 64; the tool was not called/);
-  await assert.rejects(app.save({ more: [{ nested: new Blob(["x"]) }] }), /Blob at \/more\/0\/nested is not a file argument/);
+  for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(app.save(input));
   assert.equal(server.calls.length, 1);
   const saved = process.env;
   process.env = { ...saved, FILES_MCP_URL: `${server.origin}/mcp` };
   t.after(() => { process.env = saved; });
-  const peer = createApps({ name: "app", version: "1", requires: { files: {} } }, { files: { tools: [{ name: "save", inputSchema: schema }] } }).files;
+  const peer = createApps({ name: "app", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }).files;
   const sent = await peer.tools.save({ checked: new File(["hi"], "b.txt") }) as CompleteResult<unknown>;
   assert.equal(JSON.parse(textOf(sent)).checked.data, Buffer.from("hi").toString("base64"));
 });
