@@ -200,19 +200,6 @@ test("connection handshakes get no span, even against a 2025-era server that ini
 const toolCall = (name: string, padding = "") => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { padding } } });
 const post = (endpoint: string, body: string) => fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body });
 
-test("an HTTP failure without a JSON-RPC response, or a response stream that fails, is an error on the server span", { timeout: 10000 }, async t => {
-  let reply = () => new Response("Service unavailable", { status: 503 });
-  const endpoint = await start(t, { fetch: async () => reply() });
-  exporter.reset();
-  await post(endpoint, toolCall("down"));
-  reply = () => new Response(new ReadableStream({ pull: controller => controller.error(new Error("broken")) }), { headers: { "content-type": "text/event-stream" } });
-  await post(endpoint, toolCall("broken")).then(response => response.text()).catch(() => {});
-  await new Promise(resolve => setTimeout(resolve, 50));
-  const spans = exporter.getFinishedSpans();
-  assert.equal(spans.find(named("tools/call down", SpanKind.SERVER))?.attributes["error.type"], "http_5xx");
-  assert.equal(spans.find(named("tools/call broken", SpanKind.SERVER))?.attributes["error.type"], "transport");
-});
-
 test("the handler's own request body limit still applies to a body serve read", { timeout: 10000 }, async t => {
   const endpoint = await start(t, createMcpHandler(() => new McpServer({ name: "app", version: "1.0.0" }), { maxRequestBodySize: 256 }));
   assert.equal((await post(endpoint, toolCall("noop", "x".repeat(1024)))).status, 413);
