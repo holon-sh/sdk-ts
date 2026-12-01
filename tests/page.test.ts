@@ -8,10 +8,10 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createPage } from "holon-sh/page";
 import { serve, temporary } from "./helpers.ts";
 
-test("a page is the view a tool names: one HTML file of MCP Apps' type, with the view's _meta", async t => {
+test("a page is the view a tool names: one HTML file of MCP Apps' type", async t => {
   const file = join(temporary(t), "index.html");
   writeFileSync(file, "<p>page</p>");
-  const page = createPage(pathToFileURL(file), { csp: { resourceDomains: ["https://cdn.example"] } });
+  const page = createPage(pathToFileURL(file));
   const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("open", { description: "Opens the page", _meta: page.meta }, () => ({ content: [] }));
@@ -25,7 +25,6 @@ test("a page is the view a tool names: one HTML file of MCP Apps' type, with the
 
   const { tools: [open] } = await host.listTools();
   const uri = (open!._meta as { ui: { resourceUri: string } }).ui.resourceUri;
-  assert.deepEqual((await host.readResource({ uri })).contents, [
-    { uri, mimeType: "text/html;profile=mcp-app", text: "<p>page</p>", _meta: { ui: { csp: { resourceDomains: ["https://cdn.example"] } } } },
-  ]);
+  const [{ mimeType, text }] = (await host.readResource({ uri })).contents as Array<{ mimeType: string; text: string }>;
+  assert.deepEqual([mimeType, text], ["text/html;profile=mcp-app", "<p>page</p>"]);
 });

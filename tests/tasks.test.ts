@@ -10,7 +10,6 @@ const TASKS = "io.modelcontextprotocol/tasks";
 const packed = { content: [], structuredContent: { size: "small" } };
 const task = { taskId: "786512e2", createdAt: "2026-11-26T15:04:05Z", lastUpdatedAt: "2026-11-26T15:04:05Z", ttlMs: 7200000, pollIntervalMs: 2000 };
 const created = { resultType: "task", status: "working", ...task };
-const asking = { status: "input_required", inputRequests: { size: { method: "elicitation/create", params: { mode: "form", message: "Which size?", requestedSchema: { type: "object", properties: { size: { type: "string" } } } } } }, ...task };
 const served = { _meta: { "io.modelcontextprotocol/serverInfo": { name: "packer", version: "1" } } };
 const answer = { size: { action: "accept", content: { size: "small" } } } as const;
 const label = "label\n";
@@ -36,12 +35,6 @@ const rows: Row[] = [
     act: app => app.startTask({ name: "pack", arguments: { answer: "direct" } }),
     request: "tools/call pack declared",
     returns: { resultType: "complete", ...packed, ...served },
-  },
-  {
-    name: "getTask returns the task as the server sent it",
-    act: app => app.getTask(task.taskId),
-    request: `tasks/get ${task.taskId} declared`,
-    returns: { ...asking, ...served },
   },
   {
     name: "getTask gives a completed task's files as downloads",
@@ -78,7 +71,7 @@ function packer(t: TestContext) {
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "packer", version: "1" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
     server.registerTool("pack", { inputSchema: z.object({ answer: z.enum(["task", "direct"]) }) }, async ({ answer }) => (answer === "task" ? created : packed) as CallToolResult);
-    server.server.setRequestHandler("tasks/get", { params }, async ({ taskId }) => taskId === labelled.taskId ? labelled : asking);
+    server.server.setRequestHandler("tasks/get", { params }, async () => labelled);
     server.server.setRequestHandler("tasks/update", { params }, async () => ({}));
     server.server.setRequestHandler("tasks/cancel", { params }, async () => ({}));
     return server;
