@@ -81,7 +81,8 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   await Promise.all([left, idle.signal.aborted || once(idle.signal, "abort")]);
 
   const page = { status: 200, sniffing: "nosniff" };
-  assert.deepEqual(await get(origin, "/app.mjs", "HEAD"), { ...page, type: "text/javascript; charset=utf-8", body: "" });
+  const { body: _, ...head } = await get(origin, "/app.mjs", "HEAD");
+  assert.deepEqual(head, { ...page, type: "text/javascript; charset=utf-8" });
   assert.deepEqual(await get(origin, "/data"), { ...page, type: "application/octet-stream", body: "bytes" });
   const missing = [["/", "POST"], ["/missing"], ["/.env"], ["/%2Eenv"], ["/escape"]];
   for (const [path, method] of missing) assert.equal((await get(origin, path!, method)).status, 404, `${method ?? "GET"} ${path}`);

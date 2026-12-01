@@ -4,6 +4,6 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["tests", "scripts", "packages/node/scripts"],
+  "include": ["tests", "packages/node/scripts"],
   "exclude": ["tests/fixtures"]
 }

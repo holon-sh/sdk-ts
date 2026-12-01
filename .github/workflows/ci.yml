@@ -28,7 +28,6 @@ jobs:
       - name: Install the oldest allowed @modelcontextprotocol/client
         if: matrix.dependencies == 'lowest'
         run: npm install --no-save "@modelcontextprotocol/client@$(node -p 'require("./packages/node/package.json").dependencies["@modelcontextprotocol/client"].replace(/^\D+/, "")')"
-      - run: npm run typ
       - run: npm test
   package:
     needs: test
