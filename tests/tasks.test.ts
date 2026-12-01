@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { createApps, type RuntimeClient } from "holon-sh/runtime";
+import { bindApps, type RuntimeClient } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
@@ -87,7 +87,7 @@ function packer(t: TestContext) {
     }
     return handler.fetch(request);
   };
-  const { packer: app } = createApps({ name: "shop", version: "1" }, { packer: null }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
+  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: null }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
   t.after(async () => {
     await app.close();
     await handler.close();

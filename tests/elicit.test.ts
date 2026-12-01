@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { acceptedContent, inputRequired, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { createApps, ToolCallError } from "holon-sh/runtime";
+import { bindApps, ToolCallError } from "holon-sh/runtime";
 import { serve } from "./helpers.ts";
 
 const input = z.object({ id: z.string() });
@@ -26,7 +26,7 @@ async function orders(t: TestContext) {
     });
     return server;
   });
-  const { orders: app } = createApps({ name: "checkout", version: "1", requires: {} }, { orders: contract }, { orders: { endpoint } });
+  const { orders: app } = bindApps({ name: "checkout", version: "1" }, { orders: contract }, { orders: { endpoint } });
   t.after(() => app.close());
   return app;
 }

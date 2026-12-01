@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { createApps, bindApps, ownClient, ToolCallError, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
 import { serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
@@ -18,21 +18,20 @@ test("callTool sends its app's identity, returns error results, and rejects outp
       // The SDK leaves the request envelope untyped.
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
+      if (args.id === "unstructured") return { content: [{ type: "text", text: "Order" }] };
       return { content: [{ type: "text", text: "Order" }], structuredContent: args.id === "bad" ? "invalid" : args.limit };
     });
     return server;
   });
-  // No explicit bindings: the resolve hook binds every declared dependency, one connection per call.
-  const resolve = (name: string) => name === "orders" ? { endpoint, scoped: true } : undefined;
   const contract = { tools: [{ name: "get_order", inputSchema: z.toJSONSchema(input, { io: "input" }), outputSchema: z.toJSONSchema(output) }] };
-  const make = (name: string) => createApps({ name, version: "1", requires: { orders: {} } }, { orders: contract }, undefined, { resolve });
+  const make = (name: string) => bindApps({ name, version: "1" }, { orders: contract }, { orders: { endpoint, scoped: true } });
   const first = make("first");
   const second = make("second");
   await Promise.all([first.orders.tools.get_order({ id: "valid" }), second.orders.callTool({ name: "get_order", arguments: { id: "valid", limit: 2 } })]);
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id: "bad" } }));
+  for (const id of ["bad", "unstructured"]) await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }));
 });
 
 test("endpoint bindings carry the auth provider, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
@@ -48,8 +47,8 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   }, req => { authorizations.push(req.headers.authorization); installations.push(req.headers["x-holon-installation-uid"]); });
   const [live, plain] = await Promise.all([resourceServer(true), resourceServer(false)]);
   const { endpoint } = live;
-  const contract = { tools: [], resources: [{ uri, outputSchema: z.toJSONSchema(summary) }] };
-  const identity = { name: "script", version: "1", requires: {} };
+  const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] };
+  const identity = { name: "script", version: "1" };
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, authProvider: { token: async () => "external" }, installationUID: "installation-one" } });
   t.after(() => bound.orders.close());
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
@@ -63,7 +62,7 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   const saved = process.env;
   process.env = { ...saved, ORDERS_MCP_URL: endpoint };
   t.after(() => { process.env = saved; });
-  const peer = createApps({ ...identity, requires: { orders: {} } }, { orders: contract });
+  const peer = createApps(identity, { orders: contract });
   const first = next();
   const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
   await first;
@@ -79,8 +78,8 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
-  const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }], resources: [{ uri: "orders://summary", outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
-  const identity = { name: "checkout", version: "1", requires: { orders: {} } };
+  const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }], resources: [{ name: "orders://summary", outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
+  const identity = { name: "checkout", version: "1" };
   const calls: unknown[] = [];
   const controller = new AbortController();
   const session: ToolSession = {
@@ -100,8 +99,10 @@ test("a prepared call reaches the tool it is handed to as the tool-call object",
     readResource: async () => ({ contents: [] }),
   };
   const contract = { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] };
-  const { orders } = bindApps({ name: "checkout", version: "1" }, { orders: contract }, { orders: { session } });
-  await orders.tools.hold({ calls: [orders.tools.get_order.prepare({ id: "o1" }), ownClient("checkout").tools.reorder.prepare({ orderId: "o2" })] });
+  const identity = { name: "com.example/checkout", version: "1" };
+  const { orders } = bindApps(identity, { orders: contract }, { orders: { session } });
+  const { checkout } = createApps(identity, {}, "checkout");
+  await orders.tools.hold({ calls: [orders.tools.get_order.prepare({ id: "o1" }), checkout.tools.reorder.prepare({ orderId: "o2" })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }] }]);
 });
 

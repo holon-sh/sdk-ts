@@ -22,11 +22,11 @@ async function app(t: TestContext, env: Record<string, string>) {
   writeFileSync(join(root, "app.mjs"), `
     import { createApps } from ${imports[0]};
     import { createMcpHandler, McpServer } from ${imports[1]};
-    const identity = { name: "relay-app", version: "1.0.0", requires: { peer: {} } };
+    const identity = { name: "relay-app", version: "1.0.0" };
     export default createMcpHandler(() => {
       const server = new McpServer({ name: "relay-app", version: "1.0.0" });
       server.registerTool("relay", {}, async () => {
-        await createApps(identity, {}).peer.callTool({ name: "echo", arguments: {} });
+        await createApps(identity, { peer: null }).peer.callTool({ name: "echo", arguments: {} });
         return { content: [] };
       });
       return server;

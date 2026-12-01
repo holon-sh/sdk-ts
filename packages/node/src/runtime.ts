@@ -3,12 +3,12 @@ import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, 
 import { events } from "./ext/events.client.js";
 import { downloads, prepare, upload } from "./ext/files.client.js";
 import { isCreateTaskResult, tasks } from "./ext/tasks.client.js";
-import { createLink, environment, extensionResult, patient, schemas, sleep, untilAborted, type Link } from "./link.js";
+import { endpointLink, environment, extensionResult, hostedLink, patient, schemas, sleep, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { ToolCallError } from "./protocol.js";
 import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -25,19 +25,21 @@ export interface EndpointBinding {
   /** Origins the server may name as file upload or download targets, e.g. "https://storage.example.com". Unset, any https origin on a globally reachable address is allowed; set, only these, which may also be http on loopback or have a non-global address. */
   fileOrigins?: string[];
 }
-/** A session something else owns, such as an MCP Apps host relaying for a view. A client bound to it can call tools and read resources. */
-export interface SessionBinding { session: ToolSession }
-export type Binding = EndpointBinding | SessionBinding;
-/** Calling application identity and its declared dependencies. */
-export interface Identity { name: string; version: string; requires?: Record<string, { name?: string; version?: string }> }
-/** Generation-time tool, JSON resource and event schemas. A null contract permits unvalidated callTool requests. */
+type Binding = EndpointBinding | { session: ToolSession };
+/** The calling application. */
+export interface Identity { name: string; version: string }
+/** A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents, and an event by its name with the schema of its data. */
 export interface Contract {
-  tools: Array<{ name: string; inputSchema: Record<string, unknown>; outputSchema?: Record<string, unknown> }>;
-  resources?: Array<{ uri: string; outputSchema: Record<string, unknown> }>;
-  events?: Array<{ name: string; inputSchema?: Record<string, unknown>; payloadSchema?: Record<string, unknown> }>;
+  readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
+  readonly resources?: ReadonlyArray<Listed>;
+  readonly events?: ReadonlyArray<Listed>;
 }
-/** Untyped client returned by the low-level runtime. Generated clients specialize its inputs, outputs, and resources. */
-export type RuntimeClient = ToolClient<Record<string, Record<string, unknown>>, Record<string, unknown>, Record<string, unknown>>;
+type Listed = { readonly name: string; readonly outputSchema?: object };
+type Contracts = Readonly<Record<string, Contract | null>>;
+type Arguments = Record<string, Record<string, unknown>>;
+type Results = Record<string, unknown>;
+/** A client whose inputs, outputs, resources and events have no types. */
+export type RuntimeClient = ToolClient<Arguments, Results, Results, Arguments, Results>;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding> = B extends EndpointBinding ? RuntimeClient : SessionClient<RuntimeClient>;
 /** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
@@ -45,16 +47,13 @@ export interface ToolSession {
   callTool(request: CallToolRequest["params"], options?: CallToolRequestOptions): Promise<CallToolResult | InputRequiredResult>;
   readResource(request: ReadResourceRequest["params"], options?: CacheableRequestOptions): Promise<ReadResourceResult>;
 }
-/** Optional validation and binding resolution hooks. */
+/** Optional validation hook. */
 export interface CreateOptions {
   /** JSON Schema validator factory. A check may set errors, which a failure reports. */
   validator?: (schema: object) => { (value: unknown): boolean; errors?: unknown };
-  /** Binding of an app created without explicit bindings; consulted on every call. */
-  resolve?: (app: string) => EndpointBinding | undefined;
 }
 
 type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
-type Expect = (schema: object, label: string) => (value: unknown) => void;
 
 function defaultValidator(schema: object): Check {
   const compiled = schemas.getValidator(schema);
@@ -66,40 +65,46 @@ function defaultValidator(schema: object): Check {
   return check;
 }
 
-/** Create clients for the bound apps only: a full client for an endpoint binding, a SessionClient for a session binding. Each bound name must be an app the identity or the contracts declare. Used by generated createApps factories. */
-export function bindApps<C extends Record<string, Contract | null>, B extends Record<string, Binding>, R extends string = never>(identity: Identity & { requires?: Record<R, unknown> }, contracts: C, bindings: B & { [A in Exclude<keyof B & string, keyof C | R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A]> } {
-  const selected = Object.fromEntries(Object.keys(bindings).map(name => [name, contracts[name] ?? null]));
-  return createApps(identity, selected, bindings, options) as { readonly [A in keyof B]: Bound<B[A]> };
+/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering. Under the app's own name are its tools, as calls to hand to another app. An app without a contract gets an untyped client. */
+export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeClient } & { readonly [A in O]: OwnClient<Arguments> } {
+  const apps: Record<string, RuntimeClient | OwnClient<Arguments>> = Object.create(null);
+  for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name)), contract);
+  if (own !== undefined) apps[own] = ownClient(own);
+  return Object.freeze(apps) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Construct runtime clients from identity and contracts. Connections open lazily. Explicit and resolved endpoint bindings reuse one session unless scoped is true; <NAME>_MCP_URL bindings use one session per call and act for the caller of the request holon-sh/serve is answering. Close persistent clients on shutdown. Most callers use the generated clients. */
-export function createApps<B extends Binding = EndpointBinding>(identity: Identity, contracts: Record<string, Contract | null>, bindings?: Record<string, B>, options?: CreateOptions): Readonly<Record<string, Bound<B>>> {
-  const { validator = defaultValidator, resolve = environment } = options ?? {};
+/** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Close persistent clients on shutdown. */
+export function bindApps<R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A]> } {
+  const apps: Record<string, SessionClient<RuntimeClient>> = Object.create(null);
+  for (const [name, binding] of Object.entries<Binding>(bindings)) {
+    const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding);
+    apps[name] = client(link, requires[name] ?? null, options);
+  }
+  return Object.freeze(apps) as { readonly [A in keyof B]: Bound<B[A]> };
+}
+
+function client(link: EndpointLink, contract: Contract | null): RuntimeClient;
+function client(link: Link, contract: Contract | null, options?: CreateOptions): SessionClient<RuntimeClient>;
+function client(link: Link, contract: Contract | null, { validator = defaultValidator }: CreateOptions = {}): SessionClient<RuntimeClient> {
   const expect: Expect = (schema, label) => {
     let check: Check | undefined;
     return value => {
+      if (!schema) return;
       check ??= validator(schema);
       if (!check(value)) throw new Error(`Invalid ${label}: ${JSON.stringify(check.errors)}`);
     };
   };
-  const apps: Record<string, SessionClient<RuntimeClient>> = Object.create(null);
-  // Without explicit bindings, every declared dependency gets a client; those without a contract are untyped.
-  const members: Record<string, Contract | null> = { ...(bindings ? {} : Object.fromEntries(Object.keys(identity.requires ?? {}).map(name => [name, null]))), ...contracts };
-  for (const [name, contract] of Object.entries(members)) {
-    const link = createLink(identity, name, bindings ? { binding: bindings[name] } : { resolve });
-    const calls = tools(link, contract, expect);
-    apps[name] = Object.freeze({
-      ...calls,
-      resources: resources(link, contract, expect),
-      ...(!link.hosted && {
-        ...tasks(link, calls.callTool),
-        listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
-        ext: Object.freeze({ events: events(link, contract, expect) }),
-        close: link.close,
-      }),
-    });
-  }
-  return Object.freeze(apps) as Readonly<Record<string, Bound<B>>>;
+  const calls = tools(link, contract, expect);
+  return Object.freeze({
+    ...calls,
+    resources: resources(link, contract, expect),
+    ...(!link.hosted && {
+      ...tasks(link, calls.callTool),
+      listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
+      ext: Object.freeze({ events: events(link, contract, expect) }),
+      close: link.close,
+    }),
+  });
 }
 
 // Object methods JavaScript calls implicitly; tools with these names stay reachable through callTool.
@@ -107,7 +112,7 @@ const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleStri
 
 function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "tools"> {
   const { name } = link;
-  const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, output: definition.outputSchema && expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
+  const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
   const call = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
@@ -152,17 +157,17 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
       }
     });
     if (isInputRequiredResult(result) || isCreateTaskResult(request, result)) return result;
-    if (!result.isError) tool?.output?.(result.structuredContent);
+    if (!result.isError) tool?.expectOutput(result.structuredContent);
     // isError tells ToolResult's success variant from its error variant.
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const callTool = call as RuntimeClient["callTool"];
   const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
-  for (const [toolName, { output }] of definitions) if (!reserved.has(toolName)) {
+  for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
     const run = async (input: Record<string, unknown>, options?: ToolCallOptions) => {
       const result = await callTool({ name: toolName, arguments: input }, options);
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
-      return output ? result.structuredContent : result;
+      return definition.outputSchema ? result.structuredContent : result;
     };
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
@@ -173,17 +178,17 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
 function resources(link: Link, contract: Contract | null, expect: Expect): SessionClient<RuntimeClient>["resources"] {
   const { name } = link;
   const resources: Record<string, SessionClient<RuntimeClient>["resources"][string]> = Object.create(null);
-  for (const resource of contract?.resources ?? []) {
-    const check = expect(resource.outputSchema, `contents from ${name} ${resource.uri}`);
+  for (const { name: uri, outputSchema } of contract?.resources ?? []) {
+    const check = expect(outputSchema, `contents from ${name} ${uri}`);
     const parse = (result: ReadResourceResult): unknown => {
       const [content] = result.contents;
-      if (!content || !("text" in content)) throw new Error(`Invalid contents from ${name} ${resource.uri}: no text content`);
+      if (!content || !("text" in content)) throw new Error(`Invalid contents from ${name} ${uri}: no text content`);
       const value = JSON.parse(content.text);
       check(value);
       return value;
     };
-    const read = async (options?: CallOptions) => parse(await link.session(options, client => client.readResource({ uri: resource.uri }, patient(options))));
-    if (link.hosted) { resources[resource.uri] = Object.freeze({ read }); continue; }
+    const read = async (options?: CallOptions) => parse(await link.session(options, client => client.readResource({ uri }, patient(options))));
+    if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
       // An abort ends the wait between attempts early instead of failing it.
@@ -195,11 +200,11 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
           const { client } = current;
           if (!(await current.capabilities())?.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
           let reads = Promise.resolve();
-          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri: resource.uri }, patient({ signal, cacheMode: "bypass" })))))
+          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal, cacheMode: "bypass" })))))
             .catch(error => { failure ??= error; return current.close(); }));
-          client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === resource.uri) void refresh(); });
-          const subscription = await client.listen({ resourceSubscriptions: [resource.uri] }, { signal });
-          if (!subscription.honoredFilter.resourceSubscriptions?.includes(resource.uri)) throw new Error(`${name} did not accept a subscription to ${resource.uri}.`);
+          client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === uri) void refresh(); });
+          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal });
+          if (!subscription.honoredFilter.resourceSubscriptions?.includes(uri)) throw new Error(`${name} did not accept a subscription to ${uri}.`);
           established = true;
           await refresh();
           await subscription.closed;
@@ -212,13 +217,13 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
         if (failure && !established) throw failure;
       }
     };
-    resources[resource.uri] = Object.freeze({ read, watch });
+    resources[uri] = Object.freeze({ read, watch });
   }
   return Object.freeze(resources);
 }
 
 const toolCall = (app: string, name: string) => (input: Record<string, unknown>): ToolCall => ({ app, name, arguments: input });
 
-export function ownClient(app: string): OwnClient<Record<string, Record<string, unknown>>> {
+function ownClient(app: string): OwnClient<Arguments> {
   return Object.freeze({ tools: new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !reserved.has(name) ? { prepare: toolCall(app, name) } : undefined }) });
 }

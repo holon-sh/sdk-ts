@@ -4,7 +4,7 @@ import { createServer, request } from "node:http";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
-import { createApps } from "holon-sh/runtime";
+import { bindApps, createApps } from "holon-sh/runtime";
 import { actAs } from "holon-sh/context";
 import { EXTENSION } from "holon-sh/ext/files";
 import { listen, serve } from "./helpers.ts";
@@ -16,7 +16,7 @@ function orders(_meta?: Record<string, unknown>) {
 }
 
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
-const identity = { name: "checkout", version: "1", requires: { orders: {}, payments: {} } };
+const identity = { name: "checkout", version: "1" };
 
 function environment(t: TestContext, variables: Record<string, string>) {
   const saved = process.env;
@@ -37,7 +37,7 @@ async function refusingDiscovery(t: TestContext, target: string) {
   }));
 }
 
-test("a resolved binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment fallback is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
+test("an explicit binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
   const { endpoint } = await serve(t, () => orders(), req => authorization.add(req.headers.authorization));
@@ -52,18 +52,17 @@ test("a resolved binding keeps one session and reconnects after close, clients d
     }
     return fetch(input, init);
   };
-  const resolved = createApps(identity, { orders: contract }, undefined, { resolve: app => app === "orders" ? { endpoint, fetch: counting } : undefined });
-  await resolved.orders.tools.get_order({ id: "a" });
-  await resolved.orders.tools.get_order({ id: "b" });
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } });
+  await bound.orders.tools.get_order({ id: "a" });
+  await bound.orders.tools.get_order({ id: "b" });
   assert.equal(connections, 1);
   const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": { upload: {}, download: {} } } };
   assert.deepEqual(capabilities, capabilities.map(() => declared));
-  await resolved.orders.close();
-  await resolved.orders.tools.get_order({ id: "c" });
+  await bound.orders.close();
+  await bound.orders.tools.get_order({ id: "c" });
   assert.equal(connections, 2);
-  await resolved.orders.close();
-  const apps = createApps(identity, { orders: contract });
-  // The Node environment fallback is consulted on every call.
+  await bound.orders.close();
+  const apps = createApps(identity, { payments: null });
   process.env.PAYMENTS_MCP_URL = endpoint;
   // payments has no contract: an untyped client that calls any tool without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
   for (const [id, token, header] of [["d", "", undefined], ["e", "secret", "Bearer secret"]]) {
