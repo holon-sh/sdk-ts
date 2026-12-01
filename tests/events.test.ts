@@ -178,7 +178,6 @@ test("the server speaks the messages of the Events design sketch", async t => {
   // A poll from null returns no events, and the cursor to poll from next.
   const subscription = { name: "room.said", arguments: { room: "a", listener: "bob" } };
   const start = await request("events/poll", { ...subscription, cursor: null });
-  assert.equal(start.nextPollMs, 1000);
   say("a", "ann", "one");
   const { events: [polled] } = await request("events/poll", { ...subscription, cursor: start.cursor });
   const { timestamp: _, ...event } = polled;

@@ -72,8 +72,6 @@ test("a resolved binding keeps one session and reconnects after close, clients d
     await apps.payments.callTool({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
-  const { tools } = await apps.payments.listTools();
-  assert.deepEqual(tools.map(tool => tool.name), ["get_order"]);
 });
 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };

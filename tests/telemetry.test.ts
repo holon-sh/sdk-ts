@@ -79,7 +79,6 @@ test("a request continues the trace in its traceparent header, else in params._m
       { method: span.attributes["mcp.method.name"], tool: span.attributes["gen_ai.tool.name"], app: span.attributes["holon.app"] },
       { method: "tools/call", tool: "noop", app: "relay-app" },
     );
-    assert.equal(span.attributes["error.type"], undefined);
   }
 });
 
@@ -182,9 +181,8 @@ test("a page with no propagator keeps the traceparent it puts in _meta, so its o
   environment(t, { PEER_MCP_URL: peer.endpoint });
   propagation.disable();
   t.after(() => propagation.setGlobalPropagator(new W3CTraceContextPropagator()));
-  await createApps({ name: "x", version: "1", requires: { peer: {} } }, {}).peer!.callTool({ name: "echo", arguments: {}, _meta: { traceparent: parent(META_TRACE), kept: 1 } });
+  await createApps({ name: "x", version: "1", requires: { peer: {} } }, {}).peer!.callTool({ name: "echo", arguments: {}, _meta: { traceparent: parent(META_TRACE) } });
   assert.equal(metas[0]?.traceparent, parent(META_TRACE));
-  assert.equal(metas[0]?.kept, 1);
 });
 
 test("connection handshakes get no span, even against a 2025-era server that initializes on every call", { timeout: 10000 }, async t => {

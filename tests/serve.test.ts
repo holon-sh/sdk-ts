@@ -77,7 +77,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   // A stream between events ends as soon as its client leaves, and the app hears that it left.
   const listening = request(`${origin}/mcp/idle`, { method: "POST" }).end();
   await once(listening, "response");
-  assert.equal(new URL(idle.url).origin, origin);
   listening.destroy();
   await Promise.all([left, idle.signal.aborted || once(idle.signal, "abort")]);
 

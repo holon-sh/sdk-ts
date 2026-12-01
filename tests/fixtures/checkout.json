@@ -1,0 +1,189 @@
+{
+  "generate": {
+    "target": "node",
+    "identity": {
+      "name": "checkout",
+      "version": "1"
+    },
+    "requires": {
+      "orders": {
+        "name": "orders",
+        "version": "1"
+      },
+      "with-hyphen": {
+        "name": "orders",
+        "version": "1"
+      }
+    },
+    "contracts": {
+      "orders": {
+        "resources": [
+          {
+            "outputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "total": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "total"
+              ],
+              "type": "object"
+            },
+            "uri": "orders://summary"
+          }
+        ],
+        "tools": [
+          {
+            "inputSchema": {
+              "$defs": {
+                "OrderId": {
+                  "type": "string"
+                }
+              },
+              "properties": {
+                "count": {
+                  "default": 5,
+                  "type": "number"
+                },
+                "orderId": {
+                  "$ref": "#/$defs/OrderId"
+                }
+              },
+              "required": [
+                "orderId"
+              ],
+              "type": "object"
+            },
+            "name": "get_order",
+            "outputSchema": {
+              "$defs": {
+                "Total": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false,
+              "properties": {
+                "total": {
+                  "$ref": "#/$defs/Total"
+                }
+              },
+              "required": [
+                "total"
+              ],
+              "type": "object"
+            }
+          },
+          {
+            "inputSchema": {
+              "properties": {
+                "call": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "call"
+              ],
+              "type": "object"
+            },
+            "name": "hold"
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "type": "object"
+            },
+            "name": "then"
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "type": "object"
+            },
+            "name": "toJSON"
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "type": "object"
+            },
+            "name": "unknown_output"
+          }
+        ]
+      },
+      "with-hyphen": {
+        "tools": [
+          {
+            "inputSchema": {
+              "$defs": {
+                "OrderId": {
+                  "type": "string"
+                }
+              },
+              "properties": {
+                "count": {
+                  "default": 5,
+                  "type": "number"
+                },
+                "orderId": {
+                  "$ref": "#/$defs/OrderId"
+                }
+              },
+              "required": [
+                "orderId"
+              ],
+              "type": "object"
+            },
+            "name": "get_order",
+            "outputSchema": {
+              "$defs": {
+                "Total": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false,
+              "properties": {
+                "total": {
+                  "$ref": "#/$defs/Total"
+                }
+              },
+              "required": [
+                "total"
+              ],
+              "type": "object"
+            }
+          },
+          {
+            "inputSchema": {
+              "additionalProperties": false,
+              "type": "object"
+            },
+            "name": "then"
+          }
+        ]
+      }
+    },
+    "app": "checkout",
+    "own": "checkout",
+    "own_tools": {
+      "tools": [
+        {
+          "name": "reorder",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "orderId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "orderId"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
