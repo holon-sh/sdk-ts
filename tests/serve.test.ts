@@ -83,6 +83,13 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const { body: _, ...head } = await get(origin, "/app.mjs", "HEAD");
   assert.deepEqual(head, { ...page, type: "text/javascript; charset=utf-8" });
   assert.deepEqual(await get(origin, "/data"), { ...page, type: "application/octet-stream", body: "bytes" });
+  // A video plays from ranges of its bytes. One past the end is refused, and two at once get the whole file.
+  const ranges = [["bytes=0-1", 206, "by", "bytes 0-1/5"], ["bytes=-2", 206, "es", "bytes 3-4/5"], ["bytes=3-", 206, "es", "bytes 3-4/5"], ["bytes=1-99", 206, "ytes", "bytes 1-4/5"], ["bytes=5-", 416, "", "bytes */5"], ["bytes=0-1,3-4", 200, "bytes", undefined]] as const;
+  for (const [range, status, body, contentRange] of ranges) {
+    const response = await globalThis.fetch(`${origin}/data`, { headers: { range } });
+    assert.deepEqual([response.status, await response.text(), response.headers.get("content-range") ?? undefined, response.headers.get("accept-ranges")], [status, body, contentRange, "bytes"], range);
+  }
+  assert.equal((await globalThis.fetch(`${origin}/data`)).headers.get("content-length"), "5");
   const missing = [["/", "POST"], ["/missing"], ["/.env"], ["/%2Eenv"], ["/escape"]];
   for (const [path, method] of missing) assert.equal((await get(origin, path!, method)).status, 404, `${method ?? "GET"} ${path}`);
 
