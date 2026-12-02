@@ -146,7 +146,22 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   // Like Holon, take the type from the MIME database, and call text UTF-8, which a built page is.
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
-  res.writeHead(200, { "content-type": contentType, "x-content-type-options": "nosniff" }).end(file.contents);
+  const headers = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+  const { contents } = file;
+  const size = contents.length;
+  // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
+  // under If-Range, whose validator no file here has, gets the whole file instead (§13.1.5, §14.2).
+  const asked = req.headers["if-range"] === undefined && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+  if (asked && (asked[1] || asked[2])) {
+    const [first, last] = asked[1] ? [Number(asked[1]), asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1] : [size - Number(asked[2]), size - 1];
+    if (first >= size || last < 0) return void res.writeHead(416, { ...headers, "content-range": `bytes */${size}` }).end();
+    if (first <= last) {
+      const part = contents.subarray(Math.max(first, 0), last + 1);
+      res.writeHead(206, { ...headers, "content-range": `bytes ${Math.max(first, 0)}-${last}/${size}`, "content-length": part.length });
+      return void res.end(part);
+    }
+  }
+  res.writeHead(200, { ...headers, "content-length": size }).end(contents);
 }
 
 // createMcpHandler's default limit on a request body. A bigger body gets no span; the handler refuses it or, with a higher
