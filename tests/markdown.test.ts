@@ -31,8 +31,10 @@ async function start(t: TestContext, files: Record<string, string>) {
 }
 
 test("a page's Markdown is what its main element shows a reader", async t => {
-  const get = await start(t, { "index.html": '<nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>' });
-  assert.equal((await get("/index.md")).body, "# Home\n");
+  const get = await start(t, {
+    "index.html": '<main hidden>Old</main><nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><pre>a\n  b<span hidden>c</span></pre><script>run()</script></main>',
+  });
+  assert.equal((await get("/index.md")).body, "# Home\n\n```\na\n  b\n```\n");
 });
 
 test("a request gets a page's Markdown when its Accept prefers Markdown to HTML", async t => {

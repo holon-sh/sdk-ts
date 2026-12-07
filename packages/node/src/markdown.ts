@@ -42,9 +42,12 @@ function ows(value: string): string {
   return value.slice(start, end);
 }
 
-const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" })
-  .remove(["script", "style", "template", "noscript"])
-  .addRule("hidden", { filter: node => node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true", replacement: () => "" });
+const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
+  filter: "pre",
+  replacement: (_, node) => `\n\n\`\`\`\n${node.textContent}\n\`\`\`\n\n`,
+});
+
+const unshown = new Set(["script", "style", "template", "noscript"]);
 
 /**
  * A page's Markdown: its [main] element, or else its body, without the elements a reader is not shown.
@@ -53,8 +56,18 @@ const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fen
  */
 export function markdown(html: string): string {
   const document = parse(html);
+  prune(document);
   const root = find(document, "main") ?? find(document, "body");
   return `${root ? turndown.turndown(serializeOuter(root)) : ""}\n`;
+}
+
+function prune(node: DefaultTreeAdapterTypes.ParentNode): void {
+  for (const child of [...node.childNodes]) {
+    if (!defaultTreeAdapter.isElementNode(child)) continue;
+    const shown = !unshown.has(child.tagName) && !child.attrs.some(({ name, value }) => name === "hidden" || (name === "aria-hidden" && value === "true"));
+    if (shown) prune(child);
+    else defaultTreeAdapter.detachNode(child);
+  }
 }
 
 function find(node: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element | undefined {
