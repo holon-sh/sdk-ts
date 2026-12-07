@@ -41,7 +41,7 @@ test("a request gets a page's Markdown when its Accept prefers Markdown to HTML"
   const cases = [
     ["text/markdown", markdownType],
     ["*/*", "text/html; charset=utf-8"],
-    ["text/markdown, text/html", markdownType],
+    ["text/html, text/markdown", markdownType],
     ["text/html, text/markdown;q=0.5", "text/html; charset=utf-8"],
     ["text/markdown;q=0", "text/html; charset=utf-8"],
   ] as const;
