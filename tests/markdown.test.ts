@@ -32,6 +32,8 @@ async function start(t: TestContext, files: Record<string, string>) {
 
 test("a page converts to Markdown by the same rules in every Holon SDK", async t => {
   const cases: Array<{ rule: string; html: string; markdown: string }> = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/markdown.json"), "utf8"));
+  const code = "`a".repeat(150_000);
+  cases.push({ rule: "A long code block keeps its content", html: `<pre>${code}</pre>`, markdown: `\`\`\`\n${code}\n\`\`\`\n` });
   const get = await start(t, Object.fromEntries(cases.map(({ html }, at) => [`${at}.html`, html])));
   for (const [at, { rule, markdown }] of cases.entries()) assert.deepEqual((await get(`/${at}.html.md`)).body, markdown, rule);
 });
@@ -44,6 +46,8 @@ test("a request gets a page's Markdown when its Accept prefers Markdown to HTML"
     ["text/html, text/markdown", markdownType],
     ["text/html, text/markdown;q=0.5", "text/html; charset=utf-8"],
     ["text/markdown;q=0", "text/html; charset=utf-8"],
+    ["text/html;q=0, text/*;q=0.4, */*;q=0.8", markdownType],
+    ["text/html;q=0.4, text/markdown;q=1.1", "text/html; charset=utf-8"],
   ] as const;
   for (const [accept, type] of cases) {
     const response = await get("/", accept);
@@ -63,6 +67,7 @@ test("an HTML page links to its Markdown twin, which a .md path serves, and an a
   const twins = [
     ["/", "<index.md>", "/index.md", "# Home\n"],
     ["/docs", "<docs/index.md>", "/docs/index.md", "# Docs\n"],
+    ["/docs/", "<index.md>", "/docs/index.md", "# Docs\n"],
     ["/about.html", "<about.html.md>", "/about.html.md", "# About\n"],
   ] as const;
   for (const [page, reference, twin, markdown] of twins) {
