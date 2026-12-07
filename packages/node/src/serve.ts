@@ -153,12 +153,11 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
   if (type === "text/html") {
-    // A page names its Markdown twin in a Link (RFC 8288 §3), and Vary says that Accept chooses between them (RFC 9110 §12.5.5).
-    const last = url.pathname.slice(url.pathname.lastIndexOf("/") + 1);
-    const reference = file.index ? (last ? `${last}/index.md` : "index.md") : `${last}.md`;
+    const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
+    const reference = twin.slice(url.pathname.lastIndexOf("/") + 1);
     Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
     if (prefersMarkdown(req.headers.accept)) {
-      const own = await page(directory, file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`);
+      const own = await page(directory, twin);
       const body = own ? own.contents : markdown(file.contents.toString());
       return void res.writeHead(200, { "content-type": own ? markdownType : convertedType, "x-content-type-options": "nosniff", vary: "Accept" }).end(body);
     }

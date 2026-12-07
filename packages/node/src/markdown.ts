@@ -1,7 +1,8 @@
-import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from "parse5";
 
 type Node = DefaultTreeAdapterTypes.Node;
 type Element = DefaultTreeAdapterTypes.Element;
+const { isElementNode: isElement, isTextNode } = defaultTreeAdapter;
 
 /**
  * Markdown's media type with the charset that [RFC 7763 §2] requires, and the type of a converted page, whose tables are
@@ -21,19 +22,17 @@ export const convertedType: string = `${markdownType}; variant=GFM`;
  * [qvalue]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
  */
 export function prefersMarkdown(accept = ""): boolean {
-  const ranges = accept.split(",").flatMap(range => {
-    const [type = "", ...parameters] = range.split(";").map(part => part.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase());
+  const ranges = new Map<string, number>();
+  for (const range of accept.toLowerCase().split(",")) {
+    const [type = "", ...parameters] = range.split(";").map(part => part.replace(/^[ \t]+|[ \t]+$/g, ""));
     const q = parameters.find(parameter => parameter.startsWith("q="))?.slice("q=".length) ?? "1";
-    return /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q) ? [{ type, q: Number(q) }] : [];
-  });
-  const quality = (type: string) => {
-    const [major] = type.split("/");
-    const range = [type, `${major}/*`, "*/*"].map(name => ranges.find(range => range.type === name)).find(Boolean);
-    return { q: range?.q ?? 0, named: range?.type === type };
-  };
-  const markdown = quality("text/markdown");
-  const html = quality("text/html");
-  return markdown.q > 0 && (markdown.q > html.q || (markdown.q === html.q && markdown.named));
+    if (!ranges.has(type) && /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q)) ranges.set(type, Number(q));
+  }
+  const wildcard = ranges.get("text/*") ?? ranges.get("*/*") ?? 0;
+  const named = ranges.get("text/markdown");
+  const markdown = named ?? wildcard;
+  const html = ranges.get("text/html") ?? wildcard;
+  return markdown > 0 && (markdown > html || (markdown === html && named !== undefined));
 }
 
 export function markdown(html: string): string {
@@ -58,7 +57,7 @@ function block(name: string): boolean {
 }
 
 function words(node: Node): string {
-  return node.nodeName === "#text" && "value" in node ? escape(node.value.replace(/[ \t\n\f\r]+/g, " ")) : "";
+  return isTextNode(node) ? escape(node.value.replace(/[ \t\n\f\r]+/g, " ")) : "";
 }
 
 function children(node: Node): Node[] {
@@ -71,10 +70,6 @@ function attribute(element: Element, name: string): string | undefined {
 
 function tokens(element: Element, name: string): string[] {
   return (attribute(element, name) ?? "").toLowerCase().split(/[ \t\n\f\r]+/).filter(Boolean);
-}
-
-function isElement(node: Node): node is Element {
-  return "tagName" in node;
 }
 
 function find(node: Node, matches: (element: Element) => boolean): Element | undefined {
@@ -98,7 +93,7 @@ function shown(element: Element): boolean {
 }
 
 function text(node: Node): string {
-  return "value" in node && node.nodeName === "#text" ? node.value : children(node).map(text).join("");
+  return isTextNode(node) ? node.value : children(node).map(text).join("");
 }
 
 function blocks(node: Node): string[] {
@@ -136,7 +131,7 @@ function blockOf(element: Element): string[] | undefined {
   }
   if (name === "p" || containers.has(name)) return blocks(element);
   if (name === "hr") return ["***"];
-  if (name === "pre") return collapse(text(element)) ? [fenced(element)] : [];
+  if (name === "pre") return fenced(element);
   if (name === "blockquote") {
     const quoted = blocks(element).join("\n\n");
     return quoted ? [quoted.split("\n").map(line => (line ? `> ${line}` : ">")).join("\n")] : [];
@@ -194,7 +189,7 @@ function table(element: Element): string[] {
       .filter((cell): cell is Element => isElement(cell) && (cell.tagName === "td" || cell.tagName === "th") && shown(cell))
       .map(cell => lines(inlineOf(cell, true)).join(" ")),
   );
-  const width = Math.max(0, ...cells.map(row => row.length));
+  const width = cells.reduce((width, row) => Math.max(width, row.length), 0);
   if (!width) return [];
   const line = (row: string[]) => `| ${Array.from({ length: width }, (_, at) => row[at] ?? "").join(" | ")} |`;
   const [header = [], ...body] = cells;
@@ -207,12 +202,13 @@ function table(element: Element): string[] {
  * [fenced code block]: https://spec.commonmark.org/0.31.2/#fenced-code-blocks
  * [`language-` class]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-code-element
  */
-function fenced(pre: Element): string {
+function fenced(pre: Element): string[] {
+  const content = text(pre).replace(/\n$/, "");
+  if (!collapse(content)) return [];
   const code = find(pre, element => element.tagName === "code");
   const language = [...tokens(pre, "class"), ...(code ? tokens(code, "class") : [])].find(name => name.startsWith("language-"))?.slice("language-".length) ?? "";
-  const content = text(pre).replace(/\n$/, "");
-  const fence = "`".repeat(Math.max(3, ...Array.from(content.matchAll(/`+/g), ([run]) => run.length + 1)));
-  return `${fence}${language}\n${content}\n${fence}`;
+  const fence = backtickFence(content, 3);
+  return [`${fence}${language}\n${content}\n${fence}`];
 }
 
 /**
@@ -221,9 +217,14 @@ function fenced(pre: Element): string {
  * [code span]: https://spec.commonmark.org/0.31.2/#code-spans
  */
 function span(code: string): string {
-  const fence = "`".repeat(Math.max(1, ...Array.from(code.matchAll(/`+/g), ([run]) => run.length + 1)));
+  const fence = backtickFence(code, 1);
   const pad = code.startsWith("`") || code.endsWith("`") ? " " : "";
   return `${fence}${pad}${code}${pad}${fence}`;
+}
+
+function backtickFence(content: string, length: number): string {
+  for (const [run] of content.matchAll(/`+/g)) length = Math.max(length, run.length + 1);
+  return "`".repeat(length);
 }
 
 /**
