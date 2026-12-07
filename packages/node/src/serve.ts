@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { holder, type Answering } from "./holder.js";
-import { convertedType, markdown, markdownType, prefersMarkdown } from "./markdown.js";
+import { markdown, markdownType, prefersMarkdown } from "./markdown.js";
 import { setupTelemetry } from "./telemetry.node.js";
 import { appName, context, finish, incoming, isTraced, messageOf, ResponseWatcher, startServer, trace, type Message } from "./telemetry.js";
 
@@ -146,7 +146,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   if (!file) {
     const source = url.pathname.endsWith(".md") && (await twinned(directory, url.pathname));
     if (!source) return void (await missing(directory, url.pathname, req, res));
-    return void res.writeHead(200, { "content-type": convertedType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
+    return void res.writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
   }
   // Like Holon, take the type from the MIME database, and call text UTF-8, which a built page is.
   const type = mime.getType(file.name) ?? "application/octet-stream";
@@ -160,7 +160,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       const own = await page(directory, twin);
       const authored = own?.index === false ? own.contents : undefined;
       return void res
-        .writeHead(200, { "content-type": authored ? markdownType : convertedType, "x-content-type-options": "nosniff", vary: "Accept" })
+        .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
         .end(authored ?? markdown(file.contents.toString()));
     }
   }
@@ -293,5 +293,5 @@ async function missing(directory: URL | undefined, pathname: string, req: Incomi
   const home = directory && (await page(directory, "/"));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
   const next = home ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
-  res.writeHead(404, { "content-type": convertedType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
+  res.writeHead(404, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
 }
