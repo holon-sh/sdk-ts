@@ -63,6 +63,5 @@ const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
 export function markdown(html: string): string {
   const document = createDocument(html);
   for (const element of document.querySelectorAll('script, style, template, noscript, [hidden], [aria-hidden="true"]')) element.remove();
-  const root = document.querySelector("main") ?? document.body;
-  return `${root ? turndown.turndown(root) : ""}\n`;
+  return `${turndown.turndown(document.querySelector("main") ?? document.body ?? "")}\n`;
 }
