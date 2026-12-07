@@ -1,13 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { serve } from "holon-sh/serve";
 import { temporary } from "./helpers.ts";
 
-const markdownType = "text/markdown; charset=utf-8; variant=GFM";
+const markdownType = "text/markdown; charset=utf-8";
 
 async function start(t: TestContext, files: Record<string, string>) {
   const root = temporary(t);
@@ -30,12 +30,13 @@ async function start(t: TestContext, files: Record<string, string>) {
   };
 }
 
-test("a page converts to Markdown by the same rules in every Holon SDK", async t => {
-  const cases: Array<{ rule: string; html: string; markdown: string }> = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures/markdown.json"), "utf8"));
-  const code = "`a".repeat(150_000);
-  cases.push({ rule: "A long code block keeps its content", html: `<pre>${code}</pre>`, markdown: `\`\`\`\n${code}\n\`\`\`\n` });
-  const get = await start(t, Object.fromEntries(cases.map(({ html }, at) => [`${at}.html`, html])));
-  for (const [at, { rule, markdown }] of cases.entries()) assert.deepEqual((await get(`/${at}.html.md`)).body, markdown, rule);
+test("a page's Markdown is what its main element shows a reader", async t => {
+  const get = await start(t, {
+    "index.html": '<main hidden>Old</main><nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><pre>a\n```\n  b<span hidden>c</span></pre><h2>Next</h2><script>run()</script></main>',
+  });
+  assert.equal((await get("/index.md")).body, "# Home\n\n````\na\n```\n  b\n````\n\n## Next\n");
+  const blank = await start(t, { "index.html": "<body hidden>Draft</body>" });
+  assert.deepEqual([(await blank("/index.md")).status, (await blank("/index.md")).body], [200, "\n"]);
 });
 
 test("a request gets a page's Markdown when its Accept prefers Markdown to HTML", async t => {
