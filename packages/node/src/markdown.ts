@@ -22,7 +22,7 @@ export const convertedType: string = `${markdownType}; variant=GFM`;
  */
 export function prefersMarkdown(accept = ""): boolean {
   const ranges = accept.split(",").flatMap(range => {
-    const [type = "", ...parameters] = range.split(";").map(part => part.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase());
+    const [type = "", ...parameters] = range.split(";").map(part => ows(part).toLowerCase());
     const q = parameters.find(parameter => parameter.startsWith("q="))?.slice("q=".length) ?? "1";
     return /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q) ? [{ type, q: Number(q) }] : [];
   });
@@ -36,6 +36,19 @@ export function prefersMarkdown(accept = ""): boolean {
   return markdown.q > 0 && (markdown.q > html.q || (markdown.q === html.q && markdown.named));
 }
 
+/**
+ * A value without the [optional whitespace] around it.
+ *
+ * [optional whitespace]: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.3
+ */
+function ows(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === " " || value[start] === "\t")) start++;
+  while (end > start && (value[end - 1] === " " || value[end - 1] === "\t")) end--;
+  return value.slice(start, end);
+}
+
 export function markdown(html: string): string {
   const document = parse(html);
   const head = find(document, element => element.tagName === "head");
@@ -45,7 +58,7 @@ export function markdown(html: string): string {
     ["canonical", head && find(head, element => element.tagName === "link" && tokens(element, "rel").includes("canonical")), (element: Element) => attribute(element, "href") ?? ""],
   ] as const;
   const fields = meta.flatMap(([name, element, value]) => (element ? [`${name}: ${JSON.stringify(value(element))}`] : []));
-  const root = find(document, element => element.tagName === "main") ?? find(document, element => element.tagName === "body");
+  const root = find(document, element => element.tagName === "main" && rendered(element)) ?? find(document, element => element.tagName === "body");
   const body = root ? blocks(root).join("\n\n") : "";
   return [fields.length ? `---\n${fields.join("\n")}\n---` : "", body].filter(Boolean).join("\n\n") + "\n";
 }
@@ -97,8 +110,19 @@ function shown(element: Element): boolean {
   return !skipped.has(element.tagName) && attribute(element, "hidden") === undefined && attribute(element, "aria-hidden") !== "true";
 }
 
+/**
+ * Whether an element and every element around it are shown: a page may hold several [main] elements but shows one.
+ *
+ * [main]: https://html.spec.whatwg.org/multipage/grouping-content.html#the-main-element
+ */
+function rendered(element: Element): boolean {
+  const parent = element.parentNode;
+  return shown(element) && (parent === null || !isElement(parent) || rendered(parent));
+}
+
 function text(node: Node): string {
-  return "value" in node && node.nodeName === "#text" ? node.value : children(node).map(text).join("");
+  if ("value" in node && node.nodeName === "#text") return node.value;
+  return isElement(node) && node.tagName === "br" ? "\n" : children(node).map(text).join("");
 }
 
 function blocks(node: Node): string[] {
