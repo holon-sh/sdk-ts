@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { holder, type Answering } from "./holder.js";
+import { convertedType, markdown, markdownType, prefersMarkdown } from "./markdown.js";
 import { setupTelemetry } from "./telemetry.node.js";
 import { appName, context, finish, incoming, isTraced, messageOf, ResponseWatcher, startServer, trace, type Message } from "./telemetry.js";
 
@@ -140,13 +141,29 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     end(await pipeline(Readable.fromWeb(reentered), res).then(() => undefined, () => "transport"));
     return;
   }
-  if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void res.writeHead(404).end();
+  if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
   const file = await page(directory, url.pathname);
-  if (!file) return void res.writeHead(404).end();
+  if (!file) {
+    const source = url.pathname.endsWith(".md") && (await twinned(directory, url.pathname));
+    if (!source) return void (await missing(directory, url.pathname, req, res));
+    return void res.writeHead(200, { "content-type": convertedType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
+  }
   // Like Holon, take the type from the MIME database, and call text UTF-8, which a built page is.
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
-  const headers = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+  const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+  if (type === "text/html") {
+    const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
+    const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
+    Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
+    if (prefersMarkdown(req.headers.accept)) {
+      const own = await page(directory, twin);
+      const authored = own?.index === false ? own.contents : undefined;
+      return void res
+        .writeHead(200, { "content-type": authored ? markdownType : convertedType, "x-content-type-options": "nosniff", vary: "Accept" })
+        .end(authored ?? markdown(file.contents.toString()));
+    }
+  }
   const { contents } = file;
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
@@ -247,17 +264,34 @@ function principalOf(token: string): Fields | null | undefined {
   return typed ? principal : undefined;
 }
 
-async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer } | undefined> {
+async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
   if (/\/(\.|%2e)/i.test(pathname)) return;
   try {
     const root = await realpath(fileURLToPath(directory));
     // The URL parser has resolved every `..`, and a file URL may not encode `/`, so no name leads out of the directory.
     let name = await realpath(fileURLToPath(new URL(`.${pathname}`, directory)));
-    if ((await stat(name)).isDirectory()) name = await realpath(join(name, "index.html"));
+    const index = (await stat(name)).isDirectory();
+    if (index) name = await realpath(join(name, "index.html"));
     const path = relative(root, name);
     if (isAbsolute(path) || path.split(sep)[0] === ".." || !(await stat(name)).isFile()) return;
-    return { name, contents: await readFile(name) };
+    return { name, contents: await readFile(name), index };
   } catch {
     return undefined;
   }
+}
+
+async function twinned(directory: URL, pathname: string) {
+  const base = pathname.slice(0, -".md".length);
+  const index = base.endsWith("/index");
+  const source = await page(directory, index ? base.slice(0, -"index".length) : base);
+  return source && source.index === index && mime.getType(source.name) === "text/html" ? source : undefined;
+}
+
+// A 404 explains itself to a request that prefers Markdown (RFC 9110 §15.5.5).
+async function missing(directory: URL | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
+  if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
+  const home = directory && (await page(directory, "/"));
+  const up = "../".repeat(pathname.split("/").length - 2) || "./";
+  const next = home ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
+  res.writeHead(404, { "content-type": convertedType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
 }
