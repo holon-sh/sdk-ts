@@ -35,6 +35,8 @@ test("a page's Markdown is what its main element shows a reader", async t => {
     "index.html": '<main hidden>Old</main><nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><pre>a\n```\n  b<span hidden>c</span></pre><h2>Next</h2><script>run()</script></main>',
   });
   assert.equal((await get("/index.md")).body, "# Home\n\n````\na\n```\n  b\n````\n\n## Next\n");
+  const blank = await start(t, { "index.html": "<body hidden>Draft</body>" });
+  assert.deepEqual([(await blank("/index.md")).status, (await blank("/index.md")).body], [200, "\n"]);
 });
 
 test("a request gets a page's Markdown when its Accept prefers Markdown to HTML", async t => {

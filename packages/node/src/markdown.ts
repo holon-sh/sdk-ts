@@ -45,12 +45,12 @@ function ows(value: string): string {
 interface Element {
   remove(): void;
 }
-const { createDocument } = createRequire(import.meta.url)("@mixmark-io/domino") as { createDocument(html: string): { body: Element; querySelector(selector: string): Element | null; querySelectorAll(selector: string): Element[] } };
+const { createDocument } = createRequire(import.meta.url)("@mixmark-io/domino") as { createDocument(html: string): { body: Element | null; querySelector(selector: string): Element | null; querySelectorAll(selector: string): Element[] } };
 
 const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
   filter: "pre",
   replacement: (_, { textContent }) => {
-    const fence = "`".repeat(Math.max(3, ...Array.from(textContent.matchAll(/`+/g), ([run]) => run.length + 1)));
+    const fence = "`".repeat(textContent.match(/`+/g)?.reduce((length, run) => Math.max(length, run.length + 1), 3) ?? 3);
     return `\n\n${fence}\n${textContent}\n${fence}\n\n`;
   },
 });
@@ -63,5 +63,6 @@ const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
 export function markdown(html: string): string {
   const document = createDocument(html);
   for (const element of document.querySelectorAll('script, style, template, noscript, [hidden], [aria-hidden="true"]')) element.remove();
-  return `${turndown.turndown(document.querySelector("main") ?? document.body)}\n`;
+  const root = document.querySelector("main") ?? document.body;
+  return `${root ? turndown.turndown(root) : ""}\n`;
 }
