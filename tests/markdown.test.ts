@@ -39,7 +39,7 @@ test("a page converts to Markdown by the same rules in every Holon SDK", async t
 });
 
 test("a request gets a page's Markdown when its Accept prefers Markdown to HTML", async t => {
-  const get = await start(t, { "index.html": "<h1>Home</h1>" });
+  const get = await start(t, { "index.html": "<h1>Home</h1>", "index.md/index.html": "<h1>Other</h1>" });
   const cases = [
     ["text/markdown", markdownType],
     ["*/*", "text/html; charset=utf-8"],
@@ -65,10 +65,10 @@ test("an HTML page links to its Markdown twin, which a .md path serves, and an a
     "data.txt": "text",
   });
   const twins = [
-    ["/", "<index.md>", "/index.md", "# Home\n"],
-    ["/docs", "<docs/index.md>", "/docs/index.md", "# Docs\n"],
-    ["/docs/", "<index.md>", "/docs/index.md", "# Docs\n"],
-    ["/about.html", "<about.html.md>", "/about.html.md", "# About\n"],
+    ["/", "<./index.md>", "/index.md", "# Home\n"],
+    ["/docs", "<./docs/index.md>", "/docs/index.md", "# Docs\n"],
+    ["/docs/", "<./index.md>", "/docs/index.md", "# Docs\n"],
+    ["/about.html", "<./about.html.md>", "/about.html.md", "# About\n"],
   ] as const;
   for (const [page, reference, twin, markdown] of twins) {
     assert.equal((await get(page, "text/html")).link, `${reference}; rel="alternate"; type="text/markdown"`, page);

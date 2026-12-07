@@ -117,15 +117,19 @@ function rendered(element: Element): boolean {
 
 function text(node: Node): string {
   if (isTextNode(node)) return node.value;
-  return isElement(node) && node.tagName === "br" ? "\n" : children(node).map(text).join("");
+  if (isElement(node) && node.tagName === "br") return "\n";
+  return children(node)
+    .filter(child => !isElement(child) || shown(child))
+    .map(text)
+    .join("");
 }
 
 function blocks(node: Node): string[] {
   const out: string[] = [];
   let inline = "";
   const flush = () => {
-    const paragraph = lines(inline).join("\\\n");
-    if (paragraph) out.push(guard(paragraph));
+    const paragraph = lines(inline).map(guard).join("\\\n");
+    if (paragraph) out.push(paragraph);
     inline = "";
   };
   for (const child of children(node)) {
@@ -175,23 +179,24 @@ function blockOf(element: Element): string[] | undefined {
 
 function inlineOf(node: Element, cell: boolean): string {
   const content = () => children(node).map(child => (isElement(child) ? (shown(child) ? inlineOf(child, cell) : "") : words(child))).join("");
+  const piped = (value: string) => (cell ? value.replaceAll("|", "\\|") : value);
   switch (node.tagName) {
     case "br":
       return "\n";
     case "img": {
       const alt = collapse(attribute(node, "alt") ?? "");
       const src = attribute(node, "src");
-      return alt && src !== undefined ? `![${escape(alt)}](${destination(src)})` : "";
+      return alt && src !== undefined ? `![${escape(alt)}](${piped(destination(src))})` : "";
     }
     case "code": {
       const code = collapse(text(node));
-      return code ? span(cell ? code.replaceAll("|", "\\|") : code) : "";
+      return code ? span(piped(code)) : "";
     }
     case "a": {
       const href = attribute(node, "href");
       const label = lines(content()).join(" ") || escape(collapse(attribute(node, "aria-label") ?? ""));
       if (href === undefined) return label;
-      return label ? `[${label}](${destination(href)})` : "";
+      return label ? `[${label}](${piped(destination(href))})` : "";
     }
     default:
       return block(node.tagName) ? ` ${content()} ` : content();

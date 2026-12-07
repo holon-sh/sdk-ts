@@ -154,12 +154,14 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
   if (type === "text/html") {
     const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
-    const reference = twin.slice(url.pathname.lastIndexOf("/") + 1);
+    const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
     Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
     if (prefersMarkdown(req.headers.accept)) {
       const own = await page(directory, twin);
-      const body = own ? own.contents : markdown(file.contents.toString());
-      return void res.writeHead(200, { "content-type": own ? markdownType : convertedType, "x-content-type-options": "nosniff", vary: "Accept" }).end(body);
+      const authored = own?.index === false ? own.contents : undefined;
+      return void res
+        .writeHead(200, { "content-type": authored ? markdownType : convertedType, "x-content-type-options": "nosniff", vary: "Accept" })
+        .end(authored ?? markdown(file.contents.toString()));
     }
   }
   const { contents } = file;
