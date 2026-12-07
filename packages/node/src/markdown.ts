@@ -49,7 +49,10 @@ const { createDocument } = createRequire(import.meta.url)("@mixmark-io/domino") 
 
 const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
   filter: "pre",
-  replacement: (_, node) => `\n\n\`\`\`\n${node.textContent}\n\`\`\`\n\n`,
+  replacement: (_, { textContent }) => {
+    const fence = "`".repeat(Math.max(3, ...Array.from(textContent.matchAll(/`+/g), ([run]) => run.length + 1)));
+    return `\n\n${fence}\n${textContent}\n${fence}\n\n`;
+  },
 });
 
 /**
