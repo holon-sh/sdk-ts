@@ -70,6 +70,7 @@
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.6",
+    "@mixmark-io/domino": "^2.3.0",
     "@modelcontextprotocol/client": "^2.3.1",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@opentelemetry/api": "^1.10.0",
@@ -80,7 +81,6 @@
     "@opentelemetry/sdk-trace": "^3.1.1",
     "ipaddr.js": "^2.5.0",
     "mime": "^4.1.2",
-    "parse5": "^8.1.1",
     "turndown": "^7.2.5",
     "undici": "^7.16.0"
   },

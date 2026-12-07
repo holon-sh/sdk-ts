@@ -1,4 +1,4 @@
-import { defaultTreeAdapter, parse, serializeOuter, type DefaultTreeAdapterTypes } from "parse5";
+import { createRequire } from "node:module";
 import TurndownService from "turndown";
 
 /**
@@ -42,12 +42,15 @@ function ows(value: string): string {
   return value.slice(start, end);
 }
 
+interface Element {
+  remove(): void;
+}
+const { createDocument } = createRequire(import.meta.url)("@mixmark-io/domino") as { createDocument(html: string): { body: Element; querySelector(selector: string): Element | null; querySelectorAll(selector: string): Element[] } };
+
 const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
   filter: "pre",
   replacement: (_, node) => `\n\n\`\`\`\n${node.textContent}\n\`\`\`\n\n`,
 });
-
-const unshown = new Set(["script", "style", "template", "noscript"]);
 
 /**
  * A page's Markdown: its [main] element, or else its body, without the elements a reader is not shown.
@@ -55,27 +58,7 @@ const unshown = new Set(["script", "style", "template", "noscript"]);
  * [main]: https://html.spec.whatwg.org/multipage/grouping-content.html#the-main-element
  */
 export function markdown(html: string): string {
-  const document = parse(html);
-  prune(document);
-  const root = find(document, "main") ?? find(document, "body");
-  return `${root ? turndown.turndown(serializeOuter(root)) : ""}\n`;
-}
-
-function prune(node: DefaultTreeAdapterTypes.ParentNode): void {
-  for (const child of [...node.childNodes]) {
-    if (!defaultTreeAdapter.isElementNode(child)) continue;
-    const shown = !unshown.has(child.tagName) && !child.attrs.some(({ name, value }) => name === "hidden" || (name === "aria-hidden" && value === "true"));
-    if (shown) prune(child);
-    else defaultTreeAdapter.detachNode(child);
-  }
-}
-
-function find(node: DefaultTreeAdapterTypes.ParentNode, tagName: string): DefaultTreeAdapterTypes.Element | undefined {
-  for (const child of node.childNodes) {
-    if (!defaultTreeAdapter.isElementNode(child)) continue;
-    if (child.tagName === tagName) return child;
-    const found = find(child, tagName);
-    if (found) return found;
-  }
-  return undefined;
+  const document = createDocument(html);
+  for (const element of document.querySelectorAll('script, style, template, noscript, [hidden], [aria-hidden="true"]')) element.remove();
+  return `${turndown.turndown(document.querySelector("main") ?? document.body)}\n`;
 }
