@@ -11,6 +11,7 @@ import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { holder, type Answering } from "./holder.js";
 import { markdown, markdownType, prefersMarkdown } from "./markdown.js";
+import { media, player, withPreview } from "./preview.js";
 import { setupTelemetry } from "./telemetry.node.js";
 import { appName, context, finish, incoming, isTraced, messageOf, ResponseWatcher, startServer, trace, type Message } from "./telemetry.js";
 
@@ -144,6 +145,8 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
   const file = await page(directory, url.pathname);
   if (!file) {
+    if (url.pathname === "/og-player.html" && (await previewed(directory))?.video)
+      return void res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" }).end(player);
     const source = url.pathname.endsWith(".md") && (await twinned(directory, url.pathname));
     if (!source) return void (await missing(directory, url.pathname, req, res));
     return void res.writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
@@ -152,6 +155,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+  let { contents } = file;
   if (type === "text/html") {
     const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
     const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
@@ -161,10 +165,11 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       const authored = own?.index === false ? own.contents : undefined;
       return void res
         .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
-        .end(authored ?? markdown(file.contents.toString()));
+        .end(authored ?? markdown(contents.toString()));
     }
+    const preview = await previewed(directory);
+    if (preview) contents = Buffer.from(withPreview(contents.toString(), base(req), url.pathname, preview));
   }
-  const { contents } = file;
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
   // under If-Range, whose validator no file here has, gets the whole file instead (§13.1.5, §14.2).
@@ -265,6 +270,11 @@ function principalOf(token: string): Fields | null | undefined {
 }
 
 async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
+  const found = await locate(directory, pathname);
+  return found && readFile(found.name).then(contents => ({ ...found, contents }), () => undefined);
+}
+
+async function locate(directory: URL, pathname: string): Promise<{ name: string; index: boolean } | undefined> {
   if (/\/(\.|%2e)/i.test(pathname)) return;
   try {
     const root = await realpath(fileURLToPath(directory));
@@ -274,10 +284,20 @@ async function page(directory: URL, pathname: string): Promise<{ name: string; c
     if (index) name = await realpath(join(name, "index.html"));
     const path = relative(root, name);
     if (isAbsolute(path) || path.split(sep)[0] === ".." || !(await stat(name)).isFile()) return;
-    return { name, contents: await readFile(name), index };
+    return { name, index };
   } catch {
     return undefined;
   }
+}
+
+async function previewed(directory: URL) {
+  const [png, video] = await Promise.all([locate(directory, "/og.png"), locate(directory, "/og.mp4")]);
+  return png && media(png.name, video !== undefined).catch(() => undefined);
+}
+
+function base(req: IncomingMessage) {
+  const forwarded = (name: string) => req.headersDistinct[name]?.[0]?.split(",")[0]!.trim();
+  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}${forwarded("x-forwarded-prefix")?.replace(/\/+$/, "") ?? ""}`;
 }
 
 async function twinned(directory: URL, pathname: string) {

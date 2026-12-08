@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { request, type IncomingMessage } from "node:http";
-import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -13,8 +12,8 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { actAs } from "holon-sh/context";
 import { bindApps, createApps, type CompleteResult } from "holon-sh/runtime";
-import { load, serve, type App } from "holon-sh/serve";
-import { serve as serveMcp, temporary } from "./helpers.ts";
+import { load, type App } from "holon-sh/serve";
+import { serve as serveMcp, start, temporary } from "./helpers.ts";
 
 const repository = dirname(import.meta.dirname);
 
@@ -25,17 +24,6 @@ async function get(origin: string, path: string, method = "GET") {
   for await (const chunk of response) body += chunk;
   const { "content-type": type, "x-content-type-options": sniffing } = response.headers;
   return { status: response.statusCode, type, sniffing, body };
-}
-
-async function start(t: TestContext, app: App, variables: Record<string, string> = {}) {
-  const saved = process.env;
-  process.env = { ...saved, PORT: "0", ...variables };
-  const server = await serve(app).finally(() => { process.env = saved; });
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
 function environment(t: TestContext, variables: Record<string, string>) {
