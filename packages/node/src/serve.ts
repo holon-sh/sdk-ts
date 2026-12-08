@@ -297,7 +297,7 @@ async function previewed(directory: URL) {
 
 function base(req: IncomingMessage) {
   const forwarded = (name: string) => req.headersDistinct[name]?.[0]?.split(",")[0]!.trim();
-  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}${forwarded("x-forwarded-prefix") ?? ""}`;
+  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}${forwarded("x-forwarded-prefix")?.replace(/\/+$/, "") ?? ""}`;
 }
 
 async function twinned(directory: URL, pathname: string) {

@@ -46,7 +46,7 @@ test("a page gets the link preview tags it lacks for its og.png and og.mp4, firs
   ];
   for (const { name, files, page, added, player } of cases) {
     const origin = await servePage(t, { "docs/index.html": page(""), ...files });
-    const response = await fetch(`${origin}/docs/`, { headers: { "x-forwarded-proto": "https, http", "x-forwarded-host": "board.example, gateway.internal", "x-forwarded-prefix": "/board" } });
+    const response = await fetch(`${origin}/docs/`, { headers: { "x-forwarded-proto": "https, http", "x-forwarded-host": "board.example, gateway.internal", "x-forwarded-prefix": "/board/" } });
     assert.equal(await response.text(), page(tags(added)), name);
     assert.equal((await fetch(`${origin}/og-player.html`)).status, player, name);
   }
