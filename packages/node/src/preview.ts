@@ -33,7 +33,7 @@ const ownMedia = ["og:image", "og:image:url", "og:video", "og:video:url", "twitt
  * [X card]: https://developer.x.com/en/docs/x-for-websites/cards/overview/markup
  * [structured properties]: https://ogp.me/#structured
  */
-export function withPreview(html: string, origin: string, path: string, { width, height, video }: Media): string {
+export function withPreview(html: string, base: string, path: string, { width, height, video }: Media): string {
   const document = createDocument(html);
   const has = new Set(Array.from(document.querySelectorAll("meta"), meta => (meta.getAttribute("property") ?? meta.getAttribute("name") ?? "").toLowerCase()));
   const own = ownMedia.some(name => has.has(name));
@@ -42,11 +42,11 @@ export function withPreview(html: string, origin: string, path: string, { width,
     [["og:type", "website"]],
     [["og:title", document.title]],
     [["og:description", document.querySelector('meta[name="description"]')?.getAttribute("content") ?? ""]],
-    [["og:url", origin + path]],
-    own ? [] : [["og:image", `${origin}/og.png`], ["og:image:width", String(width)], ["og:image:height", String(height)]],
-    player ? [["og:video", `${origin}/og.mp4`], ["og:video:type", "video/mp4"]] : [],
+    [["og:url", base + path]],
+    own ? [] : [["og:image", `${base}/og.png`], ["og:image:width", String(width)], ["og:image:height", String(height)]],
+    player ? [["og:video", `${base}/og.mp4`], ["og:video:type", "video/mp4"]] : [],
     [["twitter:card", player ? "player" : "summary_large_image"]],
-    player ? [["twitter:player", `${origin}/og-player.html`], ["twitter:player:width", String(width)], ["twitter:player:height", String(height)], ["twitter:player:stream", `${origin}/og.mp4`], ["twitter:player:stream:content_type", "video/mp4"]] : [],
+    player ? [["twitter:player", `${base}/og-player.html`], ["twitter:player:width", String(width)], ["twitter:player:height", String(height)], ["twitter:player:stream", `${base}/og.mp4`], ["twitter:player:stream:content_type", "video/mp4"]] : [],
   ];
   const tags = groups
     .filter(([first]) => first && first[1] && !has.has(first[0]))

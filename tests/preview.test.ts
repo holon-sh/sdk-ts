@@ -10,8 +10,8 @@ const png = (width: number, height: number) => {
 };
 const tags = (pairs: string[][]) => pairs.map(([name, content]) => `<meta ${name!.startsWith("og:") ? "property" : "name"}="${name}" content="${content}">`).join("");
 const about = '<title>Board</title><meta name="description" content="Draw &amp; &quot;share&quot;">';
-const text = [["og:type", "website"], ["og:title", "Board"], ["og:description", "Draw &#38; &#34;share&#34;"], ["og:url", "https://board.example/docs/"]];
-const image = [["og:image", "https://board.example/og.png"], ["og:image:width", "1200"], ["og:image:height", "630"]];
+const text = [["og:type", "website"], ["og:title", "Board"], ["og:description", "Draw &#38; &#34;share&#34;"], ["og:url", "https://board.example/board/docs/"]];
+const image = [["og:image", "https://board.example/board/og.png"], ["og:image:width", "1200"], ["og:image:height", "630"]];
 
 test("a page gets the link preview tags it lacks for its og.png and og.mp4, first in its head, and X's player page", async t => {
   const cases: { name: string; files: Record<string, string | Uint8Array>; page: (head: string) => string; added: string[][]; player: number }[] = [
@@ -21,10 +21,10 @@ test("a page gets the link preview tags it lacks for its og.png and og.mp4, firs
       page: head => `<!doctype html><!-- <head> --><html lang="en"><head>${head}${about}<script>const end = "</head>";</script></head><body></body></html>`,
       added: [
         ...text, ...image,
-        ["og:video", "https://board.example/og.mp4"], ["og:video:type", "video/mp4"],
+        ["og:video", "https://board.example/board/og.mp4"], ["og:video:type", "video/mp4"],
         ["twitter:card", "player"],
-        ["twitter:player", "https://board.example/og-player.html"], ["twitter:player:width", "1200"], ["twitter:player:height", "630"],
-        ["twitter:player:stream", "https://board.example/og.mp4"], ["twitter:player:stream:content_type", "video/mp4"],
+        ["twitter:player", "https://board.example/board/og-player.html"], ["twitter:player:width", "1200"], ["twitter:player:height", "630"],
+        ["twitter:player:stream", "https://board.example/board/og.mp4"], ["twitter:player:stream:content_type", "video/mp4"],
       ],
       player: 200,
     },
@@ -46,7 +46,7 @@ test("a page gets the link preview tags it lacks for its og.png and og.mp4, firs
   ];
   for (const { name, files, page, added, player } of cases) {
     const origin = await servePage(t, { "docs/index.html": page(""), ...files });
-    const response = await fetch(`${origin}/docs/`, { headers: { "x-forwarded-proto": "https, http", "x-forwarded-host": "board.example, gateway.internal" } });
+    const response = await fetch(`${origin}/docs/`, { headers: { "x-forwarded-proto": "https, http", "x-forwarded-host": "board.example, gateway.internal", "x-forwarded-prefix": "/board" } });
     assert.equal(await response.text(), page(tags(added)), name);
     assert.equal((await fetch(`${origin}/og-player.html`)).status, player, name);
   }

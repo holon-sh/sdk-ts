@@ -168,7 +168,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
         .end(authored ?? markdown(contents.toString()));
     }
     const preview = await previewed(directory);
-    if (preview) contents = Buffer.from(withPreview(contents.toString(), origin(req), url.pathname, preview));
+    if (preview) contents = Buffer.from(withPreview(contents.toString(), base(req), url.pathname, preview));
   }
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
@@ -295,9 +295,9 @@ async function previewed(directory: URL) {
   return png && media(png.name, video !== undefined).catch(() => undefined);
 }
 
-function origin(req: IncomingMessage) {
+function base(req: IncomingMessage) {
   const forwarded = (name: string) => req.headersDistinct[name]?.[0]?.split(",")[0]!.trim();
-  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}`;
+  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}${forwarded("x-forwarded-prefix") ?? ""}`;
 }
 
 async function twinned(directory: URL, pathname: string) {
