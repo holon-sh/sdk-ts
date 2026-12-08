@@ -168,8 +168,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     }
   }
   const preview = type === "text/html" && (await previewed(directory));
-  const address = new URL(`${req.headers["x-forwarded-proto"] ?? "http"}://${req.headers["x-forwarded-host"] ?? req.headers.host}${url.pathname}`);
-  const contents = preview ? Buffer.from(withPreview(file.contents.toString(), address, preview)) : file.contents;
+  const contents = preview ? Buffer.from(withPreview(file.contents.toString(), origin(req), url.pathname, preview)) : file.contents;
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
   // under If-Range, whose validator no file here has, gets the whole file instead (§13.1.5, §14.2).
@@ -292,7 +291,12 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
 
 async function previewed(directory: URL) {
   const [png, video] = await Promise.all([locate(directory, "/og.png"), locate(directory, "/og.mp4")]);
-  return png && media(png.name, video !== undefined);
+  return png && media(png.name, video !== undefined).catch(() => undefined);
+}
+
+function origin(req: IncomingMessage) {
+  const forwarded = (name: string) => req.headersDistinct[name]?.[0]?.split(",")[0]!.trim();
+  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}`;
 }
 
 async function twinned(directory: URL, pathname: string) {

@@ -19,38 +19,41 @@ export async function media(png: string, video: boolean): Promise<Media> {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), video };
 }
 
+// Whitespace, comments, the doctype and the html and head start tags: where a head's content begins, the head start tag
+// being optional (https://html.spec.whatwg.org/multipage/semantics.html#the-head-element).
+const prolog = /^\uFEFF?(?:\s+|<!--[\s\S]*?-->|<!doctype[^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>)*/i;
+const ownMedia = ["og:image", "og:image:url", "og:video", "og:video:url", "twitter:image", "twitter:player"];
+
 /**
- * A page with the [Open Graph] and [X card] tags it lacks for its og.png and og.mp4, before its `</head>`. A tag the page
- * has keeps its [structured properties] too, and a page that names its own image or video gets none of these.
+ * A page with the [Open Graph] and [X card] tags it lacks for its og.png and og.mp4, first in its head. A tag the page has
+ * keeps its [structured properties] too, and a page that names its own image or video gets no media tags. X reads the
+ * image from og:image.
  *
  * [Open Graph]: https://ogp.me/
  * [X card]: https://developer.x.com/en/docs/x-for-websites/cards/overview/markup
  * [structured properties]: https://ogp.me/#structured
  */
-export function withPreview(html: string, url: URL, { width, height, video }: Media): string {
-  const end = html.search(/<\/head\s*>/i);
-  if (end < 0) return html;
+export function withPreview(html: string, origin: string, path: string, { width, height, video }: Media): string {
   const document = createDocument(html);
   const has = new Set(Array.from(document.querySelectorAll("meta"), meta => (meta.getAttribute("property") ?? meta.getAttribute("name") ?? "").toLowerCase()));
-  const own = ["og:image", "og:video", "twitter:image", "twitter:player"].some(name => has.has(name));
+  const own = ownMedia.some(name => has.has(name));
   const player = video && !own;
-  const size = (name: string) => [[`${name}:width`, String(width)], [`${name}:height`, String(height)]];
   const groups: string[][][] = [
     [["og:type", "website"]],
     [["og:title", document.title]],
     [["og:description", document.querySelector('meta[name="description"]')?.getAttribute("content") ?? ""]],
-    [["og:url", `${url.origin}${url.pathname}`]],
-    own ? [] : [["og:image", `${url.origin}/og.png`], ["og:image:type", "image/png"], ...size("og:image")],
-    player ? [["og:video", `${url.origin}/og.mp4`], ["og:video:type", "video/mp4"], ...size("og:video")] : [],
+    [["og:url", origin + path]],
+    own ? [] : [["og:image", `${origin}/og.png`], ["og:image:width", String(width)], ["og:image:height", String(height)]],
+    player ? [["og:video", `${origin}/og.mp4`], ["og:video:type", "video/mp4"]] : [],
     [["twitter:card", player ? "player" : "summary_large_image"]],
-    own ? [] : [["twitter:image", `${url.origin}/og.png`]],
-    player ? [["twitter:player", `${url.origin}/og-player.html`], ...size("twitter:player"), ["twitter:player:stream", `${url.origin}/og.mp4`], ["twitter:player:stream:content_type", "video/mp4"]] : [],
+    player ? [["twitter:player", `${origin}/og-player.html`], ["twitter:player:width", String(width)], ["twitter:player:height", String(height)], ["twitter:player:stream", `${origin}/og.mp4`], ["twitter:player:stream:content_type", "video/mp4"]] : [],
   ];
   const tags = groups
     .filter(([first]) => first && first[1] && !has.has(first[0]!))
     .flat()
     .map(([name, content]) => `<meta ${name!.startsWith("og:") ? "property" : "name"}="${name}" content="${escape(content!)}">`);
-  return html.slice(0, end) + tags.join("") + html.slice(end);
+  const at = prolog.exec(html)![0].length;
+  return html.slice(0, at) + tags.join("") + html.slice(at);
 }
 
 const escape = (value: string) => value.replace(/[&"<]/g, character => `&#${character.charCodeAt(0)};`);
