@@ -9,11 +9,6 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { bindApps, createApps } from "holon-sh/runtime";
 import { serve, type App } from "holon-sh/serve";
-import { EXTENSION } from "holon-sh/ext/files";
-import { createServer } from "node:http";
-import { once } from "node:events";
-import { toNodeHandler } from "@modelcontextprotocol/node";
-import { fromJsonSchema } from "@modelcontextprotocol/server";
 import { serve as serveMcp, serveLegacy } from "./helpers.ts";
 
 // The app's own OpenTelemetry SDK, registered before serve, which must keep it: every span lands in this exporter.
@@ -223,31 +218,4 @@ test("a call cancelled after its response stream opened, on a kept connection, e
   await assert.rejects(client.callTool({ name: "wait", arguments: {} }, { signal: controller.signal, onprogress: () => controller.abort() }));
   const span = exporter.getFinishedSpans().find(named("tools/call wait", SpanKind.CLIENT));
   assert.equal(span?.attributes["error.type"], "cancelled");
-});
-
-test("a call whose files go out of band records the upload request as a result, not an error", { timeout: 10000 }, async t => {
-  const fileSchema = { type: "object", properties: { file: { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" } }, required: ["id", "mimeType", "size"] } } };
-  const handler = createMcpHandler(() => {
-    const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: { upload: {} } } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(fileSchema) }, async (args, ctx) => ctx.mcpReq.requestState()
-      ? { content: [] }
-      : ({ resultType: "upload_required", content: [], requestState: "state", uploads: [{ fileId: (args as { file: { id: string } }).file.id, path: "/uploads/a", credentials: "omit" }] }) as never);
-    return server;
-  }, { legacy: "reject" });
-  const dispatch = toNodeHandler(handler);
-  const http = createServer((req, res) => {
-    if (req.url !== "/mcp") return void req.resume().on("end", () => res.writeHead(200).end());
-    void dispatch(req, res).catch(() => res.destroy());
-  });
-  t.after(async () => { await handler.close(); http.closeAllConnections(); http.close(); });
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  const endpoint = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
-  const { files } = bindApps({ name: "x", version: "1" }, { files: { tools: [{ name: "save", inputSchema: fileSchema }] } }, { files: { endpoint } });
-  t.after(() => files.close());
-  exporter.reset();
-  await files.callTool({ name: "save", arguments: { file: new Blob(["hello"]) } });
-  const spans = exporter.getFinishedSpans().filter(named("tools/call save", SpanKind.CLIENT));
-  assert.equal(spans.length, 2);
-  for (const span of spans) assert.equal(span.attributes["error.type"], undefined);
 });

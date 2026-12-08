@@ -15,11 +15,7 @@ type Listener = { room: string; listener: string };
 type Said = { room: string; speaker: string; text: string };
 
 // Serves a process's event types on each MCP server made for a request.
-const served = (events: Events) => () => {
-  const server = new McpServer({ name: "test", version: "1.0.0" });
-  events.serve(server);
-  return server;
-};
+const served = (events: Events) => () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] });
 
 // A server whose rooms say things: a subscription names a room and hears what the others in it say. What is said is
 // its own event id.

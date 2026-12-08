@@ -13,9 +13,8 @@ test("a page is the view a tool names: one HTML file of MCP Apps' type", async t
   writeFileSync(file, "<p>page</p>");
   const page = createPage(pathToFileURL(file));
   const { endpoint } = await serve(t, () => {
-    const server = new McpServer({ name: "app", version: "1.0.0" });
+    const server = new McpServer({ name: "app", version: "1.0.0" }, { extensions: [page] });
     server.registerTool("open", { description: "Opens the page", _meta: page.meta }, () => ({ content: [] }));
-    page.serve(server);
     return server;
   });
   // An MCP Apps host is an MCP client.
@@ -23,6 +22,7 @@ test("a page is the view a tool names: one HTML file of MCP Apps' type", async t
   await host.connect(new StreamableHTTPClientTransport(new URL(endpoint)));
   t.after(() => host.close());
 
+  assert.deepEqual(host.getServerCapabilities()?.extensions, { "io.modelcontextprotocol/ui": {} });
   const { tools: [open] } = await host.listTools();
   const uri = (open!._meta as { ui: { resourceUri: string } }).ui.resourceUri;
   const [{ mimeType, text }] = (await host.readResource({ uri })).contents as Array<{ mimeType: string; text: string }>;

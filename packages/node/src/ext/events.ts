@@ -1,7 +1,7 @@
 // The server side of MCP Events, as the Triggers & Events Working Group's design sketch defines it:
 // https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md
 import { ProtocolError, ProtocolErrorCode, SUBSCRIPTION_ID_META_KEY } from "@modelcontextprotocol/server";
-import type { JSONRPCErrorResponse, McpServer, Server, ServerCapabilities, ServerContext, StandardSchemaV1, StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+import type { JSONRPCErrorResponse, ServerContext, ServerExtension, ServerExtensionContext, StandardSchemaV1, StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { getContext } from "../context.js";
 import { holder } from "../holder.js";
 import type { EventOccurrence as Occurrence } from "../protocol.js";
@@ -119,12 +119,13 @@ export interface Presence<A, V> {
   /** The values a subscription with these arguments is shown: those whose data `match` lets it receive, asked with no context. */
   seen(args: A): V[];
 }
-/** The event types of a process, served by each MCP server it creates. */
-export interface Events {
+/** The event types of a process, passed to each McpServer via `{ extensions: [events] }`. */
+export interface Events extends ServerExtension {
+  readonly id: typeof EVENTS_EXTENSION;
   /** Declares an event type. Emit its occurrences with the returned emitter. */
   event<A, D>(name: string, definition: EventDefinition<A, D>): Emitter<D, A>;
-  /** Serves events/list, events/poll and events/stream on an McpServer or a Server, and declares the extension. */
-  serve(server: McpServer | Server): void;
+  /** Sets up events/list, events/poll and events/stream on an McpServer, and declares the extension capability. */
+  setup(ctx: ServerExtensionContext): void;
 }
 
 /** The identifier a server declares the Events extension under, in capabilities.extensions. */
@@ -178,11 +179,14 @@ const refusal = ({ code, message, data }: EventError) => new ProtocolError(code,
 const removed: EventError = { code: NOT_FOUND, message: "NotFound", data: { kind: "event" } };
 const forbidden: EventError = { code: FORBIDDEN, message: "Forbidden" };
 const abandoned = new ProtocolError(ProtocolErrorCode.InternalError, "The request that began the subscription ended before it was set up");
-const described = (error: any): EventError => ({
-  code: Number.isInteger(error?.code) ? error.code : ProtocolErrorCode.InternalError,
-  message: error?.message || "InternalError",
-  ...(error?.data !== undefined && { data: error.data }),
-});
+const described = (error: unknown): EventError => {
+  const object = typeof error === "object" && error !== null ? error as Record<string, unknown> : undefined;
+  return {
+    code: typeof object?.code === "number" && Number.isInteger(object.code) ? object.code : ProtocolErrorCode.InternalError,
+    message: typeof object?.message === "string" && object.message ? object.message : "InternalError",
+    ...(object?.data !== undefined && { data: object.data }),
+  };
+};
 // Arguments are the same subscription whatever order their keys came in.
 const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical((value as Record<string, unknown>)[key])]))
@@ -281,10 +285,10 @@ export function createEvents(): Events {
       if (target !== undefined ? untargetable || target !== id : type.match && !type.match(occurrence.data, args, context)) return undefined;
       data = type.transform ? type.transform(occurrence.data, args, context) : occurrence.data;
       if (type.transform) JSON.stringify(data);
-    } catch (error: any) {
+    } catch (error) {
       const { eventId } = occurrence;
       console.error(`holon-sh/ext/events: event ${eventId} of ${type.name} was skipped for a subscription:`, error);
-      failed({ code: ProtocolErrorCode.InternalError, message: `Event ${eventId} could not be delivered and was skipped`, data: { eventId, reason: String(error?.message ?? error) } });
+      failed({ code: ProtocolErrorCode.InternalError, message: `Event ${eventId} could not be delivered and was skipped`, data: { eventId, reason: error instanceof Error ? error.message : String(error) } });
       return undefined;
     }
     return { ...occurrence, data, cursor: position(sequence) };
@@ -439,6 +443,7 @@ export function createEvents(): Events {
   };
 
   return {
+    id: EVENTS_EXTENSION,
     /**
      * Declares an event type and returns the function that emits it. `match` decides which subscriptions receive an
      * event from their arguments, and `transform` shapes its data for each.
@@ -505,15 +510,12 @@ export function createEvents(): Events {
       return emitter;
     },
 
-    /** Serves the declared event types on an MCP server: events/list, events/poll and events/stream. */
-    serve(mcp) {
-      const server = "server" in mcp ? mcp.server : mcp;
-      // The sketch declares capabilities.events. The MCP SDK's client drops top-level capabilities it does not know,
-      // so the extension is declared under capabilities.extensions too, where SDK clients read it.
+    /** Sets up the declared event types on an MCP server: events/list, events/poll and events/stream. */
+    setup(ctx) {
       // Clients are never told the event types changed: over Holon's stateless HTTP, the notification reaches none.
-      server.registerCapabilities({ events: { listChanged: false }, extensions: { [EVENTS_EXTENSION]: { listChanged: false } } } as ServerCapabilities);
+      ctx.capability({ listChanged: false });
       const json = (schema: StandardSchemaWithJSON) => schema["~standard"].jsonSchema.input({ target: "draft-2020-12" });
-      server.setRequestHandler("events/list", { params }, request => {
+      ctx.setRequestHandler("events/list", { params }, request => {
         let after = -Infinity;
         if (request.cursor != null) {
           after = Number(request.cursor);
@@ -543,7 +545,7 @@ export function createEvents(): Events {
         };
       });
 
-      server.setRequestHandler("events/poll", { params }, async (request, ctx) => {
+      ctx.setRequestHandler("events/poll", { params }, async (request, ctx) => {
         const { type, subscription: subscribed, cursor, maxAgeMs, maxEvents } = await subscription(request, ctx, "poll");
         // Taken before the lease, which waits for onSubscribe. The sketch's poll from null returns no events and a
         // fresh cursor: this one is where the subscription opened, so the next poll has what onSubscribe emitted.
@@ -555,7 +557,7 @@ export function createEvents(): Events {
         return { events: events.map(({ cursor, ...event }) => event), ...rest, nextPollMs: INTERVAL };
       });
 
-      server.setRequestHandler("events/stream", { params }, async (request, ctx) => {
+      ctx.setRequestHandler("events/stream", { params }, async (request, ctx) => {
         let done = false;
         let wake = () => {};
         const finish = () => {

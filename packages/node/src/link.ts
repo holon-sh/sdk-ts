@@ -1,8 +1,8 @@
-import { Validator, type SchemaDraft } from "@cfworker/json-schema";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, JSONRPCMessage, MessageExtraInfo, PriorDiscovery, ServerCapabilities, StandardSchemaV1, Transport as McpTransport, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, ClientCapabilities, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchPeer } from "#platform";
-import { EXTENSION } from "./ext/files.js";
+import { filesExtension } from "./ext/files.client.js";
 import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -40,7 +40,7 @@ const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete
 
 type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery };
 
-export const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} }, extensions: { [EXTENSION]: { upload: {}, download: {} } } };
+export const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
 export function environment(name: string): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
@@ -48,29 +48,6 @@ export function environment(name: string): Endpoint {
   const token = process.env[`${prefix}TOKEN`];
   if (endpoint) return { endpoint, scoped: true, fetch: fetchPeer, [PRIOR]: peer, ...(token && { authProvider: { token: async () => token } }) };
   throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
-}
-
-// https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-// https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#polymorphic-results
-const extensionResultTypes = new Set<unknown>(["upload_required", "task"]);
-const extensionResults = new WeakSet<object>();
-
-export function extensionResult(error: unknown): Record<string, unknown> | undefined {
-  const data = (error as { data?: Record<string, unknown> } | null | undefined)?.data;
-  return data && extensionResults.has(data) ? data : undefined;
-}
-
-function acceptExtensionResults<T extends McpTransport>(transport: T): T {
-  let handler: McpTransport["onmessage"];
-  const receive = (message: JSONRPCMessage, extra?: MessageExtraInfo) => {
-    if ("result" in message && extensionResultTypes.has(message.result.resultType)) {
-      extensionResults.add(message.result);
-      message = { jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `Unsupported result type '${message.result.resultType}'`, data: message.result } };
-    }
-    handler?.(message, extra);
-  };
-  Object.defineProperty(transport, "onmessage", { configurable: true, get: () => handler && receive, set: (value: McpTransport["onmessage"]) => { handler = value; } });
-  return transport;
 }
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
@@ -92,14 +69,14 @@ class Transport extends StreamableHTTPClientTransport {
 /**
  * Traces the requests a transport sends: a CLIENT span per request, with the span's trace context in params._meta and,
  * through the transport's fetch, which runs in the span's context, in the HTTP headers. A span ends with its response,
- * its cancellation, or the transport closing. Responses pass through the onmessage already installed, such as
- * acceptExtensionResults', whose extension results the span records as the results they arrived as.
+ * its cancellation, or the transport closing.
  */
 function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: string, caller: string | undefined): T {
   const pending = new Map<string | number, (response?: unknown, failure?: string) => void>();
   const settle = (id: unknown, response?: unknown, failure?: string) => {
-    const end = (typeof id === "string" || typeof id === "number") && pending.get(id);
-    if (end) pending.delete(id as string | number), end(response, failure);
+    if (typeof id !== "string" && typeof id !== "number") return;
+    const end = pending.get(id);
+    if (end) pending.delete(id), end(response, failure);
   };
   const send = transport.send.bind(transport);
   transport.send = (message, options) => {
@@ -120,20 +97,16 @@ function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: s
       throw error;
     });
   };
-  const previous = Object.getOwnPropertyDescriptor(transport, "onmessage");
   type Receive = NonNullable<StreamableHTTPClientTransport["onmessage"]>;
-  let handler: Receive | undefined = previous?.get ? undefined : previous?.value;
-  const observe = (value: Receive): Receive => message => {
-    if ("id" in message && !("method" in message)) settle(message.id, "error" in message && extensionResult(message.error) ? { result: message.error.data } : message);
-    value(message);
-  };
+  let handler: Receive | undefined;
   Object.defineProperty(transport, "onmessage", {
     configurable: true,
-    get: () => (previous?.get ? previous.get.call(transport) : handler),
+    get: () => handler,
     set: (value: Receive | undefined) => {
-      const wrapped = value && observe(value);
-      if (previous?.set) previous.set.call(transport, wrapped);
-      else handler = wrapped;
+      handler = value && (message => {
+        if ("id" in message && !("method" in message)) settle(message.id, message);
+        value(message);
+      });
     },
   });
   // A request still unanswered when the transport closes never will be.
@@ -146,25 +119,7 @@ function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: s
 }
 
 // @cfworker/json-schema needs no eval; Ajv compiles code, which an MCP Apps host's CSP for a view forbids: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx#host-behavior
-const drafts = new Map<string, SchemaDraft>([
-  ["json-schema.org/draft/2020-12/schema", "2020-12"],
-  ["json-schema.org/draft/2019-09/schema", "2019-09"],
-  ["json-schema.org/draft-07/schema", "7"],
-  ["json-schema.org/draft-06/schema", "7"],
-]);
-
-export const schemas: jsonSchemaValidator = {
-  getValidator<T>(schema: object) {
-    const $schema = "$schema" in schema ? schema.$schema : undefined;
-    const draft = typeof $schema === "string" ? drafts.get($schema.replace(/^https?:\/\/|#$/g, "")) : "2020-12";
-    if (!draft) throw new Error(`Unsupported JSON Schema dialect: ${$schema}`);
-    const validator = new Validator(schema, draft);
-    return value => {
-      const { valid, errors } = validator.validate(value);
-      return valid ? { valid, data: value as T, errorMessage: undefined } : { valid, data: undefined, errorMessage: errors.map(({ instanceLocation, error }) => `${instanceLocation}: ${error}`).join("; ") };
-    };
-  },
-};
+export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
 // Routing headers for the extension methods whose requests name a definition that another method lists, as the
 // client SDK sets them for tools/call from tools/list: Mcp-Name mirrors the name, and an Mcp-Param-{Name} header
@@ -240,7 +195,7 @@ function routed(headers: Headers, body: RequestInit["body"], catalog: Catalog): 
   if (typeof name !== "string") return headers;
   headers.set("mcp-name", fieldValue(name));
   for (const { path, header } of catalog.get(route.list)?.get(name) ?? []) {
-    const value: unknown = path.reduce<any>((object, key) => object?.[key], params.arguments);
+    const value: unknown = path.reduce<unknown>((object, key) => (typeof object === "object" && object !== null ? (object as Record<string, unknown>)[key] : undefined), params.arguments);
     if (["string", "number", "boolean"].includes(typeof value)) headers.set(`mcp-param-${header}`, fieldValue(String(value)));
   }
   return headers;
@@ -255,9 +210,10 @@ function fieldValue(text: string): string {
 function connect(identity: Identity, callee: string, resolved: Endpoint, catalog: Catalog, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
   // Every client can be asked: a call answers with elicit, or the question reaches its caller. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
   // On 2026-07-28 the client sends these capabilities in every request's _meta: https://github.com/modelcontextprotocol/typescript-sdk/blob/fcef852f6cdafea07f36cf6fae69b37c8adf85be/packages/client/src/client/client.ts#L700-L711
-  const client = new Client({ name: identity.name, version: identity.version }, { capabilities: clientCapabilities, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas });
+  const client = new Client({ name: identity.name, version: identity.version }, { capabilities: clientCapabilities, extensions: [filesExtension], versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas });
+  client.acceptResultType("tools/call", "task");
   const endpoint = new URL(resolved.endpoint);
-  const transport = traced(acceptExtensionResults(new Transport(endpoint, { authProvider: resolved.authProvider, fetch: async (input, init) => {
+  const transport = traced(new Transport(endpoint, { authProvider: resolved.authProvider, fetch: async (input, init) => {
     const given = new Headers(init?.headers);
     if (String(input) === endpoint.href) connection.authorization = given.get("authorization") ?? undefined;
     const send = () => {
@@ -271,7 +227,7 @@ function connect(identity: Identity, callee: string, resolved: Endpoint, catalog
     if (!list || (await response.clone().json().catch(() => undefined) as { error?: { code?: unknown } } | undefined)?.error?.code !== HEADER_MISMATCH) return response;
     await listAll(client, catalog, callee, list, patient({ signal: init?.signal ?? undefined }));
     return send();
-  }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded)), callee, appName(identity.name));
+  }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded), callee, appName(identity.name));
   transport.onclose = () => onclose?.(connection);
   const ready = client.connect(transport, { prior: resolved[PRIOR] }).catch(async (error: unknown) => {
     await transport.close();

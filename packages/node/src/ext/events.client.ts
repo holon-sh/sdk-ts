@@ -11,7 +11,12 @@ type Sent = EventOccurrence & { cursor?: string | null; _meta?: unknown };
 type Polled = { events?: Sent[]; cursor?: string | null; truncated?: boolean; hasMore?: boolean; nextPollMs?: number };
 // A server's refusal ends a subscription: a client error, or an answer that the event type is gone, that access was
 // lost, or that the request is no longer valid. Anything else is tried again from the cursor.
-const refused = (error: any): boolean => error?.status >= 400 && error.status < 500 || error?.data?.status >= 400 && error.data.status < 500 || [-32602, -32020, -32023, -32024, -32026].includes(error?.code);
+const isClientHttpStatus = (value: unknown) => typeof value === "number" && value >= 400 && value < 500;
+const refused = (error: unknown): boolean => {
+  if (typeof error !== "object" || error === null) return false;
+  const { status, data, code } = error as { status?: unknown; data?: { status?: unknown }; code?: unknown };
+  return isClientHttpStatus(status) || isClientHttpStatus(data?.status) || (typeof code === "number" && [-32602, -32020, -32023, -32024, -32026].includes(code));
+};
 
 export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
   const { name } = link;

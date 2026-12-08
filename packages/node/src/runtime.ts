@@ -1,9 +1,9 @@
-import { isInputRequiredResult } from "@modelcontextprotocol/client";
+import { isInputRequiredResult, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Tool } from "@modelcontextprotocol/client";
 import { events } from "./ext/events.client.js";
-import { downloads, prepare, upload } from "./ext/files.client.js";
+import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
 import { isCreateTaskResult, tasks } from "./ext/tasks.client.js";
-import { endpointLink, environment, extensionResult, hostedLink, patient, schemas, sleep, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
+import { endpointLink, environment, hostedLink, patient, schemas, sleep, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { ToolCallError } from "./protocol.js";
 import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
@@ -94,12 +94,12 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
       if (!check(value)) throw new Error(`Invalid ${label}: ${JSON.stringify(check.errors)}`);
     };
   };
-  const calls = tools(link, contract, expect);
+  const { startTask, ...calls } = tools(link, contract, expect);
   return Object.freeze({
     ...calls,
     resources: resources(link, contract, expect),
     ...(!link.hosted && {
-      ...tasks(link, calls.callTool),
+      ...tasks(link, startTask),
       listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
       ext: Object.freeze({ events: events(link, contract, expect) }),
       close: link.close,
@@ -110,10 +110,12 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
 // Object methods JavaScript calls implicitly; tools with these names stay reachable through callTool.
 const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
 
-function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "tools"> {
+type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
+
+function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "startTask" | "tools"> {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
-  const call = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}): Promise<ToolResult<unknown> | CreateTaskResult> => {
+  const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
     // A contract's tool is the tool as its server listed it.
@@ -128,22 +130,29 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
       let next: typeof request = files.size ? { ...request, arguments: args } : request;
       let uploaded = false;
       for (let round = 0; ;) {
-        let result: CallToolResult | InputRequiredResult;
+        let result: WireToolResult;
         try {
-          result = await client.callTool(next, sent);
+          result = connection && (files.size > 0 || acceptTask)
+            ? await connection.client.request({ method: "tools/call", params: next }, unchecked<WireToolResult>(), sent)
+            : await client.callTool(next, sent);
         } catch (error) {
-          const extended = extensionResult(error);
-          if (connection && extended?.resultType === "upload_required") {
-            if (uploaded) throw new Error(`${label}: the server asked for a second upload; the tool did not run.`);
-            const requestState = await upload(extended, files, connection, options.signal, label);
-            uploaded = true;
-            const { inputResponses, ...retry } = next;
-            next = { ...retry, requestState };
-            continue;
-          }
-          if (isCreateTaskResult(request, extended)) return extended;
-          if (uploaded) throw new Error(`${label}: the outcome is unknown; the tool may have run (${(error as { message?: unknown } | null | undefined)?.message ?? error}).`, { cause: error });
+          if (uploaded) throw new Error(`${label}: the outcome is unknown; the tool may have run (${error instanceof Error ? error.message : String(error)}).`, { cause: error });
           throw error;
+        }
+        if (connection && isUploadRequiredResult(result)) {
+          if (uploaded) throw new Error(`${label}: the server asked for a second upload; the tool did not run.`);
+          const requestState = await upload(result, files, connection, options.signal, label);
+          uploaded = true;
+          const { inputResponses, ...retry } = next;
+          next = { ...retry, requestState };
+          continue;
+        }
+        if (isCreateTaskResult(result)) {
+          if (acceptTask) return result;
+          throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'task' for tools/call", { resultType: "task", method: "tools/call" });
+        }
+        if (isUploadRequiredResult(result)) {
+          throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'upload_required' for tools/call", { resultType: "upload_required", method: "tools/call" });
         }
         // A server may keep asking, so answering stops after ten rounds, the MCP clients' own limit, and the last question reaches the caller.
         if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
@@ -156,12 +165,13 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         next = { ...next, inputResponses, requestState: result.requestState };
       }
     });
-    if (isInputRequiredResult(result) || isCreateTaskResult(request, result)) return result;
+    if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
     if (!result.isError) tool?.expectOutput(result.structuredContent);
     // isError tells ToolResult's success variant from its error variant.
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
-  const callTool = call as RuntimeClient["callTool"];
+  const callTool = ((request, options) => invoke(request, options)) as RuntimeClient["callTool"];
+  const startTask = ((request, options) => invoke(request, options, true)) as RuntimeClient["startTask"];
   const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
   for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
     const run = async (input: Record<string, unknown>, options?: ToolCallOptions) => {
@@ -172,7 +182,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
   // Generated clients narrow callTool to their contract's tools and outputs, which validation upholds.
-  return { callTool, tools: Object.freeze(tools) };
+  return { startTask, callTool, tools: Object.freeze(tools) };
 }
 
 function resources(link: Link, contract: Contract | null, expect: Expect): SessionClient<RuntimeClient>["resources"] {
