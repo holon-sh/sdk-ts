@@ -19,9 +19,9 @@ export async function media(png: string, video: boolean): Promise<Media> {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), video };
 }
 
-// Whitespace, comments, the doctype and the html and head start tags: where a head's content begins, the head start tag
+// Whitespace, comments, declarations such as the doctype, and the html and head start tags: where a head's content begins, the head start tag
 // being optional (https://html.spec.whatwg.org/multipage/semantics.html#the-head-element).
-const prolog = /^\uFEFF?(?:\s+|<!--[\s\S]*?-->|<!doctype[^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>)*/i;
+const prolog = /^\uFEFF?(?:\s+|<!--[\s\S]*?-->|<[!?][^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>)*/i;
 const ownMedia = ["og:image", "og:image:url", "og:video", "og:video:url", "twitter:image", "twitter:player"];
 
 /**

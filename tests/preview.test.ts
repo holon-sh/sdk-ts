@@ -18,7 +18,7 @@ test("a page gets the link preview tags it lacks for its og.png and og.mp4, firs
     {
       name: "image and video",
       files: { "og.png": png(1200, 630), "og.mp4": "video" },
-      page: head => `<!doctype html><!-- <head> --><html lang="en"><head>${head}${about}<script>const end = "</head>";</script></head><body></body></html>`,
+      page: head => `<?xml version=1.0?><!doctype html><!-- <head> --><html lang="en"><head>${head}${about}<script>const end = "</head>";</script></head><body></body></html>`,
       added: [
         ...text, ...image,
         ["og:video", "https://board.example/board/og.mp4"], ["og:video:type", "video/mp4"],
