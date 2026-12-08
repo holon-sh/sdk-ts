@@ -162,6 +162,57 @@ test("an events request that names an event type carries the name in Mcp-Name, B
   ]));
 });
 
+test("an events request carries each argument its event type marks with x-mcp-header in an Mcp-Param header, Base64-encoded when it is not a plain header value", async t => {
+  const events = createEvents();
+  events.event("room.said", {
+    inputSchema: z.object({ room: z.string().meta({ "x-mcp-header": "Room" }), seat: z.object({ row: z.int().meta({ "x-mcp-header": "Row" }) }), muted: z.boolean().meta({ "x-mcp-header": "Muted" }).optional(), listener: z.string() }),
+    payloadSchema: z.object({}),
+  });
+  const sent = new Set<string>();
+  const { endpoint } = await serve(t, served(events), ({ headers }) => {
+    const params = Object.entries(headers).filter(([header]) => header.startsWith("mcp-param-")).map(([header, value]) => `${header}: ${value}`);
+    if (headers["mcp-method"] === "events/stream" || headers["mcp-method"] === "events/poll") sent.add([headers["mcp-method"], ...params.sort()].join(", "));
+  });
+  const { list, subscribe } = connect(t, endpoint);
+  // The headers come from the event type as listed.
+  await list();
+  for (const delivery of ["push", "poll"] as const) await subscribe("room.said", { room: "大厅", seat: { row: 0 }, listener: "bob" }, { delivery });
+  assert.deepEqual(sent, new Set([
+    "events/stream, mcp-param-room: =?base64?5aSn5Y6F?=, mcp-param-row: 0",
+    "events/poll, mcp-param-room: =?base64?5aSn5Y6F?=, mcp-param-row: 0",
+  ]));
+});
+
+test("an event type whose x-mcp-header marks break the transport's constraints is left out of the list", async t => {
+  const events = createEvents();
+  const marked = (name: string, inputSchema: z.ZodObject) => events.event(name, { inputSchema, payloadSchema: z.object({}) });
+  marked("in.items", z.object({ rooms: z.array(z.string().meta({ "x-mcp-header": "Room" })) }));
+  marked("not.a.token", z.object({ room: z.string().meta({ "x-mcp-header": "Room Name" }) }));
+  marked("a.number", z.object({ volume: z.number().meta({ "x-mcp-header": "Volume" }) }));
+  marked("marked.twice", z.object({ room: z.string().meta({ "x-mcp-header": "Room" }), hall: z.string().meta({ "x-mcp-header": "room" }) }));
+  marked("room.said", z.object({ seat: z.object({ row: z.int().meta({ "x-mcp-header": "Row" }) }) }));
+  const { endpoint } = await serve(t, served(events));
+  // Each one left out is logged.
+  t.mock.method(console, "warn", () => {});
+  assert.deepEqual((await connect(t, endpoint).list()).map(({ name }) => name), ["room.said"]);
+});
+
+test("a request refused as a HeaderMismatch is sent once more, with the headers of its event type as listed again", async t => {
+  const events = createEvents();
+  events.event("room.said", { inputSchema: z.object({ room: z.string().meta({ "x-mcp-header": "Room" }) }), payloadSchema: z.object({}) });
+  const { endpoint } = await serve(t, served(events));
+  // A gateway that refuses an events request whose Mcp-Param-Room is not its room.
+  const gateway: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (headers.get("mcp-method") !== "events/stream") return fetch(input, init);
+    const { id, params } = JSON.parse(`${init?.body}`);
+    if (headers.get("mcp-param-room") === params.arguments.room) return fetch(input, init);
+    return Promise.resolve(Response.json({ jsonrpc: "2.0", id, error: { code: -32020, message: "HeaderMismatch" } }, { status: 400 }));
+  };
+  // A client that names the delivery mode has not listed the event type, so its first request has no Mcp-Param-Room.
+  await connect(t, endpoint, { fetch: gateway }).subscribe("room.said", { room: "a" }, { delivery: "push" });
+});
+
 test("the client lists every event type a page at a time, and is refused what the app does not offer", async t => {
   const { events, factory, say } = rooms();
   // A page holds a hundred types, so the last of these is on the second.
