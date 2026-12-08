@@ -1,28 +1,11 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { serve } from "holon-sh/serve";
-import { temporary } from "./helpers.ts";
+import { servePage } from "./helpers.ts";
 
 const markdownType = "text/markdown; charset=utf-8";
 
 async function start(t: TestContext, files: Record<string, string>) {
-  const root = temporary(t);
-  for (const [name, text] of Object.entries(files)) {
-    mkdirSync(join(root, name, ".."), { recursive: true });
-    writeFileSync(join(root, name), text);
-  }
-  const saved = process.env;
-  process.env = { ...saved, PORT: "0" };
-  const server = await serve({ default: { fetch: () => Promise.resolve(new Response(null, { status: 202 })) }, frontend: pathToFileURL(`${root}/`) }).finally(() => { process.env = saved; });
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const origin = await servePage(t, files);
   return async (path: string, accept?: string) => {
     const response = await fetch(origin + path, { headers: accept === undefined ? {} : { accept } });
     const header = (name: string) => response.headers.get(name) ?? undefined;

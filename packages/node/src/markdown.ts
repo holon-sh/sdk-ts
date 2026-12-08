@@ -44,8 +44,16 @@ function ows(value: string): string {
 
 interface Element {
   remove(): void;
+  getAttribute(name: string): string | null;
 }
-const { createDocument } = createRequire(import.meta.url)("@mixmark-io/domino") as { createDocument(html: string): { body: Element | null; querySelector(selector: string): Element | null; querySelectorAll(selector: string): Element[] } };
+interface Document {
+  title: string;
+  body: Element | null;
+  querySelector(selector: string): Element | null;
+  querySelectorAll(selector: string): Element[];
+}
+const domino: { createDocument(html: string): Document } = createRequire(import.meta.url)("@mixmark-io/domino");
+export const createDocument: (html: string) => Document = domino.createDocument;
 
 const turndown = new TurndownService({ headingStyle: "atx" }).addRule("pre", {
   filter: "pre",
