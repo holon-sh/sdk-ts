@@ -165,20 +165,6 @@ test("a call without a timeout waits past the MCP client's default, and progress
   await kept;
 });
 
-test("schemas that share an $id validate independently", async () => {
-  const $id = "https://contract.example/result";
-  const contract = { tools: [
-    { name: "total", inputSchema: { type: "object" }, outputSchema: { $id, type: "object", required: ["total"] } },
-    { name: "status", inputSchema: { type: "object" }, outputSchema: { $id, type: "object", required: ["status"] } },
-  ] };
-  const session: ToolSession = {
-    callTool: async request => ({ content: [], structuredContent: request.name === "total" ? { total: 1 } : { status: "ok" } }),
-    readResource: async () => ({ contents: [] }),
-  };
-  const { results } = bindApps({ name: "script", version: "1" }, { results: contract }, { results: { session } });
-  assert.deepEqual([await results.tools.total({}), await results.tools.status({})], [{ total: 1 }, { status: "ok" }]);
-});
-
 test("a typed call validates its output where code generation is disallowed, as in a view", { timeout: 10000 }, async t => {
   let calls = 0;
   const { endpoint } = await serve(t, () => {

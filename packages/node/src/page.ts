@@ -1,35 +1,37 @@
 import { readFile } from "node:fs/promises";
-import { type McpUiAppResourceConfig, RESOURCE_MIME_TYPE, registerAppResource } from "@modelcontextprotocol/ext-apps/server";
-import type { McpServer } from "@modelcontextprotocol/server";
+import { EXTENSION_ID, type McpUiAppResourceConfig, RESOURCE_MIME_TYPE, registerAppResource } from "@modelcontextprotocol/ext-apps/server";
+import type { ServerExtension, ServerExtensionContext } from "@modelcontextprotocol/server";
 
 // An app has one page, so its ui:// URI names no app and survives renaming one.
 const uri = "ui://page";
 
 type ViewMeta = NonNullable<NonNullable<McpUiAppResourceConfig["_meta"]>["ui"]>;
 
-/** An app's page, as the view an MCP Apps host shows with a tool's result. */
-export interface Page {
+/** An app's page, as the view an MCP Apps host shows with a tool's result. Pass to `new McpServer(info, { extensions: [page] })`. */
+export interface Page extends ServerExtension {
+  readonly id: typeof EXTENSION_ID;
   /** A tool's `_meta`, so that hosts show the page with what the tool returns. */
   meta: { ui: { resourceUri: string } };
   /** Offers the page to a server's clients as its view. */
-  serve(server: Pick<McpServer, "registerResource">): void;
+  setup(ctx: ServerExtensionContext): void;
 }
 
 /**
- * Makes an app's page a view: `file` is the page built as one HTML file, and `ui` the view's `_meta.ui`, such as its
+ * Makes an app's page a view extension: `file` is the page built as one HTML file, and `ui` the view's `_meta.ui`, such as its
  * `csp`.
  *
  * ```ts
  * const page = createPage(new URL("../dist/mcp/index.html", import.meta.url));
+ * const server = new McpServer({ name: "foo", version: "0.1.0" }, { extensions: [page] });
  * server.registerTool("open", { description: "Opens it", _meta: page.meta }, open);
- * page.serve(server);
  * ```
  */
 export function createPage(file: URL, ui: ViewMeta = {}): Page {
   return {
+    id: EXTENSION_ID,
     meta: { ui: { resourceUri: uri } },
-    serve: server =>
-      void registerAppResource(server, "Page", uri, {}, async () => ({
+    setup: ({ mcp }) =>
+      void registerAppResource(mcp, "Page", uri, {}, async () => ({
         contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(file, "utf8"), _meta: { ui } }],
       })),
   };

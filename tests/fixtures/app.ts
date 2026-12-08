@@ -5,10 +5,6 @@ import { z } from "zod";
 const events = createEvents();
 events.event("ticked", { inputSchema: z.object({}), payloadSchema: z.object({}) });
 
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "app", version: "1.0.0" });
-  events.serve(server);
-  return server;
-});
+export default createMcpHandler(() => new McpServer({ name: "app", version: "1.0.0" }, { extensions: [events] }));
 
 export const frontend = new URL("./web/", import.meta.url);

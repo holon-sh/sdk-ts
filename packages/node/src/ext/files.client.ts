@@ -1,8 +1,25 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import type { ServerCapabilities } from "@modelcontextprotocol/client";
+import type { ClientExtension, ServerCapabilities } from "@modelcontextprotocol/client";
 import { base64, fetchGlobal, sha256 } from "#platform";
 import { EXTENSION, type Download } from "./files.js";
+
+/** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. */
+export const filesCapability: { upload: Record<string, never>; download: Record<string, never> } = { upload: {}, download: {} };
+export const filesExtension: ClientExtension = {
+  id: EXTENSION,
+  setup(ctx) {
+    ctx.capability(filesCapability);
+    ctx.acceptResultType("tools/call", "upload_required");
+  },
+};
+
+export interface UploadRequiredResult extends Json {
+  readonly resultType: "upload_required";
+}
+
+export const isUploadRequiredResult = (value: unknown): value is UploadRequiredResult =>
+  isObject(value) && value.resultType === "upload_required";
 
 type Json = Record<string, unknown>;
 

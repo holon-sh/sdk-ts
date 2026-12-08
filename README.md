@@ -96,8 +96,7 @@ const said = events.event("room.said", {
   transform: ({ text }) => ({ text }),
 });
 
-const server = new McpServer({ name: "rooms", version: "1.0.0" });
-events.serve(server);
+const server = new McpServer({ name: "rooms", version: "1.0.0" }, { extensions: [events] });
 
 said.emit({ room: "lobby", text: "hello" });
 ```
@@ -164,9 +163,8 @@ import { createPage } from "holon-sh/page";
 const page = createPage(new URL("./dist/mcp/index.html", import.meta.url));
 
 function createServer() {
-  const server = new McpServer({ name: "foo", version: "0.1.0" });
+  const server = new McpServer({ name: "foo", version: "0.1.0" }, { extensions: [page] });
   server.registerTool("open", { description: "Opens the page", _meta: page.meta }, open);
-  page.serve(server);
   return server;
 }
 ```
