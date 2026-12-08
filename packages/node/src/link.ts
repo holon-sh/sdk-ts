@@ -26,6 +26,8 @@ export interface HostedLink extends Shared { readonly hosted: true }
 export interface EndpointLink extends Shared {
   readonly hosted: false;
   connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>): Promise<T>;
+  /** Visits every page of definitions a list method returns, and keeps their x-mcp-header marks for the requests that name them. */
+  list<T extends Definition>(options: CallOptions | undefined, method: string, visit: (definitions: T[]) => void): Promise<void>;
   endpoint(): Endpoint;
   connect(binding: Endpoint, streamEnded?: StreamEnded): Connection;
   close(): Promise<void>;
@@ -164,16 +166,84 @@ export const schemas: jsonSchemaValidator = {
   },
 };
 
-// The params field that Mcp-Name mirrors, for the extension methods the client SDK's own table leaves out:
-// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers
+// Routing headers for the extension methods whose requests name a definition that another method lists, as the
+// client SDK sets them for tools/call from tools/list: Mcp-Name mirrors the name, and an Mcp-Param-{Name} header
+// mirrors each argument the definition's inputSchema marks with x-mcp-header. Each row is the params field holding
+// the name, the method that lists the definition, and the field of that method's result holding the definitions:
+// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#custom-headers-from-tool-parameters
 // https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
-const mcpNameSources = new Map(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].map(method => [method, "name"]));
+const routes = new Map(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].map(method => [method, { name: "name", list: "events/list", listed: "events" }]));
+const lists = new Map([...routes.values()].map(({ list, listed }) => [list, listed]));
+const HEADER_MISMATCH = -32020;
 
-// The SDK sets Mcp-Method on every request it gives the standard headers, so only a body that has an Mcp-Name is read.
-function setMcpName(headers: Headers, body: RequestInit["body"]): void {
-  const field = mcpNameSources.get(headers.get("mcp-method") ?? "");
-  const value = field && typeof body === "string" ? (JSON.parse(body) as { params?: Record<string, unknown> }).params?.[field] : undefined;
-  if (typeof value === "string") headers.set("mcp-name", fieldValue(value));
+type Mark = { path: string[]; header: string };
+type Definition = { name: string; inputSchema?: unknown };
+// The marks of each definition a link has listed that has any, by list method and name.
+type Catalog = Map<string, Map<string, Mark[]>>;
+
+// The arguments an inputSchema marks with x-mcp-header. A mark that breaks the transport's constraints throws.
+function marks(schema: unknown): Mark[] {
+  const found: Mark[] = [];
+  const headers = new Set<string>();
+  // A node has a path while every step to it is a properties key.
+  const visit = (node: unknown, path?: string[]): void => {
+    if (!node || typeof node !== "object") return;
+    const keywords = node as Record<string, unknown>;
+    if ("x-mcp-header" in keywords) {
+      const header = keywords["x-mcp-header"];
+      if (!path?.length) throw new Error("x-mcp-header marks a schema not reached through properties alone");
+      if (typeof header !== "string" || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(header)) throw new Error(`the x-mcp-header of ${path.join(".")} is not an HTTP field name`);
+      if (!["string", "integer", "boolean"].includes(keywords.type as string)) throw new Error(`${path.join(".")} has an x-mcp-header but is not a string, integer or boolean`);
+      if (headers.has(header.toLowerCase())) throw new Error(`x-mcp-header ${header} marks two properties`);
+      headers.add(header.toLowerCase());
+      found.push({ path, header });
+    }
+    for (const [keyword, value] of Object.entries(keywords)) {
+      if (keyword === "properties" && value && typeof value === "object") for (const [property, schema] of Object.entries(value)) visit(schema, path && [...path, property]);
+      else visit(value);
+    }
+  };
+  visit(schema, []);
+  return found;
+}
+
+// Lists every page of a method's definitions and keeps their marks. A definition whose marks break the transport's
+// constraints is left out, with a warning, as the client SDK leaves such a tool out of tools/list.
+async function listAll<T extends Definition>(client: Client, catalog: Catalog, callee: string, method: string, options: CacheableRequestOptions, visit: (definitions: T[]) => void = () => {}): Promise<void> {
+  const kept = catalog.get(method) ?? catalog.set(method, new Map()).get(method)!;
+  let cursor: string | undefined;
+  do {
+    const page = await client.request({ method, params: { ...(cursor && { cursor }) } }, unchecked<Record<string, T[] | undefined> & { nextCursor?: string }>(), options);
+    visit((page[lists.get(method)!] ?? []).filter(definition => {
+      try {
+        const found = marks(definition.inputSchema);
+        if (found.length) kept.set(definition.name, found);
+        else kept.delete(definition.name);
+        return true;
+      } catch (error) {
+        kept.delete(definition.name);
+        console.warn(`${callee} ${method} leaves out ${definition.name}: ${(error as Error).message}.`);
+        return false;
+      }
+    }));
+    cursor = page.nextCursor;
+  } while (cursor);
+}
+
+// The SDK sets Mcp-Method on every request it gives the standard headers, so only a body that has routing headers is
+// read. A marked argument that has no value has no header.
+function routed(headers: Headers, body: RequestInit["body"], catalog: Catalog): Headers {
+  const route = routes.get(headers.get("mcp-method") ?? "");
+  if (!route || typeof body !== "string") return headers;
+  const { params = {} } = JSON.parse(body) as { params?: Record<string, unknown> };
+  const name = params[route.name];
+  if (typeof name !== "string") return headers;
+  headers.set("mcp-name", fieldValue(name));
+  for (const { path, header } of catalog.get(route.list)?.get(name) ?? []) {
+    const value: unknown = path.reduce<any>((object, key) => object?.[key], params.arguments);
+    if (["string", "number", "boolean"].includes(typeof value)) headers.set(`mcp-param-${header}`, fieldValue(String(value)));
+  }
+  return headers;
 }
 
 // A value that is not plain printable ASCII, or that field parsing would trim, is sent in the Base64 sentinel form.
@@ -182,18 +252,25 @@ function fieldValue(text: string): string {
   return plain ? text : `=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}?=`;
 }
 
-function connect(identity: Identity, callee: string, resolved: Endpoint, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
+function connect(identity: Identity, callee: string, resolved: Endpoint, catalog: Catalog, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
   // Every client can be asked: a call answers with elicit, or the question reaches its caller. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
   // On 2026-07-28 the client sends these capabilities in every request's _meta: https://github.com/modelcontextprotocol/typescript-sdk/blob/fcef852f6cdafea07f36cf6fae69b37c8adf85be/packages/client/src/client/client.ts#L700-L711
   const client = new Client({ name: identity.name, version: identity.version }, { capabilities: clientCapabilities, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas });
   const endpoint = new URL(resolved.endpoint);
   const transport = traced(acceptExtensionResults(new Transport(endpoint, { authProvider: resolved.authProvider, fetch: async (input, init) => {
-    const headers = new Headers(init?.headers);
-    if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
-    injectHeaders(headers);
-    setMcpName(headers, init?.body);
-    init = { ...init, headers };
-    return (resolved.fetch ?? fetch)(input, init);
+    const given = new Headers(init?.headers);
+    if (String(input) === endpoint.href) connection.authorization = given.get("authorization") ?? undefined;
+    const send = () => {
+      const headers = new Headers(given);
+      injectHeaders(headers);
+      return (resolved.fetch ?? fetch)(input, { ...init, headers: routed(headers, init?.body, catalog) });
+    };
+    const response = await send();
+    // A request refused as a HeaderMismatch is sent once more, with the headers of its definition as listed again.
+    const list = response.status === 400 && routes.get(given.get("mcp-method") ?? "")?.list;
+    if (!list || (await response.clone().json().catch(() => undefined) as { error?: { code?: unknown } } | undefined)?.error?.code !== HEADER_MISMATCH) return response;
+    await listAll(client, catalog, callee, list, patient({ signal: init?.signal ?? undefined }));
+    return send();
   }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded)), callee, appName(identity.name));
   transport.onclose = () => onclose?.(connection);
   const ready = client.connect(transport, { prior: resolved[PRIOR] }).catch(async (error: unknown) => {
@@ -215,11 +292,12 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
   let kept: Connection | undefined;
+  const catalog: Catalog = new Map();
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>): Promise<T> => {
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
     const scoped = resolved.scoped === true;
-    const active = scoped ? connect(identity, name, resolved) : (kept ??= connect(identity, name, resolved, closed => { if (kept === closed) kept = undefined; }));
+    const active = scoped ? connect(identity, name, resolved, catalog) : (kept ??= connect(identity, name, resolved, catalog, closed => { if (kept === closed) kept = undefined; }));
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
@@ -230,8 +308,9 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     hosted: false,
     session: (options, run) => connected(options, connection => run(connection.client, connection)),
     connected,
+    list: (options, method, visit) => connected(options, ({ client }) => listAll(client, catalog, name, method, patient(options), visit)),
     endpoint,
-    connect: (resolved, streamEnded) => connect(identity, name, resolved, undefined, streamEnded),
+    connect: (resolved, streamEnded) => connect(identity, name, resolved, catalog, undefined, streamEnded),
     close: async () => { await kept?.close(); },
   };
 }
