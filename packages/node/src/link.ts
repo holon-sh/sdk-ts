@@ -1,7 +1,7 @@
 import { Validator, type SchemaDraft } from "@cfworker/json-schema";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, JSONRPCMessage, MessageExtraInfo, PriorDiscovery, ServerCapabilities, StandardSchemaV1, Transport as McpTransport, jsonSchemaValidator } from "@modelcontextprotocol/client";
-import { fetchPeer } from "#platform";
+import { base64, fetchPeer } from "#platform";
 import { EXTENSION } from "./ext/files.js";
 import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
@@ -164,6 +164,20 @@ export const schemas: jsonSchemaValidator = {
   },
 };
 
+// An events request that names an event type carries the name in Mcp-Name, as a tools/call carries its tool's, and om
+// and Holon's gateway refuse one without it. The client SDK sets Mcp-Name only for the methods it defines. It sets
+// Mcp-Method on every request that carries these headers, so only an events request's body is read. A name that is not
+// a plain field value is sent Base64-encoded, as the SDK sends one.
+// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers
+// https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3415
+async function nameEvent(headers: Headers, body: RequestInit["body"]): Promise<void> {
+  if (!headers.get("mcp-method")?.startsWith("events/") || typeof body !== "string") return;
+  const name = (JSON.parse(body) as { params?: { name?: unknown } }).params?.name;
+  if (typeof name !== "string") return;
+  const plain = /^[\x21-\x7e](?:[\t\x20-\x7e]*[\x21-\x7e])?$/.test(name) && !(name.startsWith("=?base64?") && name.endsWith("?="));
+  headers.set("mcp-name", plain ? name : `=?base64?${await base64(new Blob([name]))}?=`);
+}
+
 function connect(identity: Identity, callee: string, resolved: Endpoint, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
   // Every client can be asked: a call answers with elicit, or the question reaches its caller. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
   // On 2026-07-28 the client sends these capabilities in every request's _meta: https://github.com/modelcontextprotocol/typescript-sdk/blob/fcef852f6cdafea07f36cf6fae69b37c8adf85be/packages/client/src/client/client.ts#L700-L711
@@ -173,6 +187,7 @@ function connect(identity: Identity, callee: string, resolved: Endpoint, onclose
     const headers = new Headers(init?.headers);
     if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
     injectHeaders(headers);
+    await nameEvent(headers, init?.body);
     init = { ...init, headers };
     return (resolved.fetch ?? fetch)(input, init);
   }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded)), callee, appName(identity.name));
