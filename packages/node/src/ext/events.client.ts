@@ -8,14 +8,22 @@ import type { Contract, RuntimeClient } from "../runtime.js";
 // A stream that has said nothing for twice the longest heartbeat interval is dead: https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md#lifecycle
 const QUIET = 60_000;
 type Sent = EventOccurrence & { cursor?: string | null; _meta?: unknown };
+type Listed = { events?: EventType[]; nextCursor?: string };
 type Polled = { events?: Sent[]; cursor?: string | null; truncated?: boolean; hasMore?: boolean; nextPollMs?: number };
 // A server's refusal ends a subscription: a client error, or an answer that the event type is gone, that access was
 // lost, or that the request is no longer valid. Anything else is tried again from the cursor.
-const refused = (error: any): boolean => error?.status >= 400 && error.status < 500 || error?.data?.status >= 400 && error.data.status < 500 || [-32602, -32020, -32023, -32024, -32026].includes(error?.code);
+const refused = (error: any): boolean => error?.status >= 400 && error.status < 500 || error?.data?.status >= 400 && error.data.status < 500 || [-32602, -32023, -32024, -32026].includes(error?.code);
 
 export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
   const { name } = link;
-  const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.list(options, "events/list", visit);
+  const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.connected(options, async ({ client }) => {
+    let cursor: string | undefined;
+    do {
+      const page = await client.request({ method: "events/list", params: { ...(cursor && { cursor }) } }, unchecked<Listed>(), patient(options));
+      visit(page.events ?? []);
+      cursor = page.nextCursor;
+    } while (cursor);
+  });
   const list = async (options?: CallOptions) => {
     const events: EventType[] = [];
     await visitPages(options, page => { events.push(...page); });
