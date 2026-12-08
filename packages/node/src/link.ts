@@ -1,7 +1,7 @@
 import { Validator, type SchemaDraft } from "@cfworker/json-schema";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, JSONRPCMessage, MessageExtraInfo, PriorDiscovery, ServerCapabilities, StandardSchemaV1, Transport as McpTransport, jsonSchemaValidator } from "@modelcontextprotocol/client";
-import { base64, fetchPeer } from "#platform";
+import { fetchPeer } from "#platform";
 import { EXTENSION } from "./ext/files.js";
 import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
@@ -164,18 +164,22 @@ export const schemas: jsonSchemaValidator = {
   },
 };
 
-// An events request that names an event type carries the name in Mcp-Name, as a tools/call carries its tool's, and om
-// and Holon's gateway refuse one without it. The client SDK sets Mcp-Name only for the methods it defines. It sets
-// Mcp-Method on every request that carries these headers, so only an events request's body is read. A name that is not
-// a plain field value is sent Base64-encoded, as the SDK sends one.
+// The params field that Mcp-Name mirrors, for the extension methods the client SDK's own table leaves out:
 // https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers
-// https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3415
-async function nameEvent(headers: Headers, body: RequestInit["body"]): Promise<void> {
-  if (!headers.get("mcp-method")?.startsWith("events/") || typeof body !== "string") return;
-  const name = (JSON.parse(body) as { params?: { name?: unknown } }).params?.name;
-  if (typeof name !== "string") return;
-  const plain = /^[\x21-\x7e](?:[\t\x20-\x7e]*[\x21-\x7e])?$/.test(name) && !(name.startsWith("=?base64?") && name.endsWith("?="));
-  headers.set("mcp-name", plain ? name : `=?base64?${await base64(new Blob([name]))}?=`);
+// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
+const mcpNameSources = new Map(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].map(method => [method, "name"]));
+
+// The SDK sets Mcp-Method on every request it gives the standard headers, so only a body that has an Mcp-Name is read.
+function setMcpName(headers: Headers, body: RequestInit["body"]): void {
+  const field = mcpNameSources.get(headers.get("mcp-method") ?? "");
+  const value = field && typeof body === "string" ? (JSON.parse(body) as { params?: Record<string, unknown> }).params?.[field] : undefined;
+  if (typeof value === "string") headers.set("mcp-name", fieldValue(value));
+}
+
+// A value that is not plain printable ASCII, or that field parsing would trim, is sent in the Base64 sentinel form.
+function fieldValue(text: string): string {
+  const plain = /^[\x21-\x7e]([\t\x20-\x7e]*[\x21-\x7e])?$/.test(text) && !(text.startsWith("=?base64?") && text.endsWith("?="));
+  return plain ? text : `=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}?=`;
 }
 
 function connect(identity: Identity, callee: string, resolved: Endpoint, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
@@ -187,7 +191,7 @@ function connect(identity: Identity, callee: string, resolved: Endpoint, onclose
     const headers = new Headers(init?.headers);
     if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
     injectHeaders(headers);
-    await nameEvent(headers, init?.body);
+    setMcpName(headers, init?.body);
     init = { ...init, headers };
     return (resolved.fetch ?? fetch)(input, init);
   }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded)), callee, appName(identity.name));

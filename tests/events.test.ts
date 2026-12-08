@@ -144,27 +144,22 @@ test("a subscription to a 2025 server is pushed its events, and ending it ends i
   await until(() => ended.length === 1 && methods.includes("DELETE"));
 });
 
-test("a subscription by push or poll names its event type in Mcp-Name, which om and Holon's gateway require, Base64-encoded when it is not a plain header value", async t => {
+test("an events request that names an event type carries the name in Mcp-Name, Base64-encoded when it is not a plain header value", async t => {
   const events = createEvents();
   const names = ["note.added", "笔记 added"];
-  const emitters = names.map(name => events.event<Record<string, never>, { text: string }>(name, { inputSchema: z.object({}), payloadSchema: z.object({ text: z.string() }) }));
-  const { endpoint } = await serve(t, served(events));
-  // Like om, refuse an events request that names an event type without that name in Mcp-Name, decoded as the gateway does.
-  const routed: typeof fetch = async (input, init) => {
-    const request = new Request(input, init);
-    if (["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].includes(request.headers.get("mcp-method")!)) {
-      const { id, params } = await request.clone().json() as { id: number; params: { name: string } };
-      const header = request.headers.get("mcp-name");
-      const encoded = header && /^=\?base64\?(.*)\?=$/.exec(header);
-      if ((encoded ? Buffer.from(encoded[1]!, "base64").toString() : header) !== params.name)
-        return Response.json({ jsonrpc: "2.0", id, error: { code: -32020, message: "header mismatch: Mcp-Name" } }, { status: 400 });
-    }
-    return fetch(input, init);
-  };
-  const { subscribe } = connect(t, endpoint, { fetch: routed });
-  const subscriptions = await Promise.all(names.flatMap(name => (["push", "poll"] as const).map(delivery => subscribe(name, {}, { delivery }))));
-  emitters.forEach((emitter, index) => emitter.emit({ text: names[index]! }, { eventId: names[index]! }));
-  assert.deepEqual(await Promise.all(subscriptions.map(subscription => take(subscription, 1))), names.flatMap(name => [[name], [name]]));
+  for (const name of names) events.event(name, { inputSchema: z.object({}), payloadSchema: z.object({}) });
+  const sent = new Set<string>();
+  const { endpoint } = await serve(t, served(events), ({ headers }) => { if (`${headers["mcp-method"]}`.startsWith("events/")) sent.add(`${headers["mcp-method"]} ${headers["mcp-name"]}`); });
+  const { list, subscribe } = connect(t, endpoint);
+  await list();
+  for (const name of names) for (const delivery of ["push", "poll"] as const) await subscribe(name, {}, { delivery });
+  assert.deepEqual(sent, new Set([
+    "events/list undefined",
+    "events/stream note.added",
+    "events/poll note.added",
+    "events/stream =?base64?56yU6K6wIGFkZGVk?=",
+    "events/poll =?base64?56yU6K6wIGFkZGVk?=",
+  ]));
 });
 
 test("the client lists every event type a page at a time, and is refused what the app does not offer", async t => {
