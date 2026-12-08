@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { TestContext } from "node:test";
 import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
 import { NodeStreamableHTTPServerTransport, toNodeHandler } from "@modelcontextprotocol/node";
-import { serve as servePages } from "holon-sh/serve";
+import { serve as servePages, type App } from "holon-sh/serve";
 
 export function temporary(t: TestContext): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "holon-sdk-")));
@@ -54,18 +54,22 @@ export async function serveLegacy(t: TestContext, factory: () => McpServer) {
   return { endpoint: await listen(t, http, () => Promise.all([...sessions.values()].map(transport => transport.close()))) };
 }
 
+export async function start(t: TestContext, app: App, variables: Record<string, string> = {}): Promise<string> {
+  const saved = process.env;
+  process.env = { ...saved, PORT: "0", ...variables };
+  const server = await servePages(app).finally(() => { process.env = saved; });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
 export async function servePage(t: TestContext, files: Record<string, string | Uint8Array>): Promise<string> {
   const root = temporary(t);
   for (const [name, contents] of Object.entries(files)) {
     mkdirSync(join(root, name, ".."), { recursive: true });
     writeFileSync(join(root, name), contents);
   }
-  const saved = process.env;
-  process.env = { ...saved, PORT: "0" };
-  const server = await servePages({ default: { fetch: () => Promise.resolve(new Response(null, { status: 202 })) }, frontend: pathToFileURL(`${root}/`) }).finally(() => { process.env = saved; });
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return start(t, { default: { fetch: () => Promise.resolve(new Response(null, { status: 202 })) }, frontend: pathToFileURL(`${root}/`) });
 }

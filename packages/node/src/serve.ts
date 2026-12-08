@@ -144,9 +144,9 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   }
   if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
   const file = await page(directory, url.pathname);
-  if (!file && url.pathname === "/og-player.html" && (await previewed(directory))?.video)
-    return void res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" }).end(player);
   if (!file) {
+    if (url.pathname === "/og-player.html" && (await previewed(directory))?.video)
+      return void res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" }).end(player);
     const source = url.pathname.endsWith(".md") && (await twinned(directory, url.pathname));
     if (!source) return void (await missing(directory, url.pathname, req, res));
     return void res.writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
@@ -155,6 +155,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+  let { contents } = file;
   if (type === "text/html") {
     const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
     const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
@@ -164,11 +165,11 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       const authored = own?.index === false ? own.contents : undefined;
       return void res
         .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
-        .end(authored ?? markdown(file.contents.toString()));
+        .end(authored ?? markdown(contents.toString()));
     }
+    const preview = await previewed(directory);
+    if (preview) contents = Buffer.from(withPreview(contents.toString(), origin(req), url.pathname, preview));
   }
-  const preview = type === "text/html" && (await previewed(directory));
-  const contents = preview ? Buffer.from(withPreview(file.contents.toString(), origin(req), url.pathname, preview)) : file.contents;
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
   // under If-Range, whose validator no file here has, gets the whole file instead (§13.1.5, §14.2).
@@ -270,7 +271,7 @@ function principalOf(token: string): Fields | null | undefined {
 
 async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
   const found = await locate(directory, pathname);
-  return found && { ...found, contents: await readFile(found.name) };
+  return found && readFile(found.name).then(contents => ({ ...found, contents }), () => undefined);
 }
 
 async function locate(directory: URL, pathname: string): Promise<{ name: string; index: boolean } | undefined> {

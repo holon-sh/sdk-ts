@@ -38,7 +38,7 @@ export function withPreview(html: string, origin: string, path: string, { width,
   const has = new Set(Array.from(document.querySelectorAll("meta"), meta => (meta.getAttribute("property") ?? meta.getAttribute("name") ?? "").toLowerCase()));
   const own = ownMedia.some(name => has.has(name));
   const player = video && !own;
-  const groups: string[][][] = [
+  const groups: [string, string][][] = [
     [["og:type", "website"]],
     [["og:title", document.title]],
     [["og:description", document.querySelector('meta[name="description"]')?.getAttribute("content") ?? ""]],
@@ -49,9 +49,9 @@ export function withPreview(html: string, origin: string, path: string, { width,
     player ? [["twitter:player", `${origin}/og-player.html`], ["twitter:player:width", String(width)], ["twitter:player:height", String(height)], ["twitter:player:stream", `${origin}/og.mp4`], ["twitter:player:stream:content_type", "video/mp4"]] : [],
   ];
   const tags = groups
-    .filter(([first]) => first && first[1] && !has.has(first[0]!))
+    .filter(([first]) => first && first[1] && !has.has(first[0]))
     .flat()
-    .map(([name, content]) => `<meta ${name!.startsWith("og:") ? "property" : "name"}="${name}" content="${escape(content!)}">`);
+    .map(([name, content]) => `<meta ${name.startsWith("og:") ? "property" : "name"}="${name}" content="${escape(content)}">`);
   const at = prolog.exec(html)![0].length;
   return html.slice(0, at) + tags.join("") + html.slice(at);
 }
