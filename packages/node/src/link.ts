@@ -177,7 +177,7 @@ function setMcpName(headers: Headers, body: RequestInit["body"]): void {
 }
 
 // A value that is not plain printable ASCII, or that field parsing would trim, is sent in the Base64 sentinel form.
-function fieldValue(text: string): string {
+export function fieldValue(text: string): string {
   const plain = /^[\x21-\x7e]([\t\x20-\x7e]*[\x21-\x7e])?$/.test(text) && !(text.startsWith("=?base64?") && text.endsWith("?="));
   return plain ? text : `=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}?=`;
 }
