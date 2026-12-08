@@ -144,6 +144,24 @@ test("a subscription to a 2025 server is pushed its events, and ending it ends i
   await until(() => ended.length === 1 && methods.includes("DELETE"));
 });
 
+test("an events request that names an event type carries the name in Mcp-Name, Base64-encoded when it is not a plain header value", async t => {
+  const events = createEvents();
+  const names = ["note.added", "笔记 added"];
+  for (const name of names) events.event(name, { inputSchema: z.object({}), payloadSchema: z.object({}) });
+  const sent = new Set<string>();
+  const { endpoint } = await serve(t, served(events), ({ headers }) => { if (`${headers["mcp-method"]}`.startsWith("events/")) sent.add(`${headers["mcp-method"]} ${headers["mcp-name"]}`); });
+  const { list, subscribe } = connect(t, endpoint);
+  await list();
+  for (const name of names) for (const delivery of ["push", "poll"] as const) await subscribe(name, {}, { delivery });
+  assert.deepEqual(sent, new Set([
+    "events/list undefined",
+    "events/stream note.added",
+    "events/poll note.added",
+    "events/stream =?base64?56yU6K6wIGFkZGVk?=",
+    "events/poll =?base64?56yU6K6wIGFkZGVk?=",
+  ]));
+});
+
 test("the client lists every event type a page at a time, and is refused what the app does not offer", async t => {
   const { events, factory, say } = rooms();
   // A page holds a hundred types, so the last of these is on the second.

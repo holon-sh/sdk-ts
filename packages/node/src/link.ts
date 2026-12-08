@@ -164,6 +164,24 @@ export const schemas: jsonSchemaValidator = {
   },
 };
 
+// The params field that Mcp-Name mirrors, for the extension methods the client SDK's own table leaves out:
+// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#standard-request-headers
+// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
+const mcpNameSources = new Map(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].map(method => [method, "name"]));
+
+// The SDK sets Mcp-Method on every request it gives the standard headers, so only a body that has an Mcp-Name is read.
+function setMcpName(headers: Headers, body: RequestInit["body"]): void {
+  const field = mcpNameSources.get(headers.get("mcp-method") ?? "");
+  const value = field && typeof body === "string" ? (JSON.parse(body) as { params?: Record<string, unknown> }).params?.[field] : undefined;
+  if (typeof value === "string") headers.set("mcp-name", fieldValue(value));
+}
+
+// A value that is not plain printable ASCII, or that field parsing would trim, is sent in the Base64 sentinel form.
+function fieldValue(text: string): string {
+  const plain = /^[\x21-\x7e]([\t\x20-\x7e]*[\x21-\x7e])?$/.test(text) && !(text.startsWith("=?base64?") && text.endsWith("?="));
+  return plain ? text : `=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}?=`;
+}
+
 function connect(identity: Identity, callee: string, resolved: Endpoint, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
   // Every client can be asked: a call answers with elicit, or the question reaches its caller. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
   // On 2026-07-28 the client sends these capabilities in every request's _meta: https://github.com/modelcontextprotocol/typescript-sdk/blob/fcef852f6cdafea07f36cf6fae69b37c8adf85be/packages/client/src/client/client.ts#L700-L711
@@ -173,6 +191,7 @@ function connect(identity: Identity, callee: string, resolved: Endpoint, onclose
     const headers = new Headers(init?.headers);
     if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
     injectHeaders(headers);
+    setMcpName(headers, init?.body);
     init = { ...init, headers };
     return (resolved.fetch ?? fetch)(input, init);
   }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded)), callee, appName(identity.name));
