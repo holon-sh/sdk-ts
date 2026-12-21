@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { lookup } from "node:dns";
 import { isIP, type LookupFunction } from "node:net";
 import type * as undici from "undici";
-import { acting, holder } from "../holder.js";
+import { holder } from "../holder.js";
+
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
 export async function base64(blob: Blob): Promise<string> {
   return Buffer.from(await blob.arrayBuffer()).toString("base64");
@@ -25,18 +27,32 @@ export async function fetchGlobal(url: string, init: RequestInit): Promise<Respo
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
-export async function fetchPeer(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
-  const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent() })));
-  const { subject, actor } = acting.getStore() ?? {};
-  const request = holder.getStore();
-  const value = subject || (request && !request.ended && request.token);
-  if (value && init.credentials !== "omit") {
-    const headers = new Headers(init.headers);
-    headers.set(subject ? "x-holon-subject" : "x-holon-context", value);
-    if (actor !== undefined) headers.set("x-holon-actor", actor);
-    init = { ...init, headers };
-  }
-  return fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
+export function peerFetch(identity?: IdentityOverride): typeof fetch {
+  return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent() })));
+    if (init.credentials !== "omit") {
+      if (identity?.kind === "user") {
+        const headers = new Headers(init.headers);
+        headers.set("x-holon-subject", identity.subject);
+        if (identity.actor) headers.set("x-holon-actor", identity.actor);
+        init = { ...init, headers };
+      } else if (identity?.kind !== "app") {
+        const request = holder.getStore();
+        if (request) {
+          if (request.ended) {
+            if (request.token && request.authenticated) {
+              throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+            }
+          } else if (request.token) {
+            const headers = new Headers(init.headers);
+            headers.set("x-holon-context", request.token);
+            init = { ...init, headers };
+          }
+        }
+      }
+    }
+    return fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
+  };
 }
 
 async function load() {

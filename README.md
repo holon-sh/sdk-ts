@@ -126,6 +126,15 @@ said.terminate(subscriptionId);  // ends one subscription; said.terminate() ends
 said.remove();                   // stops offering the event type
 ```
 
+## Acting on behalf of a user or the app
+
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background work after a request ends—narrow the client view:
+
+```ts
+await apps.agent.actAs(subject, { actor: "scheduler" }).tools.run({ prompt });
+await apps.agent.asApp().tools.health({});
+```
+
 ## Run an app without Holon
 
 `holon-sh/serve` runs your app as a plain Node server, so it works anywhere Node does:

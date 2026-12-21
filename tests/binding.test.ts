@@ -5,7 +5,6 @@ import { McpServer, CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@mode
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { actAs } from "holon-sh/context";
 import { EXTENSION } from "holon-sh/ext/files";
 import { listen, serve } from "./helpers.ts";
 
@@ -53,6 +52,8 @@ test("an explicit binding keeps one session and reconnects after close, clients 
     return fetch(input, init);
   };
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } });
+  assert.equal("actAs" in bound.orders, false);
+  assert.equal("asApp" in bound.orders, false);
   await bound.orders.tools.get_order({ id: "a" });
   await bound.orders.tools.get_order({ id: "b" });
   assert.equal(connections, 1);
@@ -92,10 +93,8 @@ test("an environment-bound call acts for its subject, and a file whose target om
     void dispatch(req, res);
   }), () => handler.close()) });
   const { orders: app } = createApps(identity, { orders: contract });
-  const label = await actAs("bob", async () => {
-    const result = await app.callTool({ name: "get_order", arguments: { id: "a" } });
-    return result.resultType === "complete" ? result.downloads?.[0]?.blob() : undefined;
-  });
+  const result = await app.actAs("bob").callTool({ name: "get_order", arguments: { id: "a" } });
+  const label = result.resultType === "complete" ? await result.downloads?.[0]?.blob() : undefined;
   assert.equal(await label?.text(), "l");
   assert.deepEqual(subjects, { "/mcp": "bob", "/mcp/label.txt": undefined });
 });

@@ -87,19 +87,18 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   // A name is one segment: no slash, encoded or not, and only valid percent-escapes.
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
-    const admitted = platform ? admit(req) : { token: "" };
+    const admitted = platform ? admit(req) : { token: "", authenticated: false };
     // A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
     if (!admitted) {
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
       return;
     }
-    const { token, authInfo } = admitted;
-    const request: Answering = { token, ended: false };
+    const { token, authenticated, authInfo } = admitted;
+    const request: Answering = { token, authenticated, ended: false };
     const gone = new AbortController();
     answering.set(res, request);
     res.on("close", () => {
-      request.ended = true;
-      gone.abort();
+      if (!res.writableEnded) gone.abort();
       answering.delete(res);
     });
     const headers = new Headers();
@@ -110,36 +109,40 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const span = message && isTraced(message) ? startServer(message, incoming(req.headers, message.meta), appName()) : undefined;
     const active = span ? trace.setSpan(context.active(), span) : context.active();
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
-    let response: Response;
     try {
-      response = await within(() =>
-        handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
-      );
-    } catch (error) {
-      if (span) finish(span, undefined, "transport");
-      throw error;
+      let response: Response;
+      try {
+        response = await within(() =>
+          handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
+        );
+      } catch (error) {
+        if (span) finish(span, undefined, "transport");
+        throw error;
+      }
+      res.setHeaders(response.headers).writeHead(response.status);
+      const watcher = span && new ResponseWatcher(response.headers.get("content-type"), message?.id);
+      // The JSON-RPC response decides the span's outcome; without one, a failed stream or HTTP status does.
+      const end = (failed?: string) => {
+        if (!span) return;
+        const result = watcher?.result();
+        finish(span, result, result === undefined ? (failed ?? (response.ok ? undefined : `http_${String(response.status)[0]}xx`)) : undefined);
+      };
+      if (!response.body) return void (res.end(), end());
+      const reader = response.body.getReader();
+      const reentered = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const { done, value } = await within(() => reader.read());
+          if (done) controller.close();
+          else watcher?.push(value), controller.enqueue(value);
+        },
+        cancel: reason => reader.cancel(reason),
+      });
+      // When the client leaves, pipeline cancels the body, so a stream between events ends then and not at its next
+      // write. Either side failing ends the response, and the span records it unless the result had already gone out.
+      end(await pipeline(Readable.fromWeb(reentered), res).then(() => undefined, () => "transport"));
+    } finally {
+      request.ended = true;
     }
-    res.setHeaders(response.headers).writeHead(response.status);
-    const watcher = span && new ResponseWatcher(response.headers.get("content-type"), message?.id);
-    // The JSON-RPC response decides the span's outcome; without one, a failed stream or HTTP status does.
-    const end = (failed?: string) => {
-      if (!span) return;
-      const result = watcher?.result();
-      finish(span, result, result === undefined ? (failed ?? (response.ok ? undefined : `http_${String(response.status)[0]}xx`)) : undefined);
-    };
-    if (!response.body) return void (res.end(), end());
-    const reader = response.body.getReader();
-    const reentered = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        const { done, value } = await within(() => reader.read());
-        if (done) controller.close();
-        else watcher?.push(value), controller.enqueue(value);
-      },
-      cancel: reason => reader.cancel(reason),
-    });
-    // When the client leaves, pipeline cancels the body, so a stream between events ends then and not at its next
-    // write. Either side failing ends the response, and the span records it unless the result had already gone out.
-    end(await pipeline(Readable.fromWeb(reentered), res).then(() => undefined, () => "transport"));
     return;
   }
   if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
@@ -226,7 +229,7 @@ const principalTypes = { iss: isString, sub: isString, client_id: isString, scop
 // A byte order mark stays in the text, where JSON.parse refuses it.
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function admit(req: IncomingMessage): { token: string; authInfo?: AuthInfo } | undefined {
+function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo } | undefined {
   const contexts = req.headersDistinct["x-holon-context"] ?? [];
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
   if (contexts.length > 1 || callers.length > 1) return undefined;
@@ -235,9 +238,10 @@ function admit(req: IncomingMessage): { token: string; authInfo?: AuthInfo } | u
   const found = callers.length ? callerForm.exec(callers[0]!) : null;
   if (principal === undefined || (callers.length && !found)) return undefined;
   const caller = found ? { app: found[2]!, session: found[1]! } : undefined;
-  if (!principal && !caller) return { token };
+  if (!principal && !caller) return { token, authenticated: false };
   return {
     token,
+    authenticated: principal !== null,
     authInfo: {
       token,
       clientId: text(principal?.client_id),
@@ -265,7 +269,10 @@ function principalOf(token: string): Fields | null | undefined {
   if (!isObject(claims)) return undefined;
   const principal = claims.principal ?? null;
   if (principal === null) return null;
-  const typed = isObject(principal) && Object.entries(principalTypes).every(([name, is]) => principal[name] == null || is(principal[name]));
+  const typed = isObject(principal)
+    && isString(principal.iss) && principal.iss.length > 0
+    && isString(principal.sub) && principal.sub.length > 0
+    && Object.entries(principalTypes).every(([name, is]) => principal[name] == null || is(principal[name]));
   return typed ? principal : undefined;
 }
 
