@@ -12,7 +12,7 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { load, type App } from "holon-sh/serve";
-import { serve as serveMcp, start, temporary } from "./helpers.ts";
+import { serve as serveMcp, servePage, start, temporary } from "./helpers.ts";
 
 const repository = dirname(import.meta.dirname);
 
@@ -83,6 +83,24 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   // A directory named without its trailing slash is still the directory, and not its parent.
   const unslashed = await start(t, { default: { fetch }, frontend: pathToFileURL(join(root, "web")) });
   assert.equal((await get(unslashed, "/")).body, "<p>page</p>");
+});
+
+test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
+  const origin = await servePage(t, { "index.html": "<h1>Hi</h1>", "index.md": "# Hi\n" });
+  const html = await globalThis.fetch(`${origin}/`);
+  assert.equal(html.headers.get("vary"), "Accept");
+  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
+  assert.equal(await html.text(), "<h1>Hi</h1>");
+
+  const md = await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown, text/html;q=0.9" } });
+  assert.equal(md.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.equal(md.headers.get("vary"), "Accept");
+  assert.equal(await md.text(), "# Hi\n");
+
+  const notFound = await globalThis.fetch(`${origin}/docs/missing`, { headers: { accept: "text/markdown" } });
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
 });
 
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
