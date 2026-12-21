@@ -5,10 +5,9 @@ import { pathToFileURL } from "node:url";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
 import type { TestContext } from "node:test";
-import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
-import { NodeStreamableHTTPServerTransport, toNodeHandler } from "@modelcontextprotocol/node";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
 
 export function temporary(t: TestContext): string {
@@ -36,22 +35,6 @@ export async function serve(t: TestContext, factory: Parameters<typeof createMcp
     void dispatch(req, res).catch(() => res.destroy());
   });
   return { handler, http, endpoint: await listen(t, http, () => handler.close()) };
-}
-
-export async function serveLegacy(t: TestContext, factory: () => McpServer) {
-  const sessions = new Map<string, NodeStreamableHTTPServerTransport>();
-  const http = createServer(async (req, res) => {
-    const id = req.headers["mcp-session-id"];
-    if (typeof id === "string") {
-      const session = sessions.get(id);
-      return session ? session.handleRequest(req, res).catch(() => res.destroy()) : void res.writeHead(404).end();
-    }
-    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, onsessioninitialized: id => { sessions.set(id, transport); }, onsessionclosed: id => { sessions.delete(id); } });
-    await factory().connect(transport);
-    await transport.handleRequest(req, res).catch(() => res.destroy());
-    if (!transport.sessionId) await transport.close();
-  });
-  return { endpoint: await listen(t, http, () => Promise.all([...sessions.values()].map(transport => transport.close()))) };
 }
 
 export async function start(t: TestContext, app: App, variables: Record<string, string> = {}): Promise<string> {
