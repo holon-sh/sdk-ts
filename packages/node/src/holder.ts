@@ -4,7 +4,6 @@ export interface Answering {
   token: string;
   authenticated: boolean;
   ended: boolean;
-  end?: () => void;
 }
 
 const KEY = Symbol.for("holon.request");

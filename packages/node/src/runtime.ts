@@ -125,7 +125,6 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
   });
 }
 
-// Object methods JavaScript calls implicitly; tools with these names stay reachable through callTool.
 const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
 
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
@@ -136,7 +135,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
-    // A contract's tool is the tool as its server listed it.
     const sent = { ...patient(options), allowInputRequired: true, ...(tool && { toolDefinition: { ...tool.definition, outputSchema: undefined } as Tool }) };
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
@@ -144,7 +142,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         label, connection,
         schema: async ({ client }) => tool?.definition.inputSchema ?? (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
-      // The SDK's request type leaves out the continuation fields the protocol carries.
       let next: typeof request = files.size ? { ...request, arguments: args } : request;
       let uploaded = false;
       for (let round = 0; ;) {
@@ -172,20 +169,17 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         if (isUploadRequiredResult(result)) {
           throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'upload_required' for tools/call", { resultType: "upload_required", method: "tools/call" });
         }
-        // A server may keep asking, so answering stops after ten rounds, the MCP clients' own limit, and the last question reaches the caller.
         if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
         const inputResponses: InputResponses = {};
         for (const [key, question] of Object.entries(result.inputRequests ?? {})) {
-          // Every client declares elicitation alone, so it answers nothing else and such a question reaches the caller.
           if (question.method !== "elicitation/create") return result;
           inputResponses[key] = await elicit(question.params);
         }
         next = { ...next, inputResponses, requestState: result.requestState };
       }
-    });
+    }, acceptTask ? { tasks: true } : undefined);
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
     if (!result.isError) tool?.expectOutput(result.structuredContent);
-    // isError tells ToolResult's success variant from its error variant.
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const callTool = ((request, options) => invoke(request, options)) as RuntimeClient["callTool"];
@@ -199,7 +193,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     };
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
-  // Generated clients narrow callTool to their contract's tools and outputs, which validation upholds.
   return { startTask, callTool, tools: Object.freeze(tools) };
 }
 
@@ -219,7 +212,6 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      // An abort ends the wait between attempts early instead of failing it.
       for (let established = false; !signal?.aborted; await sleep(1000, signal)) {
         const current = link.connect(resolved);
         let failure: unknown;

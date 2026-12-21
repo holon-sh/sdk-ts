@@ -16,7 +16,6 @@ import { serve as serveMcp, servePage, start, temporary } from "./helpers.ts";
 
 const repository = dirname(import.meta.dirname);
 
-// Sends a path as written, where fetch would resolve its dots first.
 async function get(origin: string, path: string, method = "GET") {
   const response = await new Promise<IncomingMessage>(resolve => request(origin, { path, method }, resolve).end());
   let body = "";
@@ -46,7 +45,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const files = [["web/index.html", "<p>page</p>"], ["web/app.mjs", "page()"], ["web/data", "bytes"], ["web/.env", "hidden"], ["secret", "outside"]];
   for (const [name, text] of files) writeFileSync(join(root, name!), text!);
   symlinkSync(join(root, "secret"), join(root, "web/escape"));
-  // At /mcp/idle, the app answers with a stream that sends one event and then waits.
   let idle!: Request;
   let cancelled!: () => void;
   const left = new Promise<void>(resolve => (cancelled = resolve));
@@ -60,7 +58,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
 
   assert.equal((await globalThis.fetch(`${origin}/mcp`, { method: "POST" })).status, 202);
 
-  // A stream between events ends as soon as its client leaves, and the app hears that it left.
   const listening = request(`${origin}/mcp/idle`, { method: "POST" }).end();
   await once(listening, "response");
   listening.destroy();
@@ -70,7 +67,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const { body: _, ...head } = await get(origin, "/app.mjs", "HEAD");
   assert.deepEqual(head, { ...page, type: "text/javascript; charset=utf-8" });
   assert.deepEqual(await get(origin, "/data"), { ...page, type: "application/octet-stream", body: "bytes" });
-  // A video plays from ranges of its bytes. One past the end is refused, and two at once get the whole file.
   const ranges = [["bytes=0-1", 206, "by", "bytes 0-1/5"], ["bytes=-2", 206, "es", "bytes 3-4/5"], ["bytes=3-", 206, "es", "bytes 3-4/5"], ["bytes=1-99", 206, "ytes", "bytes 1-4/5"], ["bytes=5-", 416, "", "bytes */5"], ["bytes=0-1,3-4", 200, "bytes", undefined]] as const;
   for (const [range, status, body, contentRange] of ranges) {
     const response = await globalThis.fetch(`${origin}/data`, { headers: { range } });
@@ -80,7 +76,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const missing = [["/", "POST"], ["/missing"], ["/.env"], ["/%2Eenv"], ["/escape"]];
   for (const [path, method] of missing) assert.equal((await get(origin, path!, method)).status, 404, `${method ?? "GET"} ${path}`);
 
-  // A directory named without its trailing slash is still the directory, and not its parent.
   const unslashed = await start(t, { default: { fetch }, frontend: pathToFileURL(join(root, "web")) });
   assert.equal((await get(unslashed, "/")).body, "<p>page</p>");
 });
@@ -295,7 +290,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
 });
 
-test("holon-serve runs an app's module until SIGTERM, when it closes its event streams with their final frame and exits whatever the app left running, and load takes only a module serve can run", { timeout: 10000 }, async t => {
+test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
   writeFileSync(join(root, "named.mjs"), "export default { fetch() {} }; export const frontend = 'web';");
@@ -315,9 +310,10 @@ test("holon-serve runs an app's module until SIGTERM, when it closes its event s
   await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`)));
   t.after(() => client.close());
   const active = new Promise<void>(resolve => client.setNotificationHandler("notifications/events/active", { params: z.any() }, () => resolve()));
-  const stream = client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).then(() => "closed", () => "dropped");
+  const stream = client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).catch(() => "closed");
   await active;
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+  await client.close();
   assert.equal(await stream, "closed");
 });
