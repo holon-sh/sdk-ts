@@ -52,17 +52,70 @@ export function environment(name: string, identity?: IdentityOverride): Endpoint
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
 type StreamEnded = (message: Sent[0]) => void;
+const STREAMING_METHODS = new Set(["events/stream", "subscriptions/listen"]);
 
 class Transport extends StreamableHTTPClientTransport {
   readonly #streamEnded?: StreamEnded;
-  constructor(url: URL, options: ConstructorParameters<typeof StreamableHTTPClientTransport>[1], streamEnded?: StreamEnded) {
+  readonly #pending = new Set<string | number>();
+
+  constructor(url: URL, options?: ConstructorParameters<typeof StreamableHTTPClientTransport>[1], streamEnded?: StreamEnded) {
     super(url, options);
     this.#streamEnded = streamEnded;
+    type Receive = StreamableHTTPClientTransport["onmessage"];
+    let handler: Receive;
+    Object.defineProperty(this, "onmessage", {
+      configurable: true,
+      get: () => handler,
+      set: (value: Receive) => {
+        handler = value && (message => {
+          if ("id" in message && !("method" in message) && (typeof message.id === "string" || typeof message.id === "number")) {
+            this.#pending.delete(message.id);
+          }
+          value(message);
+        });
+      },
+    });
   }
+
   override send(...[message, options]: Sent): Promise<void> {
     const streamEnded = this.#streamEnded;
-    if (!streamEnded) return super.send(message, options);
-    return super.send(message, { ...options, onRequestStreamEnd: () => { options?.onRequestStreamEnd?.(); streamEnded(message); } });
+    const req = !Array.isArray(message) && "method" in message && "id" in message
+      && (typeof message.id === "string" || typeof message.id === "number")
+      && !STREAMING_METHODS.has(message.method)
+      ? message
+      : undefined;
+    if (!req) {
+      if (!streamEnded) return super.send(message, options);
+      return super.send(message, { ...options, onRequestStreamEnd: () => { options?.onRequestStreamEnd?.(); streamEnded(message); } });
+    }
+    const { id } = req;
+    this.#pending.add(id);
+    const onAbort = () => { this.#pending.delete(id); };
+    options?.requestSignal?.addEventListener("abort", onAbort, { once: true });
+    return super.send(message, {
+      ...options,
+      onRequestStreamEnd: () => {
+        options?.requestSignal?.removeEventListener("abort", onAbort);
+        options?.onRequestStreamEnd?.();
+        streamEnded?.(message);
+        if (this.#pending.delete(id)) {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
+          });
+        }
+      },
+    }).catch(error => {
+      options?.requestSignal?.removeEventListener("abort", onAbort);
+      this.#pending.delete(id);
+      throw error;
+    });
+  }
+
+  override close(): Promise<void> {
+    this.#pending.clear();
+    return super.close();
   }
 }
 
@@ -98,15 +151,18 @@ function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: s
     });
   };
   type Receive = NonNullable<StreamableHTTPClientTransport["onmessage"]>;
+  const existing = Object.getOwnPropertyDescriptor(transport, "onmessage");
   let handler: Receive | undefined;
   Object.defineProperty(transport, "onmessage", {
     configurable: true,
-    get: () => handler,
+    get: () => (existing?.get ? existing.get.call(transport) : handler),
     set: (value: Receive | undefined) => {
-      handler = value && (message => {
+      const wrapped: Receive | undefined = value && (message => {
         if ("id" in message && !("method" in message)) settle(message.id, message);
         value(message);
       });
+      if (existing?.set) existing.set.call(transport, wrapped);
+      else handler = wrapped;
     },
   });
   // A request still unanswered when the transport closes never will be.

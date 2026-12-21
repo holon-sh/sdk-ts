@@ -91,9 +91,24 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
   return Object.fromEntries(Object.entries(value).map(([key, item]) => {
     const children: unknown[] = [];
     for (const schema of all) {
-      if (!isObject(schema.properties)) continue;
-      const child = schema.properties[key];
-      if (child !== undefined) children.push(child);
+      let matched = false;
+      if (isObject(schema.properties) && Object.hasOwn(schema.properties, key)) {
+        children.push(schema.properties[key]);
+        matched = true;
+      }
+      if (isObject(schema.patternProperties)) {
+        for (const [pattern, sub] of Object.entries(schema.patternProperties)) {
+          try {
+            if (new RegExp(pattern).test(key)) {
+              children.push(sub);
+              matched = true;
+            }
+          } catch {}
+        }
+      }
+      if (!matched && isObject(schema.additionalProperties)) {
+        children.push(schema.additionalProperties);
+      }
     }
     return [key, replace(item, children, root, `${path}/${key}`, found, label)];
   }));
@@ -221,7 +236,7 @@ function send(target: Target, init: RequestInit, { resolved, authorization }: Fi
   const headers = new Headers(target.headers);
   if (target.include && authorization) headers.set("authorization", authorization);
   if (target.path && resolved.installationUID) headers.set("x-holon-installation-uid", resolved.installationUID);
-  return (target.path ? resolved.fetch ?? fetch : target.allowlisted ? fetch : fetchGlobal)(target.url, { ...init, headers, credentials: "omit", redirect: "error" });
+  return (target.path ? resolved.fetch ?? fetch : target.allowlisted ? fetch : fetchGlobal)(target.url, { ...init, headers, credentials: target.include ? "include" : "omit", redirect: "error" });
 }
 
 const reason = (error: unknown) => {

@@ -32,6 +32,36 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
   for (const id of ["bad", "unstructured"]) await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }));
+  await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id: "unstructured" } }), /missing structuredContent/);
+});
+
+test("an SSE stream that drops before returning a result rejects promptly instead of hanging, while normal SSE completes", { timeout: 10000 }, async t => {
+  const { createServer } = await import("node:http");
+  const { listen } = await import("./helpers.ts");
+  const endpoint = await listen(t, createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+    if (method === "server/discover") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } },
+      }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (params?.name === "ok") {
+      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } })}\n\n`);
+    } else {
+      res.write(": keepalive\n\n");
+    }
+    res.end();
+  }));
+  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint, scoped: true } });
+  const ok = await svc.callTool({ name: "ok", arguments: {} });
+  assert.equal(ok.resultType, "complete");
+  await assert.rejects(svc.callTool({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
 test("endpoint bindings carry the auth provider, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
