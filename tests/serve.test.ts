@@ -156,7 +156,7 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   }
 });
 
-test("an environment-bound dependency acts for the caller, actAs, or asApp, fails after an authenticated request ends, and survives mid-tool disconnect", { timeout: 10000 }, async t => {
+test("an environment-bound dependency acts for the caller, actAs, or asApp, and fails closed after an authenticated request ends or disconnects", { timeout: 10000 }, async t => {
   const sent: string[] = [];
   const peer = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
@@ -179,6 +179,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, fail
   const disconnectStarted = new Promise<void>(resolve => (startedDisconnect = resolve));
   const disconnectResumed = new Promise<void>(resolve => (resumeDisconnect = resolve));
   let disconnectCallDone!: Promise<unknown>;
+  let disconnectExplicitDone!: Promise<unknown>;
   const phases: string[][] = [];
   let lateImplicit!: Promise<unknown>;
   let lateExplicit!: Promise<unknown>;
@@ -204,7 +205,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, fail
       startedDisconnect();
       await disconnectResumed;
       disconnectCallDone = ping();
-      await disconnectCallDone;
+      await disconnectCallDone.catch(() => {});
+      disconnectExplicitDone = ping(peers.peer.actAs("bob"));
+      await disconnectExplicitDone;
       return { content: [] };
     });
     return server;
@@ -244,7 +247,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, fail
     "undefined undefined undefined Bearer peer-secret",
   ]);
 
-  // Mid-tool client disconnect must NOT drop identity for an in-flight call before the handler returns.
+  // After mid-tool disconnect, caller credentials are revoked (fail closed, never anonymous or left active).
   const controller = new AbortController();
   const slowFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, {
     ...init,
@@ -258,8 +261,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, fail
   await new Promise(resolve => setTimeout(resolve, 30));
   resumeDisconnect();
   await slowCall;
-  await disconnectCallDone;
-  assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
+  await assert.rejects(disconnectCallDone, /after its request has ended/);
+  await disconnectExplicitDone;
+  assert.deepEqual(received(), ["bob undefined undefined Bearer peer-secret"]);
 
   // Anonymous and standalone requests may still fire background calls after the request ends.
   const standaloneOrigin = await start(t, { default: { fetch } });

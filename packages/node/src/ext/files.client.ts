@@ -92,7 +92,7 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
     const children: unknown[] = [];
     for (const schema of all) {
       let matched = false;
-      if (isObject(schema.properties) && schema.properties[key] !== undefined) {
+      if (isObject(schema.properties) && Object.hasOwn(schema.properties, key)) {
         children.push(schema.properties[key]);
         matched = true;
       }

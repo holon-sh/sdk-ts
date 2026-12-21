@@ -115,7 +115,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       });
       await pipeline(Readable.fromWeb(reentered), res).catch(() => {});
     } finally {
-      if (!gone.signal.aborted) request.ended = true;
+      request.ended = true;
     }
     return;
   }
