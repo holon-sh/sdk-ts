@@ -52,7 +52,12 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
           }
         }
         const batchCursor = polled.cursor ?? null;
-        if (added > 0 || pollBatches.length > 0) pollBatches.push({ remaining: added, cursor: batchCursor });
+        if (added > 0) {
+          pollBatches.push({ remaining: added, cursor: batchCursor });
+        } else {
+          const tail = pollBatches[pollBatches.length - 1];
+          if (tail) tail.cursor = batchCursor;
+        }
       }
       return result;
     }) as typeof connection.client.request;
@@ -113,9 +118,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
               if (head) {
                 head.remaining--;
                 if (head.remaining <= 0) {
-                  let advanced = pollBatches.shift()!.cursor;
-                  while (pollBatches[0]?.remaining === 0) advanced = pollBatches.shift()!.cursor;
-                  pendingCursor = advanced;
+                  pendingCursor = pollBatches.shift()!.cursor;
                   hasPendingCursor = true;
                 } else if (typeof ownCursor === "string") {
                   pendingCursor = ownCursor;
