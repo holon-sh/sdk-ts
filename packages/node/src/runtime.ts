@@ -5,10 +5,10 @@ import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequired
 import { isCreateTaskResult, tasks } from "./ext/tasks.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, sleep, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -40,6 +40,8 @@ type Arguments = Record<string, Record<string, unknown>>;
 type Results = Record<string, unknown>;
 /** A client whose inputs, outputs, resources and events have no types. */
 export type RuntimeClient = ToolClient<Arguments, Results, Results, Arguments, Results>;
+/** An environment-bound client whose inputs, outputs, resources and events have no types. */
+export type RuntimeHolonClient = HolonClient<Arguments, Results, Results, Arguments, Results>;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding> = B extends EndpointBinding ? RuntimeClient : SessionClient<RuntimeClient>;
 /** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
@@ -58,6 +60,10 @@ type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
 function defaultValidator(schema: object): Check {
   const compiled = schemas.getValidator(schema);
   const check: Check = value => {
+    if (value === undefined) {
+      check.errors = "missing structuredContent";
+      return false;
+    }
     const { valid, errorMessage } = compiled(value);
     check.errors = errorMessage;
     return valid;
@@ -66,9 +72,21 @@ function defaultValidator(schema: object): Check {
 }
 
 /** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering. Under the app's own name are its tools, as calls to hand to another app. An app without a contract gets an untyped client. */
-export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeClient } & { readonly [A in O]: OwnClient<Arguments> } {
-  const apps: Record<string, RuntimeClient | OwnClient<Arguments>> = Object.create(null);
-  for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name)), contract);
+export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeHolonClient } & { readonly [A in O]: OwnClient<Arguments> } {
+  const apps: Record<string, RuntimeHolonClient | OwnClient<Arguments>> = Object.create(null);
+  for (const [name, contract] of Object.entries(requires)) {
+    const base = client(endpointLink(identity, name, () => environment(name)), contract);
+    apps[name] = Object.freeze({
+      ...base,
+      actAs: (subject: string, options?: { actor?: string }) => {
+        const trimmed = typeof subject === "string" ? subject.trim() : "";
+        if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
+        const actor = options?.actor?.trim() || undefined;
+        return client(endpointLink(identity, name, () => environment(name, { kind: "user", subject: trimmed, actor })), contract);
+      },
+      asApp: () => client(endpointLink(identity, name, () => environment(name, { kind: "app" })), contract),
+    });
+  }
   if (own !== undefined) apps[own] = ownClient(own);
   return Object.freeze(apps) as ReturnType<typeof createApps<R, O>>;
 }
@@ -107,7 +125,6 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
   });
 }
 
-// Object methods JavaScript calls implicitly; tools with these names stay reachable through callTool.
 const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
 
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
@@ -118,7 +135,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
-    // A contract's tool is the tool as its server listed it.
     const sent = { ...patient(options), allowInputRequired: true, ...(tool && { toolDefinition: { ...tool.definition, outputSchema: undefined } as Tool }) };
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
@@ -126,7 +142,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         label, connection,
         schema: async ({ client }) => tool?.definition.inputSchema ?? (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
-      // The SDK's request type leaves out the continuation fields the protocol carries.
       let next: typeof request = files.size ? { ...request, arguments: args } : request;
       let uploaded = false;
       for (let round = 0; ;) {
@@ -154,20 +169,17 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         if (isUploadRequiredResult(result)) {
           throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'upload_required' for tools/call", { resultType: "upload_required", method: "tools/call" });
         }
-        // A server may keep asking, so answering stops after ten rounds, the MCP clients' own limit, and the last question reaches the caller.
         if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
         const inputResponses: InputResponses = {};
         for (const [key, question] of Object.entries(result.inputRequests ?? {})) {
-          // Every client declares elicitation alone, so it answers nothing else and such a question reaches the caller.
           if (question.method !== "elicitation/create") return result;
           inputResponses[key] = await elicit(question.params);
         }
         next = { ...next, inputResponses, requestState: result.requestState };
       }
-    });
+    }, acceptTask ? { tasks: true } : undefined);
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
     if (!result.isError) tool?.expectOutput(result.structuredContent);
-    // isError tells ToolResult's success variant from its error variant.
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const callTool = ((request, options) => invoke(request, options)) as RuntimeClient["callTool"];
@@ -181,7 +193,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     };
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
-  // Generated clients narrow callTool to their contract's tools and outputs, which validation upholds.
   return { startTask, callTool, tools: Object.freeze(tools) };
 }
 
@@ -201,7 +212,6 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      // An abort ends the wait between attempts early instead of failing it.
       for (let established = false; !signal?.aborted; await sleep(1000, signal)) {
         const current = link.connect(resolved);
         let failure: unknown;

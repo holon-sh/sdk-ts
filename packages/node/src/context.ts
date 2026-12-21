@@ -1,5 +1,4 @@
 import type { AuthInfo } from "@modelcontextprotocol/client";
-import { acting } from "./holder.js";
 
 /** Standard OpenID Connect address claims. */
 export interface AddressClaims {
@@ -21,37 +20,23 @@ export interface Caller { app: string; session: string }
 /** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
 export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
 
-// Holon admits the caller before the request reaches the server and hands it over as MCP's authInfo, with claims and
-// act in these shapes.
 interface Admitted { iss?: unknown; sub?: unknown; claims?: IdentityClaims; act?: Record<string, unknown>; caller?: Caller }
 
 /** Read the caller and the app's origin from the context an MCP server receives: a tool callback's ctx.http, or the McpRequestContext of a createMcpHandler factory. */
-export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request } = {}): RequestContext {
+export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request }): RequestContext {
   const { authInfo, req = context.requestInfo } = context;
   const { iss, sub, claims, act, caller } = (authInfo?.extra ?? {}) as Admitted;
-  const principal = !authInfo || typeof iss !== "string" || typeof sub !== "string" ? null
+  const principal = !authInfo || typeof iss !== "string" || !iss || typeof sub !== "string" || !sub ? null
     : { issuer: iss, subject: sub, clientId: authInfo.clientId, scopes: authInfo.scopes, claims: claims ?? {}, ...(act && { actor: act }) };
   return { principal, caller: caller ?? null, origin: req ? origin(req) : null };
 }
 
-// Holon forwards the origin it serves the app at, as a proxy in front may. Otherwise the request reached the app where it
-// listens.
-function origin({ url, headers }: Request) {
-  const { protocol, host } = new URL(url);
-  return `${headers.get("x-forwarded-proto") ?? protocol.slice(0, -1)}://${headers.get("x-forwarded-host") ?? host}`;
+function forwarded(headers: Headers, name: string): string | undefined {
+  const value = headers.get(name)?.split(",")[0]?.trim();
+  return value || undefined;
 }
 
-/**
- * Call other apps as subject while work runs.
- *
- * https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
- * https://www.rfc-editor.org/rfc/rfc8693.html#section-4.1
- * https://www.rfc-editor.org/rfc/rfc8693.html#section-4.4
- *
- * @param subject The person's principal.subject.
- * @param options.actor The app acting for subject, when it is not this app.
- */
-export function actAs<T>(subject: string, work: () => T, options?: { actor?: string }): T {
-  if (!subject) throw new TypeError("actAs needs the subject of a person");
-  return acting.run({ subject, actor: options?.actor }, work);
+function origin({ url, headers }: Request) {
+  const { protocol, host } = new URL(url);
+  return `${forwarded(headers, "x-forwarded-proto") ?? protocol.slice(0, -1)}://${forwarded(headers, "x-forwarded-host") ?? host}`;
 }

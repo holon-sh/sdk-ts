@@ -1,9 +1,9 @@
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-import { createEvents } from "holon-sh/ext/events";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 
-const events = createEvents();
-events.event("ticked", { inputSchema: z.object({}), payloadSchema: z.object({}) });
+const events = new EventsExtension();
+events.registerEvent("ticked", { emitOnly: true, inputSchema: z.object({}), payloadSchema: z.object({}) });
 
 export default createMcpHandler(() => new McpServer({ name: "app", version: "1.0.0" }, { extensions: [events] }));
 

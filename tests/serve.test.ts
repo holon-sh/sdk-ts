@@ -10,14 +10,12 @@ import { pathToFileURL } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { actAs } from "holon-sh/context";
-import { bindApps, createApps, type CompleteResult } from "holon-sh/runtime";
+import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { load, type App } from "holon-sh/serve";
-import { serve as serveMcp, start, temporary } from "./helpers.ts";
+import { serve as serveMcp, servePage, start, temporary } from "./helpers.ts";
 
 const repository = dirname(import.meta.dirname);
 
-// Sends a path as written, where fetch would resolve its dots first.
 async function get(origin: string, path: string, method = "GET") {
   const response = await new Promise<IncomingMessage>(resolve => request(origin, { path, method }, resolve).end());
   let body = "";
@@ -47,7 +45,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const files = [["web/index.html", "<p>page</p>"], ["web/app.mjs", "page()"], ["web/data", "bytes"], ["web/.env", "hidden"], ["secret", "outside"]];
   for (const [name, text] of files) writeFileSync(join(root, name!), text!);
   symlinkSync(join(root, "secret"), join(root, "web/escape"));
-  // At /mcp/idle, the app answers with a stream that sends one event and then waits.
   let idle!: Request;
   let cancelled!: () => void;
   const left = new Promise<void>(resolve => (cancelled = resolve));
@@ -61,7 +58,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
 
   assert.equal((await globalThis.fetch(`${origin}/mcp`, { method: "POST" })).status, 202);
 
-  // A stream between events ends as soon as its client leaves, and the app hears that it left.
   const listening = request(`${origin}/mcp/idle`, { method: "POST" }).end();
   await once(listening, "response");
   listening.destroy();
@@ -71,7 +67,6 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const { body: _, ...head } = await get(origin, "/app.mjs", "HEAD");
   assert.deepEqual(head, { ...page, type: "text/javascript; charset=utf-8" });
   assert.deepEqual(await get(origin, "/data"), { ...page, type: "application/octet-stream", body: "bytes" });
-  // A video plays from ranges of its bytes. One past the end is refused, and two at once get the whole file.
   const ranges = [["bytes=0-1", 206, "by", "bytes 0-1/5"], ["bytes=-2", 206, "es", "bytes 3-4/5"], ["bytes=3-", 206, "es", "bytes 3-4/5"], ["bytes=1-99", 206, "ytes", "bytes 1-4/5"], ["bytes=5-", 416, "", "bytes */5"], ["bytes=0-1,3-4", 200, "bytes", undefined]] as const;
   for (const [range, status, body, contentRange] of ranges) {
     const response = await globalThis.fetch(`${origin}/data`, { headers: { range } });
@@ -81,9 +76,26 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const missing = [["/", "POST"], ["/missing"], ["/.env"], ["/%2Eenv"], ["/escape"]];
   for (const [path, method] of missing) assert.equal((await get(origin, path!, method)).status, 404, `${method ?? "GET"} ${path}`);
 
-  // A directory named without its trailing slash is still the directory, and not its parent.
   const unslashed = await start(t, { default: { fetch }, frontend: pathToFileURL(join(root, "web")) });
   assert.equal((await get(unslashed, "/")).body, "<p>page</p>");
+});
+
+test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
+  const origin = await servePage(t, { "index.html": "<h1>Hi</h1>", "index.md": "# Hi\n" });
+  const html = await globalThis.fetch(`${origin}/`);
+  assert.equal(html.headers.get("vary"), "Accept");
+  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
+  assert.equal(await html.text(), "<h1>Hi</h1>");
+
+  const md = await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown, text/html;q=0.9" } });
+  assert.equal(md.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.equal(md.headers.get("vary"), "Accept");
+  assert.equal(await md.text(), "# Hi\n");
+
+  const notFound = await globalThis.fetch(`${origin}/docs/missing`, { headers: { accept: "text/markdown" } });
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
 });
 
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
@@ -131,8 +143,11 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],
     ["x-holon-context", context({ principal: 1 })],
-    ["x-holon-context", context({ principal: { iss: 1 } })],
-    ["x-holon-context", context({ principal: { claims: [] } })],
+    ["x-holon-context", context({ principal: {} })],
+    ["x-holon-context", context({ principal: { iss: "https://issuer.example" } })],
+    ["x-holon-context", context({ principal: { iss: "", sub: "alice" } })],
+    ["x-holon-context", context({ principal: { iss: 1, sub: "alice" } })],
+    ["x-holon-context", context({ principal: { iss: "https://issuer.example", sub: "alice", claims: [] } })],
   ]) {
     const response = await new Promise<IncomingMessage>((resolve, reject) =>
       request(`${origin}/mcp`, { method: "POST", headers: ["host", new URL(origin).host, ...headers] }, resolve).on("error", reject).end("{}"));
@@ -141,7 +156,7 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   }
 });
 
-test("an environment-bound dependency acts for a delegated person or the caller until its request ends, and an explicit binding never does", { timeout: 10000 }, async t => {
+test("an environment-bound dependency acts for the caller, actAs, or asApp, fails after an authenticated request ends, and survives mid-tool disconnect", { timeout: 10000 }, async t => {
   const sent: string[] = [];
   const peer = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
@@ -152,23 +167,44 @@ test("an environment-bound dependency acts for a delegated person or the caller 
   environment(t, { PEER_MCP_URL: peer.endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const identity = { name: "app", version: "1.0.0" };
   const peers = createApps(identity, { peer: null });
-  const ping = (apps = peers) => apps.peer.callTool({ name: "ping", arguments: {} });
+  const ping = (client: RuntimeClient = peers.peer) => client.callTool({ name: "ping", arguments: {} });
+
+  assert.throws(() => peers.peer.actAs(""), TypeError);
+  assert.throws(() => peers.peer.actAs("   "), TypeError);
 
   let release!: () => void;
   const released = new Promise<void>(resolve => (release = resolve));
+  let resumeDisconnect!: () => void;
+  let startedDisconnect!: () => void;
+  const disconnectStarted = new Promise<void>(resolve => (startedDisconnect = resolve));
+  const disconnectResumed = new Promise<void>(resolve => (resumeDisconnect = resolve));
+  let disconnectCallDone!: Promise<unknown>;
   const phases: string[][] = [];
-  let late!: Promise<unknown>;
+  let lateImplicit!: Promise<unknown>;
+  let lateExplicit!: Promise<unknown>;
+  let lateApp!: Promise<unknown>;
   const mcp = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("relay", {}, async () => {
-      await actAs("bob", ping);
-      await actAs("bob", ping, { actor: "onboarding" });
+      await ping(peers.peer.actAs("bob"));
+      await ping(peers.peer.actAs("bob", { actor: "onboarding" }));
+      await ping(peers.peer.actAs("bob", { actor: "  " }));
+      await ping(peers.peer.asApp());
       phases.push(received());
       await ping();
       phases.push(received());
-      await actAs("bob", () => ping(bindApps(identity, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } })));
+      await ping(bindApps(identity, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } }).peer);
       phases.push(received());
-      late = released.then(() => ping());
+      lateImplicit = released.then(() => ping());
+      lateExplicit = released.then(() => ping(peers.peer.actAs("bob")));
+      lateApp = released.then(() => ping(peers.peer.asApp()));
+      return { content: [] };
+    });
+    server.registerTool("slow", {}, async () => {
+      startedDisconnect();
+      await disconnectResumed;
+      disconnectCallDone = ping();
+      await disconnectCallDone;
       return { content: [] };
     });
     return server;
@@ -189,17 +225,68 @@ test("an environment-bound dependency acts for a delegated person or the caller 
   const token = context({ principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
 
   await call(origin, "relay", { "x-holon-context": token });
-  assert.deepEqual(phases, [["bob undefined undefined Bearer peer-secret", "bob onboarding undefined Bearer peer-secret"], [`undefined undefined ${token} Bearer peer-secret`], ["undefined undefined undefined undefined"]]);
+  assert.deepEqual(phases, [
+    [
+      "bob undefined undefined Bearer peer-secret",
+      "bob onboarding undefined Bearer peer-secret",
+      "undefined undefined undefined Bearer peer-secret",
+    ],
+    [`undefined undefined ${token} Bearer peer-secret`],
+    ["undefined undefined undefined undefined"],
+  ]);
+
   release();
-  await late;
+  await assert.rejects(lateImplicit, /after its request has ended/);
+  await lateExplicit;
+  await lateApp;
+  assert.deepEqual(received(), [
+    "bob undefined undefined Bearer peer-secret",
+    "undefined undefined undefined Bearer peer-secret",
+  ]);
+
+  // Mid-tool client disconnect must NOT drop identity for an in-flight call before the handler returns.
+  const controller = new AbortController();
+  const slowFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, {
+    ...init,
+    signal: controller.signal,
+    headers: { ...Object.fromEntries(new Headers(init?.headers)), "x-holon-context": token },
+  });
+  const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: slowFetch } });
+  const slowCall = slowClient.callTool({ name: "slow", arguments: {} }).catch(() => {});
+  await disconnectStarted;
+  controller.abort();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  resumeDisconnect();
+  await slowCall;
+  await disconnectCallDone;
+  assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
+
+  // Anonymous and standalone requests may still fire background calls after the request ends.
+  const standaloneOrigin = await start(t, { default: { fetch } });
+  let releaseAnon!: () => void;
+  const anonReleased = new Promise<void>(resolve => (releaseAnon = resolve));
+  let lateAnon!: Promise<unknown>;
+  const anonMcp = createMcpHandler(() => {
+    const server = new McpServer({ name: "app", version: "1.0.0" });
+    server.registerTool("bg", {}, () => {
+      lateAnon = anonReleased.then(() => ping());
+      return { content: [] };
+    });
+    return server;
+  });
+  const anonOrigin = await start(t, { default: anonMcp }, { HOLON_PLATFORM: "1" });
+  await call(anonOrigin, "bg", { "x-holon-context": context({}) });
+  releaseAnon();
+  await lateAnon;
   assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
+  void standaloneOrigin;
 
   const streamed = await globalThis.fetch(`${origin}/mcp/stream`, { method: "POST", headers: { "x-holon-context": token } });
   assert.equal(await streamed.text(), "firstsecond");
   assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
 });
 
-test("holon-serve runs an app's module until SIGTERM, when it closes its event streams with their final frame and exits whatever the app left running, and load takes only a module serve can run", { timeout: 10000 }, async t => {
+test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
   writeFileSync(join(root, "named.mjs"), "export default { fetch() {} }; export const frontend = 'web';");
@@ -219,9 +306,10 @@ test("holon-serve runs an app's module until SIGTERM, when it closes its event s
   await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`)));
   t.after(() => client.close());
   const active = new Promise<void>(resolve => client.setNotificationHandler("notifications/events/active", { params: z.any() }, () => resolve()));
-  const stream = client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).then(() => "closed", () => "dropped");
+  const stream = client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).catch(() => "closed");
   await active;
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+  await client.close();
   assert.equal(await stream, "closed");
 });

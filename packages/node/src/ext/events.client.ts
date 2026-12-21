@@ -1,151 +1,79 @@
-// The client side of MCP Events, the draft extension of the Triggers & Events Working Group:
-// https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md
-import { ProtocolError } from "@modelcontextprotocol/client";
-import { patient, sleep, unchecked, untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
+import { untilAborted, type EndpointLink, type Expect } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
 import type { Contract, RuntimeClient } from "../runtime.js";
 
-// A stream that has said nothing for twice the longest heartbeat interval is dead: https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md#lifecycle
-const QUIET = 60_000;
-type Sent = EventOccurrence & { cursor?: string | null; _meta?: unknown };
-type Polled = { events?: Sent[]; cursor?: string | null; truncated?: boolean; hasMore?: boolean; nextPollMs?: number };
-// A server's refusal ends a subscription: a client error, or an answer that the event type is gone, that access was
-// lost, or that the request is no longer valid. Anything else is tried again from the cursor.
-const isClientHttpStatus = (value: unknown) => typeof value === "number" && value >= 400 && value < 500;
-const refused = (error: unknown): boolean => {
-  if (typeof error !== "object" || error === null) return false;
-  const { status, data, code } = error as { status?: unknown; data?: { status?: unknown }; code?: unknown };
-  return isClientHttpStatus(status) || isClientHttpStatus(data?.status) || (typeof code === "number" && [-32602, -32020, -32023, -32024, -32026].includes(code));
-};
-
 export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
   const { name } = link;
-  const visitPages = (options: CallOptions | undefined, visit: (events: EventType[]) => void) => link.list(options, "events/list", visit);
-  const list = async (options?: CallOptions) => {
-    const events: EventType[] = [];
-    await visitPages(options, page => { events.push(...page); });
-    return events;
+
+  const list = async (options?: CallOptions): Promise<EventType[]> => {
+    options?.signal?.throwIfAborted();
+    const ext = new EventsClientExtension();
+    const connection = link.connect(link.endpoint(), { extensions: [ext], discover: true });
+    try {
+      await untilAborted(connection.ready, options?.signal);
+      const { events } = await untilAborted(ext.list(), options?.signal);
+      return events as EventType[];
+    } finally {
+      await connection.close();
+    }
   };
-  const discover = async (event: string, options?: CallOptions) => {
-    let first: { type: EventType } | { error: unknown } | undefined;
-    await visitPages(options, page => {
-      for (const type of page) {
-        if (first) break;
-        try {
-          if (type.name === event) first = { type };
-        } catch (error) {
-          first = { error };
-        }
-      }
-    });
-    if (first && "error" in first) throw first.error;
-    return first?.type.delivery;
-  };
-  const subscribe = async (event: string, args: unknown = {}, { signal, onGap, maxAgeMs, ...options }: SubscribeOptions = {}): Promise<Subscription> => {
-    const resolved = link.endpoint();
-    const offered = options.delivery ? [options.delivery] : await discover(event, signal && { signal });
-    if (!offered) throw new Error(`${name} has no event ${event}.`);
-    const delivery = (["push", "poll"] as const).find(mode => offered.includes(mode));
-    // The sketch's NoCompatibleDeliveryMode: none of the modes the server offers is one this client uses.
-    if (!delivery) throw Object.assign(new Error(`${name} does not deliver ${event} by poll or push.`), { name: "NoCompatibleDeliveryMode" });
-    const cancelled = new AbortController();
-    const ended = signal ? AbortSignal.any([signal, cancelled.signal]) : cancelled.signal;
-    let cursor = options.cursor ?? null;
-    const queue: EventOccurrence[] = [];
-    const seen = new Set<string>();
-    let wake = () => {};
-    let done = false;
-    let failure: unknown;
-    const reach = (next: string | null | undefined, truncated?: boolean) => {
-      cursor = next ?? null;
-      if (truncated) onGap?.();
-    };
+
+  const subscribe = async (
+    event: string,
+    args: Record<string, unknown> = {},
+    { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
+  ): Promise<Subscription> => {
+    signal?.throwIfAborted();
+    const ext = new EventsClientExtension();
+    const connection = link.connect(link.endpoint(), { extensions: [ext], discover: true });
+    let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
+    try {
+      await untilAborted(connection.ready, signal);
+      sub = await untilAborted(
+        ext.subscribe({
+          name: event,
+          arguments: args,
+          ...(delivery !== undefined && { delivery }),
+          ...(cursor !== undefined && { cursor }),
+          ...(maxAgeMs !== undefined && { maxAgeMs }),
+          ...(onGap && { onGap: () => onGap() }),
+        }),
+        signal,
+      );
+    } catch (error) {
+      await connection.close();
+      throw error;
+    }
+
+    let closed: Promise<void> | undefined;
+    const stop = () => (closed ??= (async () => {
+      signal?.removeEventListener("abort", onAbort);
+      await sub.cancel().catch(() => {});
+      await connection.close().catch(() => {});
+    })());
+    const onAbort = () => { void stop(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) void stop();
+
     const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${name} ${event}`);
-    const deliver = ({ cursor: _, _meta, ...occurrence }: Sent) => {
-      if (seen.has(occurrence.eventId)) return;
-      seen.add(occurrence.eventId);
-      if (seen.size > 1024) seen.delete(seen.values().next().value!);
-      check(occurrence.data);
-      queue.push(occurrence);
-      wake();
-    };
-    const request = { name: event, arguments: args, ...(maxAgeMs !== undefined && { maxAgeMs }) };
-    let confirmed = false;
-    const established = Promise.withResolvers<void>();
-    const confirm = () => { confirmed = true; established.resolve(); };
-    const poll = async () => {
-      while (!ended.aborted) {
-        let wait = 1000;
-        try {
-          const result = await link.connected({ signal: ended }, ({ client }) => client.request({ method: "events/poll", params: { ...request, cursor } }, unchecked<Polled>(), patient({ signal: ended })));
-          try { for (const occurrence of result.events ?? []) deliver(occurrence); } catch (error) { failure = error; return cancelled.abort(); }
-          reach(result.cursor, result.truncated);
-          confirm();
-          // A server that asks for a tight loop is not obeyed.
-          wait = result.hasMore ? 0 : Math.max(1000, result.nextPollMs ?? 0);
-        } catch (error) {
-          if (ended.aborted) return;
-          if (!confirmed || refused(error)) throw error;
-        }
-        await sleep(wait, ended);
-      }
-    };
-    const stream = async () => {
-      while (!ended.aborted) {
-        let wait = 1000;
-        const quiet = new AbortController();
-        // Each stream has its own connection, so every event notification on it is this subscription's.
-        const connection = link.connect(resolved, message => {
-          if (!Array.isArray(message) && "method" in message && message.method === "events/stream") quiet.abort();
-        });
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const heard = () => {
-          clearTimeout(timer);
-          timer = setTimeout(() => quiet.abort(), QUIET);
-        };
-        try {
-          await untilAborted(connection.ready, ended);
-          const on = <P>(method: string, handle: (params: P) => void) => connection.client.setNotificationHandler(`notifications/events/${method}`, { params: unchecked<P>() }, params => { heard(); handle(params); });
-          on<Pick<Polled, "cursor" | "truncated">>("active", ({ cursor: next, truncated }) => { reach(next, truncated); confirm(); });
-          on<Sent>("event", occurrence => {
-            wait = 0;
-            try { deliver(occurrence); } catch (error) { failure = error; return cancelled.abort(); }
-            reach(occurrence.cursor);
-          });
-          on<Pick<Polled, "cursor">>("heartbeat", ({ cursor: next }) => reach(next));
-          // The server recovers from an error by itself, and the stream stays open.
-          on("error", () => {});
-          on<{ error: { code: number; message: string; data?: unknown } }>("terminated", ({ error }) => { failure = new ProtocolError(error.code, error.message, error.data); cancelled.abort(); });
-          heard();
-          await connection.client.request({ method: "events/stream", params: { ...request, cursor } }, unchecked<unknown>(), { signal: AbortSignal.any([ended, quiet.signal]), timeout: 2 ** 31 - 1 });
-        } catch (error) {
-          if (!ended.aborted && (!confirmed || refused(error))) throw quiet.signal.aborted && !refused(error) ? new Error(`Lost the connection to ${name} for ${event}.`) : error;
-        } finally {
-          clearTimeout(timer);
-          await connection.close();
-        }
-        await sleep(wait, ended);
-      }
-    };
-    void (delivery === "push" ? stream() : poll())
-      .catch(error => { failure ??= error; })
-      .finally(() => { done = true; wake(); established.reject(failure ?? ended.reason); });
-    await established.promise;
+
     return {
-      delivery,
-      get cursor() { return cursor; },
-      cancel: () => cancelled.abort(),
-      [Symbol.asyncIterator]: () => ({
-        next: async (): Promise<IteratorResult<EventOccurrence>> => {
-          while (!queue.length && !done) await new Promise<void>(resolve => { wake = resolve; });
-          const value = queue.shift();
-          if (value) return { value, done: false };
-          if (failure) throw failure;
-          return { value: undefined, done: true };
-        },
-        return: async (): Promise<IteratorResult<EventOccurrence>> => { cancelled.abort(); return { value: undefined, done: true }; },
-      }),
+      delivery: sub.deliveryMode as "push" | "poll",
+      get cursor() { return sub.cursor; },
+      cancel: () => { void stop(); },
+      async *[Symbol.asyncIterator](): AsyncIterator<EventOccurrence> {
+        try {
+          for await (const occurrence of sub) {
+            check(occurrence.data);
+            yield occurrence;
+          }
+        } finally {
+          await stop();
+        }
+      },
     };
   };
+
   return Object.freeze({ list, subscribe: subscribe as RuntimeClient["ext"]["events"]["subscribe"] });
 }

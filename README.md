@@ -82,23 +82,23 @@ Your app's own tools are under `apps` too, so you can hand another app a call to
 
 ## Events
 
-[Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md) let a server tell its clients when something happens, such as a new message in a chat room.
+Register event types on your server with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
 
 ```ts
-import { createEvents } from "holon-sh/ext/events";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 
-const events = createEvents();
-const said = events.event("room.said", {
+const events = new EventsExtension();
+const said = events.registerEvent("room.said", {
+  emitOnly: true,
   description: "Someone said something in a room",
   inputSchema: z.object({ room: z.string() }),
   payloadSchema: z.object({ text: z.string() }),
-  match: ({ room }, args) => room === args.room,
-  transform: ({ text }) => ({ text }),
+  match: (_ctx, event, args) => event._meta?.room === args.room,
 });
 
 const server = new McpServer({ name: "rooms", version: "1.0.0" }, { extensions: [events] });
 
-said.emit({ room: "lobby", text: "hello" });
+await said.emit({ data: { text: "hello" }, _meta: { room: "lobby" } });
 ```
 
 A client subscribes and reads events as they arrive:
@@ -110,20 +110,13 @@ for await (const { data } of subscription) console.log(data.text);
 
 If the connection drops, the client reconnects and picks up where it left off.
 
-An event type can also decide who may subscribe, and run setup code when a subscription starts. The function that `onSubscribe` returns runs when the subscription ends:
+## Acting on behalf of a user or the app
+
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background work after a request ends—narrow the client view:
 
 ```ts
-const said = events.event("room.said", {
-  // ...
-  authorize: ({ room }, context) => mayRead(getContext(context.http).principal, room),
-  onSubscribe: ({ subscriptionId, arguments: { room } }) => {
-    const listener = upstream.join(room, text => said.emit({ room, text }, { subscriptionId }));
-    return () => listener.leave();
-  },
-});
-
-said.terminate(subscriptionId);  // ends one subscription; said.terminate() ends them all
-said.remove();                   // stops offering the event type
+await apps.agent.actAs(subject, { actor: "scheduler" }).tools.run({ prompt });
+await apps.agent.asApp().tools.health({});
 ```
 
 ## Run an app without Holon

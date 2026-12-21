@@ -12,7 +12,12 @@ import { EXTENSION } from "holon-sh/ext/files";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
 const schema = {
   type: "object",
-  properties: { file: { $ref: "#/$defs/file" }, more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } }, checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] } },
+  properties: {
+    file: { $ref: "#/$defs/file" },
+    more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
+    bag: { type: "object", additionalProperties: { $ref: "#/$defs/file" } },
+    checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] },
+  },
   $defs: { file: fileInput },
 };
 
@@ -89,10 +94,11 @@ void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; mo
 test("small files travel inline with their digest when the schema requires it, to an environment-bound server too, and files the server cannot take never leave", { timeout: 10000 }, async t => {
   const server = await files(t, { settings: { maxInlineBytes: 8 }, tool: ({ args }) => text(args) });
   const app = server.app();
-  const result = await app.save({ checked: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])] });
-  const { checked, more } = JSON.parse(textOf(result));
+  const result = await app.save({ checked: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["ok"]) } });
+  const { checked, more, bag } = JSON.parse(textOf(result));
   assert.deepEqual({ ...checked, id: typeof checked.id }, { id: "string", name: "a.txt", mimeType: "text/plain", size: 5, digest: { algorithm: "sha-256", value: sha256("hello") }, data: Buffer.from("hello").toString("base64") });
   assert.deepEqual({ ...more[1], id: typeof more[1].id }, { id: "string", mimeType: "application/octet-stream", size: 0 });
+  assert.equal(bag.extra.data, Buffer.from("ok").toString("base64"));
   for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(app.save(input));
   assert.equal(server.calls.length, 1);
   const saved = process.env;

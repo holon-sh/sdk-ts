@@ -1,13 +1,14 @@
+import { context, propagation, type TextMapSetter } from "@opentelemetry/api";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { fetchPeer } from "#platform";
+import { peerFetch, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
-import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
-interface Connection {
+export interface Connection {
   client: Client;
   resolved: EndpointBinding;
   authorization?: string;
@@ -16,229 +17,145 @@ interface Connection {
   close(): Promise<void>;
 }
 
+export interface ConnectOptions {
+  extensions?: ClientExtension[];
+  discover?: boolean;
+}
+
 interface Shared {
   readonly name: string;
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>): Promise<T>;
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
 }
-/** A link through a session something else owns. */
+
 export interface HostedLink extends Shared { readonly hosted: true }
-/** A link to an MCP endpoint. */
+
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>): Promise<T>;
-  /** Visits every page of definitions a list method returns, and keeps their x-mcp-header marks for the requests that name them. */
-  list<T extends Definition>(options: CallOptions | undefined, method: string, visit: (definitions: T[]) => void): Promise<void>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
   endpoint(): Endpoint;
-  connect(binding: Endpoint, streamEnded?: StreamEnded): Connection;
+  connect(binding: Endpoint, options?: ConnectOptions): Connection;
   close(): Promise<void>;
 }
+
 export type Link = HostedLink | EndpointLink;
 
 const PRIOR: unique symbol = Symbol("prior");
-// https://modelcontextprotocol.io/specification/2026-07-28/server/discover
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
 
 type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery };
 
 export const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
-export function environment(name: string): Endpoint {
+export function environment(name: string, identity?: IdentityOverride): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const endpoint = process.env[`${prefix}URL`];
   const token = process.env[`${prefix}TOKEN`];
-  if (endpoint) return { endpoint, scoped: true, fetch: fetchPeer, [PRIOR]: peer, ...(token && { authProvider: { token: async () => token } }) };
+  if (endpoint) return { endpoint, scoped: true, fetch: peerFetch(identity), [PRIOR]: peer, ...(token && { authProvider: { token: async () => token } }) };
   throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
 }
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
-type StreamEnded = (message: Sent[0]) => void;
+const STREAMING_METHODS = new Set(["events/stream", "subscriptions/listen"]);
 
 class Transport extends StreamableHTTPClientTransport {
-  readonly #streamEnded?: StreamEnded;
-  constructor(url: URL, options: ConstructorParameters<typeof StreamableHTTPClientTransport>[1], streamEnded?: StreamEnded) {
-    super(url, options);
-    this.#streamEnded = streamEnded;
-  }
-  override send(...[message, options]: Sent): Promise<void> {
-    const streamEnded = this.#streamEnded;
-    if (!streamEnded) return super.send(message, options);
-    return super.send(message, { ...options, onRequestStreamEnd: () => { options?.onRequestStreamEnd?.(); streamEnded(message); } });
-  }
-}
+  readonly #pending = new Set<string | number>();
 
-/**
- * Traces the requests a transport sends: a CLIENT span per request, with the span's trace context in params._meta and,
- * through the transport's fetch, which runs in the span's context, in the HTTP headers. A span ends with its response,
- * its cancellation, or the transport closing.
- */
-function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: string, caller: string | undefined): T {
-  const pending = new Map<string | number, (response?: unknown, failure?: string) => void>();
-  const settle = (id: unknown, response?: unknown, failure?: string) => {
-    if (typeof id !== "string" && typeof id !== "number") return;
-    const end = pending.get(id);
-    if (end) pending.delete(id), end(response, failure);
-  };
-  const send = transport.send.bind(transport);
-  transport.send = (message, options) => {
-    const request = messageOf(message);
-    // An older server learns of a cancellation from this notification; a 2026-era one from requestSignal, below.
-    if (request?.method === "notifications/cancelled") settle((message as { params?: { requestId?: unknown } }).params?.requestId, undefined, "cancelled");
-    if (!request || request.id === undefined || !isTraced(request)) return send(message, options);
-    const { id } = request;
-    settle(id);
-    const span = startClient(request, { name: callee, kind: "app" }, caller);
-    const ended = new AbortController();
-    pending.set(id, (response, failure) => { ended.abort(); finish(span, response, failure); });
-    options?.requestSignal?.addEventListener("abort", () => settle(id, undefined, "cancelled"), { once: true, signal: ended.signal });
-    const active = trace.setSpan(context.active(), span);
-    const sent = { ...message, params: withTraceMeta((message as { params?: unknown }).params, active) } as typeof message;
-    return context.with(active, () => send(sent, options)).catch((error: unknown) => {
-      if (!ended.signal.aborted) settle(id, undefined, "transport");
+  constructor(url: URL, options?: ConstructorParameters<typeof StreamableHTTPClientTransport>[1]) {
+    super(url, options);
+    type Receive = StreamableHTTPClientTransport["onmessage"];
+    let handler: Receive;
+    Object.defineProperty(this, "onmessage", {
+      configurable: true,
+      get: () => handler,
+      set: (value: Receive) => {
+        handler = value && (message => {
+          if ("id" in message && !("method" in message) && (typeof message.id === "string" || typeof message.id === "number")) {
+            this.#pending.delete(message.id);
+          }
+          value(message);
+        });
+      },
+    });
+  }
+
+  override send(...[message, options]: Sent): Promise<void> {
+    const req = !Array.isArray(message) && "method" in message && "id" in message
+      && (typeof message.id === "string" || typeof message.id === "number")
+      && !STREAMING_METHODS.has(message.method)
+      ? message
+      : undefined;
+    if (!req) return super.send(message, options);
+    const { id } = req;
+    this.#pending.add(id);
+    const onAbort = () => { this.#pending.delete(id); };
+    options?.requestSignal?.addEventListener("abort", onAbort, { once: true });
+    return super.send(message, {
+      ...options,
+      onRequestStreamEnd: () => {
+        options?.requestSignal?.removeEventListener("abort", onAbort);
+        options?.onRequestStreamEnd?.();
+        if (this.#pending.delete(id)) {
+          this.onmessage?.({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
+          });
+        }
+      },
+    }).catch(error => {
+      options?.requestSignal?.removeEventListener("abort", onAbort);
+      this.#pending.delete(id);
       throw error;
     });
-  };
-  type Receive = NonNullable<StreamableHTTPClientTransport["onmessage"]>;
-  let handler: Receive | undefined;
-  Object.defineProperty(transport, "onmessage", {
-    configurable: true,
-    get: () => handler,
-    set: (value: Receive | undefined) => {
-      handler = value && (message => {
-        if ("id" in message && !("method" in message)) settle(message.id, message);
-        value(message);
-      });
-    },
-  });
-  // A request still unanswered when the transport closes never will be.
-  const close = transport.close.bind(transport);
-  transport.close = async () => {
-    for (const id of [...pending.keys()]) settle(id, undefined, "transport");
-    await close();
-  };
-  return transport;
+  }
+
+  override close(): Promise<void> {
+    this.#pending.clear();
+    return super.close();
+  }
 }
 
-// @cfworker/json-schema needs no eval; Ajv compiles code, which an MCP Apps host's CSP for a view forbids: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx#host-behavior
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
-// Routing headers for the extension methods whose requests name a definition that another method lists, as the
-// client SDK sets them for tools/call from tools/list: Mcp-Name mirrors the name, and an Mcp-Param-{Name} header
-// mirrors each argument the definition's inputSchema marks with x-mcp-header. Each row is the params field holding
-// the name, the method that lists the definition, and the field of that method's result holding the definitions:
-// https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#custom-headers-from-tool-parameters
-// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
-const routes = new Map(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"].map(method => [method, { name: "name", list: "events/list", listed: "events" }]));
-const lists = new Map([...routes.values()].map(({ list, listed }) => [list, listed]));
-const HEADER_MISMATCH = -32020;
+const headerSetter: TextMapSetter<Headers> = {
+  set(carrier, key, value) { carrier.set(key, value); },
+};
 
-type Mark = { path: string[]; header: string };
-type Definition = { name: string; inputSchema?: unknown };
-// The marks of each definition a link has listed that has any, by list method and name.
-type Catalog = Map<string, Map<string, Mark[]>>;
-
-// The arguments an inputSchema marks with x-mcp-header. A mark that breaks the transport's constraints throws.
-function marks(schema: unknown): Mark[] {
-  const found: Mark[] = [];
-  const headers = new Set<string>();
-  // A node has a path while every step to it is a properties key.
-  const visit = (node: unknown, path?: string[]): void => {
-    if (!node || typeof node !== "object") return;
-    const keywords = node as Record<string, unknown>;
-    if ("x-mcp-header" in keywords) {
-      const header = keywords["x-mcp-header"];
-      if (!path?.length) throw new Error("x-mcp-header marks a schema not reached through properties alone");
-      if (typeof header !== "string" || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(header)) throw new Error(`the x-mcp-header of ${path.join(".")} is not an HTTP field name`);
-      if (!["string", "integer", "boolean"].includes(keywords.type as string)) throw new Error(`${path.join(".")} has an x-mcp-header but is not a string, integer or boolean`);
-      if (headers.has(header.toLowerCase())) throw new Error(`x-mcp-header ${header} marks two properties`);
-      headers.add(header.toLowerCase());
-      found.push({ path, header });
-    }
-    for (const [keyword, value] of Object.entries(keywords)) {
-      if (keyword === "properties" && value && typeof value === "object") for (const [property, schema] of Object.entries(value)) visit(schema, path && [...path, property]);
-      else visit(value);
-    }
-  };
-  visit(schema, []);
-  return found;
-}
-
-// Lists every page of a method's definitions and keeps their marks. A definition whose marks break the transport's
-// constraints is left out, with a warning, as the client SDK leaves such a tool out of tools/list.
-async function listAll<T extends Definition>(client: Client, catalog: Catalog, callee: string, method: string, options: CacheableRequestOptions, visit: (definitions: T[]) => void = () => {}): Promise<void> {
-  const kept = catalog.get(method) ?? catalog.set(method, new Map()).get(method)!;
-  let cursor: string | undefined;
-  do {
-    const page = await client.request({ method, params: { ...(cursor && { cursor }) } }, unchecked<Record<string, T[] | undefined> & { nextCursor?: string }>(), options);
-    visit((page[lists.get(method)!] ?? []).filter(definition => {
-      try {
-        const found = marks(definition.inputSchema);
-        if (found.length) kept.set(definition.name, found);
-        else kept.delete(definition.name);
-        return true;
-      } catch (error) {
-        kept.delete(definition.name);
-        console.warn(`${callee} ${method} leaves out ${definition.name}: ${(error as Error).message}.`);
-        return false;
-      }
-    }));
-    cursor = page.nextCursor;
-  } while (cursor);
-}
-
-// The SDK sets Mcp-Method on every request it gives the standard headers, so only a body that has routing headers is
-// read. A marked argument that has no value has no header.
-function routed(headers: Headers, body: RequestInit["body"], catalog: Catalog): Headers {
-  const route = routes.get(headers.get("mcp-method") ?? "");
-  if (!route || typeof body !== "string") return headers;
-  const { params = {} } = JSON.parse(body) as { params?: Record<string, unknown> };
-  const name = params[route.name];
-  if (typeof name !== "string") return headers;
-  headers.set("mcp-name", fieldValue(name));
-  for (const { path, header } of catalog.get(route.list)?.get(name) ?? []) {
-    const value: unknown = path.reduce<unknown>((object, key) => (typeof object === "object" && object !== null ? (object as Record<string, unknown>)[key] : undefined), params.arguments);
-    if (["string", "number", "boolean"].includes(typeof value)) headers.set(`mcp-param-${header}`, fieldValue(String(value)));
-  }
-  return headers;
-}
-
-// A value that is not plain printable ASCII, or that field parsing would trim, is sent in the Base64 sentinel form.
-function fieldValue(text: string): string {
-  const plain = /^[\x21-\x7e]([\t\x20-\x7e]*[\x21-\x7e])?$/.test(text) && !(text.startsWith("=?base64?") && text.endsWith("?="));
-  return plain ? text : `=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}?=`;
-}
-
-function connect(identity: Identity, callee: string, resolved: Endpoint, catalog: Catalog, onclose?: (connection: Connection) => void, streamEnded?: StreamEnded): Connection {
-  // Every client can be asked: a call answers with elicit, or the question reaches its caller. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
-  // On 2026-07-28 the client sends these capabilities in every request's _meta: https://github.com/modelcontextprotocol/typescript-sdk/blob/fcef852f6cdafea07f36cf6fae69b37c8adf85be/packages/client/src/client/client.ts#L700-L711
-  const client = new Client({ name: identity.name, version: identity.version }, { capabilities: clientCapabilities, extensions: [filesExtension], versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas });
-  client.acceptResultType("tools/call", "task");
+function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
+  const extensions: ClientExtension[] = [filesExtension, ...(options?.extensions ?? [])];
+  const client = new Client(
+    { name: identity.name, version: identity.version },
+    { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
+  );
   const endpoint = new URL(resolved.endpoint);
-  const transport = traced(new Transport(endpoint, { authProvider: resolved.authProvider, fetch: async (input, init) => {
-    const given = new Headers(init?.headers);
-    if (String(input) === endpoint.href) connection.authorization = given.get("authorization") ?? undefined;
-    const send = () => {
-      const headers = new Headers(given);
-      injectHeaders(headers);
-      return (resolved.fetch ?? fetch)(input, { ...init, headers: routed(headers, init?.body, catalog) });
-    };
-    const response = await send();
-    // A request refused as a HeaderMismatch is sent once more, with the headers of its definition as listed again.
-    const list = response.status === 400 && routes.get(given.get("mcp-method") ?? "")?.list;
-    if (!list || (await response.clone().json().catch(() => undefined) as { error?: { code?: unknown } } | undefined)?.error?.code !== HEADER_MISMATCH) return response;
-    await listAll(client, catalog, callee, list, patient({ signal: init?.signal ?? undefined }));
-    return send();
-  }, requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} } }, streamEnded), callee, appName(identity.name));
+  const transport = new Transport(endpoint, {
+    authProvider: resolved.authProvider,
+    fetch: (input, init) => {
+      const headers = new Headers(init?.headers);
+      if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
+      propagation.inject(context.active(), headers, headerSetter);
+      return (resolved.fetch ?? fetch)(input, { ...init, headers });
+    },
+    requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
+  });
   transport.onclose = () => onclose?.(connection);
-  const ready = client.connect(transport, { prior: resolved[PRIOR] }).catch(async (error: unknown) => {
+  const prior = options?.discover ? undefined : resolved[PRIOR];
+  const ready = client.connect(transport, prior ? { prior } : undefined).catch(async (error: unknown) => {
     await transport.close();
     throw error;
   });
-  const capabilities = resolved[PRIOR] ? async () => (await client.discover()).capabilities : async () => client.getServerCapabilities();
-  const connection: Connection = { client, resolved, ready, capabilities, close: async () => {
-    await transport.terminateSession().catch(() => {});
-    await transport.close();
-    await ready.catch(() => {});
-  } };
+  const capabilities = prior ? async () => (await client.discover()).capabilities : async () => client.getServerCapabilities();
+  const connection: Connection = {
+    client,
+    resolved,
+    ready,
+    capabilities,
+    close: async () => {
+      await transport.terminateSession().catch(() => {});
+      await transport.close();
+      await ready.catch(() => {});
+    },
+  };
   return connection;
 }
 
@@ -248,26 +165,38 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
   let kept: Connection | undefined;
-  const catalog: Catalog = new Map();
-  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>): Promise<T> => {
+  let keptTasks: Connection | undefined;
+  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
     const scoped = resolved.scoped === true;
-    const active = scoped ? connect(identity, name, resolved, catalog) : (kept ??= connect(identity, name, resolved, catalog, closed => { if (kept === closed) kept = undefined; }));
+    const tasks = mode?.tasks === true;
+    const connectOpts = tasks ? { extensions: [new TasksClientExtension()] } : undefined;
+    let active: Connection;
+    if (scoped) {
+      active = connect(identity, resolved, undefined, connectOpts);
+    } else if (tasks) {
+      active = keptTasks ??= connect(identity, resolved, closed => { if (keptTasks === closed) keptTasks = undefined; }, connectOpts);
+    } else {
+      active = kept ??= connect(identity, resolved, closed => { if (kept === closed) kept = undefined; });
+    }
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
-    } finally { if (scoped) await active.close(); }
+    } finally {
+      if (scoped) await active.close();
+    }
   };
   return {
     name,
     hosted: false,
-    session: (options, run) => connected(options, connection => run(connection.client, connection)),
+    session: (options, run, mode) => connected(options, connection => run(connection.client, connection), mode),
     connected,
-    list: (options, method, visit) => connected(options, ({ client }) => listAll(client, catalog, name, method, patient(options), visit)),
     endpoint,
-    connect: (resolved, streamEnded) => connect(identity, name, resolved, catalog, undefined, streamEnded),
-    close: async () => { await kept?.close(); },
+    connect: (resolved, options) => connect(identity, resolved, undefined, options),
+    close: async () => {
+      await Promise.all([kept?.close(), keptTasks?.close()]);
+    },
   };
 }
 
@@ -292,8 +221,6 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-// The MCP client ends a request after 60 s unless given a timeout. A request without one waits as long as a timer can
-// (2^31 - 1 ms, about 24.8 days). A request with one asks for progress, and progress restarts its timeout.
 export function patient(options?: CacheableRequestOptions): CacheableRequestOptions {
   return options?.timeout === undefined
     ? { ...options, timeout: 2 ** 31 - 1 }
