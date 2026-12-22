@@ -102,3 +102,50 @@ for (const row of rows) {
     assert.deepEqual(received, [row.request]);
   });
 }
+
+test("tasks and normal calls mirror x-mcp-header params and retry -32020 on stale contracts", async t => {
+  const seenHeaders: Array<string | null> = [];
+  const handler = createMcpHandler(() => {
+    const server = new McpServer({ name: "packer", version: "1" });
+    server.registerTool("route", {
+      inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }),
+    }, async () => created as unknown as CallToolResult);
+    server.registerTool("ping", {
+      inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }),
+    }, async () => packed);
+    return server;
+  });
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    if (req.headers.get("mcp-method") === "tools/call") seenHeaders.push(req.headers.get("mcp-param-tenant"));
+    return handler.fetch(req);
+  };
+  const contract = {
+    tools: [
+      { name: "route", inputSchema: { type: "object", properties: { tenant: { type: "string", "x-mcp-header": "Tenant" } }, required: ["tenant"] } },
+      { name: "ping", inputSchema: { type: "object", properties: { tenant: { type: "string" } }, required: ["tenant"] } },
+    ],
+  };
+  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
+  const { packer: untyped } = bindApps({ name: "shop", version: "1" }, { packer: null }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
+  t.after(async () => {
+    await app.close();
+    await untyped.close();
+    await handler.close();
+  });
+
+  // Contracted startTask mirrors Mcp-Param-Tenant on the first request.
+  const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } });
+  assert.equal(started.resultType, "task");
+  assert.deepEqual(seenHeaders.splice(0), ["acme"]);
+
+  // Untyped startTask recovers from -32020 by refreshing tools/list and retrying with Mcp-Param-Tenant.
+  const untypedStarted = await untyped.startTask({ name: "route", arguments: { tenant: "beta" } });
+  assert.equal(untypedStarted.resultType, "task");
+  assert.deepEqual(seenHeaders.splice(0), [null, "beta"]);
+
+  // Contracted callTool with stale contract (missing x-mcp-header) recovers from -32020 and retries.
+  const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } });
+  assert.equal(result.resultType, "complete");
+  assert.deepEqual(seenHeaders.splice(0), [null, "gamma"]);
+});

@@ -230,3 +230,48 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(forged.blob());
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
+
+test("file uploads mirror x-mcp-header parameters on both initial call and post-upload retry", { timeout: 10000 }, async t => {
+  const routedSchema = {
+    ...schema,
+    properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } },
+  };
+  const seenBuckets: Array<string | undefined> = [];
+  const handler = createMcpHandler(() => {
+    const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: { upload: {} } } } });
+    server.registerTool("save", { inputSchema: fromJsonSchema(routedSchema) }, async (args, ctx) => {
+      if (!ctx.mcpReq.requestState()) {
+        const file = (args as { file: FileArgument }).file;
+        return uploadRequired([{ fileId: file.id, path: "/upload", credentials: "omit" }], "uploaded") as unknown as CallToolResult;
+      }
+      return text("saved");
+    });
+    return server;
+  }, { legacy: "reject" });
+  const dispatch = toNodeHandler(handler);
+  const http = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    if (req.url === "/mcp/upload") return void res.writeHead(201).end();
+    if (req.headers["mcp-method"] === "tools/call") seenBuckets.push(req.headers["mcp-param-bucket"] as string | undefined);
+    void dispatch(req, res, body.length ? JSON.parse(body.toString()) : undefined).catch(() => res.destroy());
+  });
+  t.after(async () => {
+    await handler.close();
+    http.closeAllConnections();
+    await http[Symbol.asyncDispose]();
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  const { files: client } = bindApps(
+    { name: "script", version: "1" },
+    { files: { tools: [{ name: "save", inputSchema: routedSchema }] } },
+    { files: { endpoint: `${origin}/mcp`, fileOrigins: [origin] } },
+  );
+  t.after(() => client.close());
+  const result = await client.tools.save({ bucket: "docs", file: new Blob(["hello"]) }) as CompleteResult<unknown>;
+  assert.equal(textOf(result), "saved");
+  assert.deepEqual(seenBuckets, ["docs", "docs"]);
+});
