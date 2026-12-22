@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { load, type App } from "holon-sh/serve";
@@ -118,7 +119,7 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
   const sent = { "x-holon-context": signedIn, "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
     [inside, sent, { token: signedIn, clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
-    [inside, { ...sent, "x-holon-context": signedOut }, { token: signedOut, clientId: "", scopes: [], extra: { caller } }],
+    [inside, { ...sent, "x-holon-context": signedOut }, { token: signedOut, clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
@@ -129,6 +130,28 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
 
   const large = context({ principal: { ...principal, sub: "s".repeat(12288) } });
   assert.equal((await call(inside, "inspect", { "x-holon-context": large })).authInfo.token, large);
+
+  const store = new InMemoryTaskStore();
+  const tasksExt = new TasksExtension(store);
+  const taskHandler = createMcpHandler(() => {
+    const server = new McpServer({ name: "worker", version: "1.0.0" }, { extensions: [tasksExt] });
+    server.registerTool("work", {}, ctx => tasksExt.create(ctx));
+    return server;
+  });
+  const workerOrigin = await start(t, { default: taskHandler }, { HOLON_PLATFORM: "1" });
+  const peerClient = (callerHeader: string) => {
+    const fetchWith: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, {
+      ...init,
+      headers: { ...Object.fromEntries(new Headers(init?.headers)), "x-holon-context": signedOut, "x-holon-caller": callerHeader },
+    });
+    return bindApps({ name: "peer", version: "1.0.0" }, { worker: null }, { worker: { endpoint: `${workerOrigin}/mcp`, scoped: true, fetch: fetchWith } }).worker;
+  };
+  const alpha = peerClient("s1/alpha");
+  const mallory = peerClient("s1/mallory");
+  const created = await alpha.startTask({ name: "work", arguments: {} });
+  assert.equal(created.resultType, "task");
+  assert.equal((await alpha.getTask(created.taskId)).taskId, created.taskId);
+  await assert.rejects(mallory.getTask(created.taskId));
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
