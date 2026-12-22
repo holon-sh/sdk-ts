@@ -166,7 +166,7 @@ function mcpParamHeaders(inputSchema: unknown, args: Record<string, unknown> | u
   const visit = (node: unknown, path: string[], reachable: boolean): boolean => {
     if (!node || typeof node !== "object") return true;
     const schema = node as Record<string, unknown>;
-    if ("x-mcp-header" in schema) {
+    if (Object.hasOwn(schema, "x-mcp-header")) {
       const raw = schema["x-mcp-header"];
       const type = typeof schema.type === "string" ? schema.type : undefined;
       if (!reachable || path.length === 0 || typeof raw !== "string" || !RFC9110_TOKEN.test(raw) || !type || !PERMITTED_HEADER_TYPES.has(type)) return false;
@@ -184,7 +184,7 @@ function mcpParamHeaders(inputSchema: unknown, args: Record<string, unknown> | u
       const sub = schema[key];
       if (sub === undefined) continue;
       const branches = Array.isArray(sub) ? sub : sub && typeof sub === "object" && OBJECT_VALUED_SCHEMA_KEYS.has(key) ? Object.values(sub as Record<string, unknown>) : [sub];
-      for (const branch of branches) if (!visit(branch, [...path, `<${key}>`], false)) return false;
+      for (const branch of branches) if (!visit(branch, [], false)) return false;
     }
     return true;
   };

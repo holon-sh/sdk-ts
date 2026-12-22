@@ -25,12 +25,13 @@ interface Call { args: { file: FileArgument; more: FileArgument[] }; requestStat
 interface Stored { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }
 type Reply = CallToolResult | InputRequiredResult;
 
-async function files(t: TestContext, { settings, tool, storage = () => [200] }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?] }) {
+async function files(t: TestContext, { settings, tool, storage = () => [200], inputSchema = schema }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?]; inputSchema?: Record<string, unknown> }) {
   const calls: Call[] = [];
   const stored: Stored[] = [];
+  const callHeaders: IncomingHttpHeaders[] = [];
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: settings } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(schema) }, async (args, ctx) => {
+    server.registerTool("save", { inputSchema: fromJsonSchema(inputSchema) }, async (args, ctx) => {
       const call = { args: args as Call["args"], requestState: ctx.mcpReq.requestState() as string | undefined, inputResponses: ctx.mcpReq.inputResponses };
       calls.push(call);
       return tool(call);
@@ -47,17 +48,18 @@ async function files(t: TestContext, { settings, tool, storage = () => [200] }: 
       return void res.writeHead(status).end(reply);
     }
     const message = body.length ? JSON.parse(body.toString()) : undefined;
+    if (req.headers["mcp-method"] === "tools/call") callHeaders.push(req.headers);
     if (message?.params?.requestState === "lost") return void res.destroy();
     void dispatch(req, res, message).catch(() => res.destroy());
   });
   const endpoint = await listen(t, http, () => handler.close());
   const origin = endpoint.slice(0, -"/mcp".length);
   const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
+    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
     t.after(() => client.close());
     return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
   };
-  return { origin, calls, stored, app };
+  return { origin, calls, stored, callHeaders, app };
 }
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
@@ -100,8 +102,10 @@ test("small files travel inline with their digest when the schema requires it, t
 });
 
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
+  const routedSchema = { ...schema, properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } } };
   const server = await files(t, {
     settings: { upload: {} },
+    inputSchema: routedSchema,
     tool: ({ args, requestState }) => requestState === "state"
       ? text("saved")
       : uploadRequired([
@@ -109,12 +113,13 @@ test("out-of-band files go to a url target without credentials and a path target
         { fileId: args.more[0].id, path: "/uploads/b", credentials: "include", _meta: { ignored: true } },
       ]),
   });
-  const result = await server.app().save({ file: new File(["alpha"], "a.txt", { type: "text/plain" }), more: [new Blob(["beta!"], { type: "application/x-beta" })] });
+  const result = await server.app().save({ bucket: "docs", file: new File(["alpha"], "a.txt", { type: "text/plain" }), more: [new Blob(["beta!"], { type: "application/x-beta" })] });
   assert.equal(textOf(result), "saved");
   const transfers = server.stored.map(({ method, url, headers, body }) => [method, url, body, headers["content-type"], headers.authorization]).sort();
   assert.deepEqual(transfers, [["PUT", "/mcp/uploads/b", "beta!", undefined, "Bearer secret"], ["PUT", "/storage/a?sig=x", "alpha", "text/plain", undefined]]);
   assert.equal(server.calls.length, 2);
   assert.deepEqual(server.calls[1].args, server.calls[0].args);
+  assert.deepEqual(server.callHeaders.map(headers => headers["mcp-param-bucket"]), ["docs", "docs"]);
 });
 
 test("a form target gets the fields in order and the file last with an escaped base name", { timeout: 10000 }, async t => {
@@ -218,40 +223,4 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(long.blob());
   await assert.rejects(forged.blob());
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
-});
-
-test("file uploads mirror x-mcp-header parameters on both initial call and post-upload retry", { timeout: 10000 }, async t => {
-  const routedSchema = {
-    ...schema,
-    properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } },
-  };
-  const seenBuckets: Array<string | undefined> = [];
-  const handler = createMcpHandler(() => {
-    const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: { upload: {} } } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(routedSchema) }, async (args, ctx) => {
-      if (!ctx.mcpReq.requestState()) {
-        const file = (args as { file: FileArgument }).file;
-        return uploadRequired([{ fileId: file.id, path: "/upload", credentials: "omit" }], "uploaded") as unknown as CallToolResult;
-      }
-      return text("saved");
-    });
-    return server;
-  }, { legacy: "reject" });
-  const dispatch = toNodeHandler(handler);
-  const http = createServer(async (req, res) => {
-    const body = await readBody(req);
-    if (req.url === "/mcp/upload") return void res.writeHead(201).end();
-    if (req.headers["mcp-method"] === "tools/call") seenBuckets.push(req.headers["mcp-param-bucket"] as string | undefined);
-    void dispatch(req, res, body.length ? JSON.parse(body.toString()) : undefined).catch(() => res.destroy());
-  });
-  const endpoint = await listen(t, http, () => handler.close());
-  const { files: client } = bindApps(
-    { name: "script", version: "1" },
-    { files: { tools: [{ name: "save", inputSchema: routedSchema }] } },
-    { files: { endpoint, fileOrigins: [new URL(endpoint).origin] } },
-  );
-  t.after(() => client.close());
-  const result = await client.tools.save({ bucket: "docs", file: new Blob(["hello"]) }) as CompleteResult<unknown>;
-  assert.equal(textOf(result), "saved");
-  assert.deepEqual(seenBuckets, ["docs", "docs"]);
 });
