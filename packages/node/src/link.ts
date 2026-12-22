@@ -14,12 +14,15 @@ export interface Connection {
   authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
+  /** Call a tool that may answer with a task or an upload request, and read tasks. */
+  tasks: TasksClientExtension;
   close(): Promise<void>;
 }
 
 export interface ConnectOptions {
   extensions?: ClientExtension[];
   discover?: boolean;
+  tasks?: boolean;
 }
 
 interface Shared {
@@ -114,7 +117,8 @@ class Transport extends StreamableHTTPClientTransport {
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
 function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
-  const extensions: ClientExtension[] = [filesExtension, ...(options?.extensions ?? [])];
+  const tasks = new TasksClientExtension();
+  const extensions: ClientExtension[] = [...(options?.tasks ? [filesExtension(), tasks] : [filesExtension(tasks)]), ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
     { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
@@ -142,6 +146,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     resolved,
     ready,
     capabilities,
+    tasks,
     close: async () => {
       await transport.terminateSession().catch(() => {});
       await transport.close();
@@ -161,11 +166,10 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
     const scoped = resolved.scoped === true;
-    const connectOpts = mode?.tasks ? { extensions: [new TasksClientExtension()] } : undefined;
     const slot = mode?.tasks ? "tasks" : "default";
     const active = scoped
-      ? connect(identity, resolved, undefined, connectOpts)
-      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, connectOpts));
+      ? connect(identity, resolved, undefined, mode)
+      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, mode));
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);

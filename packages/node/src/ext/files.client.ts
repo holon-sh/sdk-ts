@@ -1,20 +1,22 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
+import type { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { base64, fetchGlobal, sha256 } from "#platform";
 import { sleep } from "../link.js";
 import { EXTENSION, type Download } from "./files.js";
 import type { Connection } from "../link.js";
 import type { CallOptions } from "../protocol.js";
 
-/** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. */
-export const filesExtension: ClientExtension = {
+/** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. Given `undeclared`, it also lets that extension call tools on a client that does not declare tasks. */
+export const filesExtension = (undeclared?: TasksClientExtension): ClientExtension => ({
   id: EXTENSION,
   setup(ctx) {
     ctx.capability({ upload: {}, download: {} });
     ctx.acceptResultType("tools/call", "upload_required");
+    undeclared?.setup({ ...ctx, acceptResultType: () => {} });
   },
-};
+});
 
 export interface UploadRequiredResult extends Json {
   readonly resultType: "upload_required";
