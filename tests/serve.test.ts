@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { request, type IncomingMessage } from "node:http";
+import { Agent, request, type IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -316,4 +316,73 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.deepEqual(await exited, [0, null]);
   await client.close();
   assert.equal(await stream, "closed");
+});
+
+test("serve closes unread POST bodies cleanly and revokes caller identity before firing disconnect abort", { timeout: 10000 }, async t => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const rejectOrigin = await start(t, {
+    default: {
+      fetch: async req => {
+        if (Number(req.headers.get("content-length") ?? 0) > 1024) {
+          return new Response("too large", { status: 413 });
+        }
+        await req.text();
+        return new Response("ok", { status: 200 });
+      },
+    },
+  });
+  const send = (body: string) => new Promise<{ status: number | undefined; connection: string | undefined; text: string }>((resolve, reject) => {
+    const req = request(`${rejectOrigin}/mcp`, { method: "POST", agent, headers: { "content-length": String(Buffer.byteLength(body)) } }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection, text }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+  const oversized = await send("x".repeat(4096));
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.connection, "close");
+  const followUp = await send("ok");
+  assert.deepEqual([followUp.status, followUp.text], [200, "ok"]);
+
+  const peer = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("ping", {}, () => ({ content: [] }));
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: peer.endpoint });
+  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: null });
+  let started!: () => void;
+  const isStarted = new Promise<void>(resolve => (started = resolve));
+  let release!: () => void;
+  const released = new Promise<void>(resolve => (release = resolve));
+  let abortListenerError!: Promise<unknown>;
+  let postDisconnectError!: Promise<unknown>;
+  const origin = await start(t, {
+    default: {
+      fetch: async req => {
+        req.signal.addEventListener("abort", () => {
+          abortListenerError = peers.peer.callTool({ name: "ping", arguments: {} }).then(() => undefined, error => error);
+        });
+        started();
+        await released;
+        postDisconnectError = peers.peer.callTool({ name: "ping", arguments: {} }).then(() => undefined, error => error);
+        await postDisconnectError;
+        return new Response(null, { status: 204 });
+      },
+    },
+  }, { HOLON_PLATFORM: "1" });
+  const token = context({ principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
+  const conn = request(`${origin}/mcp`, { method: "POST", headers: { "x-holon-context": token } });
+  conn.on("error", () => {});
+  conn.end("{}");
+  await isStarted;
+  conn.destroy();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  release();
+  assert.match(String(await abortListenerError), /after its request has ended/);
+  assert.match(String(await postDisconnectError), /after its request has ended/);
 });

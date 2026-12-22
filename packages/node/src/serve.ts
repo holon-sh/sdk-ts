@@ -75,31 +75,44 @@ const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
   },
 };
 
+function closeUnread(req: IncomingMessage, res: ServerResponse) {
+  if (!req.complete) {
+    res.setHeader("connection", "close");
+    req.resume();
+  }
+}
+
 async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
     const admitted = platform ? admit(req) : { token: "", authenticated: false };
     if (!admitted) {
+      closeUnread(req, res);
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
       return;
     }
     const { token, authenticated, authInfo } = admitted;
     const request: Answering = { token, authenticated, ended: false };
+    const active = propagation.extract(context.active(), req.headers, headerGetter);
+    const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     const gone = new AbortController();
     res.on("close", () => {
-      if (!res.writableEnded) gone.abort();
+      if (!res.writableEnded) {
+        request.ended = true;
+        within(() => gone.abort());
+      }
     });
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
       if (!name.startsWith("x-holon-") && name !== "authorization") for (const value of values) headers.append(name, value);
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
-    const active = propagation.extract(context.active(), req.headers, headerGetter);
-    const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     try {
       const response = await within(() =>
         handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
       );
-      res.setHeaders(response.headers).writeHead(response.status);
+      res.setHeaders(response.headers);
+      closeUnread(req, res);
+      res.writeHead(response.status);
       if (!response.body) {
         res.end();
         return;
@@ -116,6 +129,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       await pipeline(Readable.fromWeb(reentered), res).catch(() => {});
     } finally {
       request.ended = true;
+      within(() => gone.abort());
     }
     return;
   }
@@ -247,6 +261,7 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
 }
 
 async function missing(directory: URL | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
+  closeUnread(req, res);
   if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
   const home = directory && (await page(directory, "/index.md"));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
