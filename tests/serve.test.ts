@@ -98,12 +98,14 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
   const claims = { email: "alice@example.com", email_verified: true };
   const principal = { iss: "https://issuer.example", sub: "alice", client_id: "web", scope: " read  write ", claims, act: { sub: "agent" } };
   const signedIn = context({ principal });
+  const withoutClient = context({ principal: { iss: "https://issuer.example", sub: "alice" } });
   const signedOut = context({});
   const caller = { app: "reporter", session: "session" };
   const sent = { "x-holon-context": signedIn, "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
-    [inside, sent, { token: signedIn, clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
-    [inside, { ...sent, "x-holon-context": signedOut }, { token: signedOut, clientId: "", scopes: [], extra: { caller } }],
+    [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
+    [inside, { ...sent, "x-holon-context": withoutClient }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
+    [inside, { ...sent, "x-holon-context": signedOut }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
@@ -112,8 +114,10 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name.startsWith("x-holon-")), []);
   }
 
-  const large = context({ principal: { ...principal, sub: "s".repeat(12288) } });
-  assert.equal((await call(inside, "inspect", { "x-holon-context": large })).authInfo.token, large);
+  const largeSub = "s".repeat(12288);
+  const large = context({ principal: { ...principal, sub: largeSub } });
+  const observedLarge = await call(inside, "inspect", { "x-holon-context": large });
+  assert.deepEqual([observedLarge.authInfo.token, observedLarge.authInfo.extra.sub], ["", largeSub]);
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
@@ -151,7 +155,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   const received = () => [...new Set(sent.splice(0))];
   environment(t, { PEER_MCP_URL: peer.endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const identity = { name: "app", version: "1.0.0" };
-  const peers = createApps(identity, { peer: null });
+  const peers = createApps(identity, { peer: null }, "app");
   const ping = (client: RuntimeClient = peers.peer) => client.callTool({ name: "ping", arguments: {} });
 
   assert.throws(() => peers.peer.actAs(""), TypeError);
@@ -172,6 +176,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
       await ping(peers.peer.actAs("bob"));
       await ping(peers.peer.actAs("bob", { actor: "onboarding" }));
       await ping(peers.peer.actAs("bob", { actor: "  " }));
+      await ping(peers.peer.actAs("bob", { actor: "app" }));
       await ping(peers.peer.asApp());
       phases.push(received());
       await ping();
