@@ -10,8 +10,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { holder, type Answering } from "./holder.js";
-import { markdown, markdownType, prefersMarkdown } from "./markdown.js";
-import { media, player, withPreview } from "./preview.js";
 import { setupTelemetry } from "./telemetry.node.js";
 import { appName, context, finish, incoming, isTraced, messageOf, ResponseWatcher, startServer, trace, type Message } from "./telemetry.js";
 
@@ -147,31 +145,24 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   }
   if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
   const file = await page(directory, url.pathname);
-  if (!file) {
-    if (url.pathname === "/og-player.html" && (await previewed(directory))?.video)
-      return void res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" }).end(player);
-    const source = url.pathname.endsWith(".md") && (await twinned(directory, url.pathname));
-    if (!source) return void (await missing(directory, url.pathname, req, res));
-    return void res.writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff" }).end(markdown(source.contents.toString()));
-  }
-  // Like Holon, take the type from the MIME database, and call text UTF-8, which a built page is.
+  if (!file) return void (await missing(directory, url.pathname, req, res));
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
-  let { contents } = file;
+  const { contents } = file;
   if (type === "text/html") {
     const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
-    const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
-    Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
-    if (prefersMarkdown(req.headers.accept)) {
-      const own = await page(directory, twin);
-      const authored = own?.index === false ? own.contents : undefined;
-      return void res
-        .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
-        .end(authored ?? markdown(contents.toString()));
+    const own = await page(directory, twin);
+    const authored = own?.index === false ? own.contents : undefined;
+    if (authored) {
+      const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
+      Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
+      if (prefersMarkdown(req.headers.accept)) {
+        return void res
+          .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
+          .end(authored);
+      }
     }
-    const preview = await previewed(directory);
-    if (preview) contents = Buffer.from(withPreview(contents.toString(), base(req), url.pathname, preview));
   }
   const size = contents.length;
   // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
@@ -216,6 +207,22 @@ async function readMessage(req: IncomingMessage): Promise<{ body?: Buffer | Read
   } catch {
     return { body: bytes };
   }
+}
+
+const markdownType = "text/markdown; charset=utf-8";
+
+function prefersMarkdown(accept = ""): boolean {
+  const ranges = new Map<string, number>();
+  for (const range of accept.toLowerCase().split(",")) {
+    const [type = "", ...parameters] = range.split(";").map(part => part.trim());
+    const q = parameters.find(parameter => parameter.startsWith("q="))?.slice("q=".length) ?? "1";
+    if (!ranges.has(type) && /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q)) ranges.set(type, Number(q));
+  }
+  const wildcard = ranges.get("text/*") ?? ranges.get("*/*") ?? 0;
+  const named = ranges.get("text/markdown");
+  const markdown = named ?? wildcard;
+  const html = ranges.get("text/html") ?? wildcard;
+  return markdown > 0 && (markdown > html || (markdown === html && named !== undefined));
 }
 
 const contextForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
@@ -297,27 +304,9 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
   }
 }
 
-async function previewed(directory: URL) {
-  const [png, video] = await Promise.all([locate(directory, "/og.png"), locate(directory, "/og.mp4")]);
-  return png && media(png.name, video !== undefined).catch(() => undefined);
-}
-
-function base(req: IncomingMessage) {
-  const forwarded = (name: string) => req.headersDistinct[name]?.[0]?.split(",")[0]!.trim();
-  return `${forwarded("x-forwarded-proto") ?? "http"}://${forwarded("x-forwarded-host") ?? req.headers.host}${forwarded("x-forwarded-prefix")?.replace(/\/+$/, "") ?? ""}`;
-}
-
-async function twinned(directory: URL, pathname: string) {
-  const base = pathname.slice(0, -".md".length);
-  const index = base.endsWith("/index");
-  const source = await page(directory, index ? base.slice(0, -"index".length) : base);
-  return source && source.index === index && mime.getType(source.name) === "text/html" ? source : undefined;
-}
-
-// A 404 explains itself to a request that prefers Markdown (RFC 9110 §15.5.5).
 async function missing(directory: URL | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
   if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
-  const home = directory && (await page(directory, "/"));
+  const home = directory && (await page(directory, "/index.md"));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
   const next = home ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
   res.writeHead(404, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
