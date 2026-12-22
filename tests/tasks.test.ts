@@ -65,12 +65,15 @@ const rows: Row[] = [
   },
 ];
 
-function packer(t: TestContext) {
+function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer"] = null) {
   const received: string[] = [];
+  const tenantHeaders: Array<string | null> = [];
   const params = z.object({ taskId: z.string() });
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "packer", version: "1" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
     server.registerTool("pack", { inputSchema: z.object({ answer: z.enum(["task", "direct"]) }) }, async ({ answer }) => (answer === "task" ? created : packed) as CallToolResult);
+    server.registerTool("route", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => created as unknown as CallToolResult);
+    server.registerTool("ping", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => packed);
     server.server.setRequestHandler("tasks/get", { params }, async () => labelled);
     server.server.setRequestHandler("tasks/update", { params }, async () => ({}));
     server.server.setRequestHandler("tasks/cancel", { params }, async () => ({}));
@@ -79,6 +82,7 @@ function packer(t: TestContext) {
   const fetch = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
     const request = new Request(input, init);
     if (request.url.endsWith(file.path)) return new Response(label);
+    if (request.headers.get("mcp-method") === "tools/call") tenantHeaders.push(request.headers.get("mcp-param-tenant"));
     const body = request.method === "POST" ? await request.clone().json() as { method?: string; params?: { inputResponses?: unknown; _meta?: Record<string, ClientCapabilities> } } : undefined;
     if (body?.method && body.method !== "server/discover") {
       const declared = body.params?._meta?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS] ? "declared" : "undeclared";
@@ -87,12 +91,14 @@ function packer(t: TestContext) {
     }
     return handler.fetch(request);
   };
-  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: null }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
-  t.after(async () => {
-    await app.close();
-    await handler.close();
-  });
-  return { app, received };
+  const bind = (spec: Parameters<typeof bindApps>[1]["packer"]) => {
+    const { packer: client } = bindApps({ name: "shop", version: "1" }, { packer: spec }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
+    t.after(() => client.close());
+    return client;
+  };
+  const app = bind(contract);
+  t.after(() => handler.close());
+  return { app, bind, received, tenantHeaders };
 }
 
 for (const row of rows) {
@@ -102,3 +108,25 @@ for (const row of rows) {
     assert.deepEqual(received, [row.request]);
   });
 }
+
+test("tasks and normal calls mirror x-mcp-header params and retry -32020 on stale contracts", async t => {
+  const { app, bind, tenantHeaders } = packer(t, {
+    tools: [
+      { name: "route", inputSchema: { type: "object", properties: { tenant: { type: "string", "x-mcp-header": "Tenant" } }, required: ["tenant"] } },
+      { name: "ping", inputSchema: { type: "object", properties: { tenant: { type: "string" } }, required: ["tenant"] } },
+    ],
+  });
+  const untyped = bind(null);
+
+  const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } });
+  assert.equal(started.resultType, "task");
+  assert.deepEqual(tenantHeaders.splice(0), ["acme"]);
+
+  const untypedStarted = await untyped.startTask({ name: "route", arguments: { tenant: "beta" } });
+  assert.equal(untypedStarted.resultType, "task");
+  assert.deepEqual(tenantHeaders.splice(0), [null, "beta"]);
+
+  const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } });
+  assert.equal(result.resultType, "complete");
+  assert.deepEqual(tenantHeaders.splice(0), [null, "gamma"]);
+});
