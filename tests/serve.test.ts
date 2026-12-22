@@ -98,12 +98,14 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
   const claims = { email: "alice@example.com", email_verified: true };
   const principal = { iss: "https://issuer.example", sub: "alice", client_id: "web", scope: " read  write ", claims, act: { sub: "agent" } };
   const signedIn = context({ principal });
+  const withoutClient = context({ principal: { iss: "https://issuer.example", sub: "alice" } });
   const signedOut = context({});
   const caller = { app: "reporter", session: "session" };
   const sent = { "x-holon-context": signedIn, "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
     [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
-    [inside, { ...sent, "x-holon-context": signedOut }, { token: "", clientId: "", scopes: [], extra: { caller } }],
+    [inside, { ...sent, "x-holon-context": withoutClient }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
+    [inside, { ...sent, "x-holon-context": signedOut }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
