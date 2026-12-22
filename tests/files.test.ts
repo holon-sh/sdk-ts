@@ -2,13 +2,12 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingHttpHeaders } from "node:http";
-import type { AddressInfo } from "node:net";
-import { once } from "node:events";
 import { acceptedContent, createMcpHandler, fromJsonSchema, inputRequired, McpServer, type CallToolResult, type InputRequiredResult, type JSONObject } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type EndpointBinding, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
+import { environment, listen, readBody } from "./helpers.ts";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
 const schema = {
   type: "object",
@@ -40,9 +39,7 @@ async function files(t: TestContext, { settings, tool, storage = () => [200] }: 
   }, { legacy: "reject" });
   const dispatch = toNodeHandler(handler);
   const http = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
+    const body = await readBody(req);
     if (req.url !== "/mcp") {
       const entry = { method: req.method, url: req.url, headers: req.headers, body: body.toString() };
       stored.push(entry);
@@ -53,16 +50,10 @@ async function files(t: TestContext, { settings, tool, storage = () => [200] }: 
     if (message?.params?.requestState === "lost") return void res.destroy();
     void dispatch(req, res, message).catch(() => res.destroy());
   });
-  t.after(async () => {
-    await handler.close();
-    http.closeAllConnections();
-    await http[Symbol.asyncDispose]();
-  });
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  const endpoint = await listen(t, http, () => handler.close());
+  const origin = endpoint.slice(0, -"/mcp".length);
   const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint: `${origin}/mcp`, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
+    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
     t.after(() => client.close());
     return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
   };
@@ -102,9 +93,7 @@ test("small files travel inline with their digest when the schema requires it, t
   assert.equal(bag.constructor.data, Buffer.from("c").toString("base64"));
   for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(app.save(input));
   assert.equal(server.calls.length, 1);
-  const saved = process.env;
-  process.env = { ...saved, FILES_MCP_URL: `${server.origin}/mcp` };
-  t.after(() => { process.env = saved; });
+  environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
   const peer = createApps({ name: "app", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }).files;
   const sent = await peer.tools.save({ checked: new File(["hi"], "b.txt") }) as CompleteResult<unknown>;
   assert.equal(JSON.parse(textOf(sent)).checked.data, Buffer.from("hi").toString("base64"));
@@ -250,25 +239,16 @@ test("file uploads mirror x-mcp-header parameters on both initial call and post-
   }, { legacy: "reject" });
   const dispatch = toNodeHandler(handler);
   const http = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
+    const body = await readBody(req);
     if (req.url === "/mcp/upload") return void res.writeHead(201).end();
     if (req.headers["mcp-method"] === "tools/call") seenBuckets.push(req.headers["mcp-param-bucket"] as string | undefined);
     void dispatch(req, res, body.length ? JSON.parse(body.toString()) : undefined).catch(() => res.destroy());
   });
-  t.after(async () => {
-    await handler.close();
-    http.closeAllConnections();
-    await http[Symbol.asyncDispose]();
-  });
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  const origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  const endpoint = await listen(t, http, () => handler.close());
   const { files: client } = bindApps(
     { name: "script", version: "1" },
     { files: { tools: [{ name: "save", inputSchema: routedSchema }] } },
-    { files: { endpoint: `${origin}/mcp`, fileOrigins: [origin] } },
+    { files: { endpoint, fileOrigins: [new URL(endpoint).origin] } },
   );
   t.after(() => client.close());
   const result = await client.tools.save({ bucket: "docs", file: new Blob(["hello"]) }) as CompleteResult<unknown>;

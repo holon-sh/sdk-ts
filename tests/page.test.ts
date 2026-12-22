@@ -3,10 +3,9 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createPage } from "holon-sh/page";
-import { serve, temporary } from "./helpers.ts";
+import { connectClient, serve, temporary } from "./helpers.ts";
 
 test("a page is the view a tool names: one HTML file of MCP Apps' type", async t => {
   const file = join(temporary(t), "index.html");
@@ -18,9 +17,7 @@ test("a page is the view a tool names: one HTML file of MCP Apps' type", async t
     return server;
   });
   // An MCP Apps host is an MCP client.
-  const host = new Client({ name: "host", version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
-  await host.connect(new StreamableHTTPClientTransport(new URL(endpoint)));
-  t.after(() => host.close());
+  const host = await connectClient(t, endpoint, { name: "host" });
 
   assert.deepEqual(host.getServerCapabilities()?.extensions, { "io.modelcontextprotocol/ui": {} });
   const { tools: [open] } = await host.listTools();
