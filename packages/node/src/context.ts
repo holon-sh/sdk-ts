@@ -22,13 +22,26 @@ export interface RequestContext { principal: Principal | null; caller: Caller | 
 
 interface Admitted { iss?: unknown; sub?: unknown; claims?: IdentityClaims; act?: Record<string, unknown>; caller?: Caller }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Read the caller and the app's origin from the context an MCP server receives: a tool callback's ctx.http, or the McpRequestContext of a createMcpHandler factory. */
 export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request }): RequestContext {
   const { authInfo, req = context.requestInfo } = context;
   const { iss, sub, claims, act, caller } = (authInfo?.extra ?? {}) as Admitted;
   const principal = !authInfo || typeof iss !== "string" || !iss || typeof sub !== "string" || !sub ? null
-    : { issuer: iss, subject: sub, clientId: authInfo.clientId, scopes: authInfo.scopes, claims: claims ?? {}, ...(act && { actor: act }) };
-  return { principal, caller: caller ?? null, origin: req ? origin(req) : null };
+    : {
+        issuer: iss,
+        subject: sub,
+        clientId: authInfo.clientId,
+        scopes: [...authInfo.scopes],
+        claims: isRecord(claims) ? structuredClone(claims) : {},
+        ...(isRecord(act) && { actor: structuredClone(act) }),
+      };
+  const copiedCaller = isRecord(caller) && typeof caller.app === "string" && typeof caller.session === "string"
+    ? { app: caller.app, session: caller.session }
+    : null;
+  return { principal, caller: copiedCaller, origin: req ? origin(req) : null };
 }
 
 function forwarded(headers: Headers, name: string): string | undefined {
