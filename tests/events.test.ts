@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type Contract, type SubscribeOptions, type Subscription } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { environment, serve } from "./helpers.ts";
 
 const identity = { name: "test", version: "1.0.0" };
 
@@ -100,9 +100,7 @@ test("events client propagates termination errors and works with actAs on enviro
   const { factory, said } = rooms();
   const subjects: unknown[] = [];
   const { endpoint } = await serve(t, factory, req => subjects.push(req.headers["x-holon-subject"]));
-  const saved = process.env;
-  process.env = { ...saved, ROOMS_MCP_URL: endpoint };
-  t.after(() => { process.env = saved; });
+  environment(t, { ROOMS_MCP_URL: endpoint });
 
   const { rooms: app } = createApps(identity, { rooms: null });
   const sub = await app.actAs("bob").ext.events.subscribe("room.said", { room: "a", listener: "cat" }, { delivery: "push" });
