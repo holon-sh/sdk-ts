@@ -60,6 +60,10 @@ type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
 function defaultValidator(schema: object): Check {
   const compiled = schemas.getValidator(schema);
   const check: Check = value => {
+    if (value === undefined) {
+      check.errors = "missing structuredContent";
+      return false;
+    }
     const { valid, errorMessage } = compiled(value);
     check.errors = errorMessage;
     return valid;
