@@ -14,16 +14,11 @@ const globals = globalThis as unknown as Record<symbol, unknown>;
 
 export const holder: AsyncLocalStorage<Answering> = (globals[KEY] ??= new AsyncLocalStorage()) as AsyncLocalStorage<Answering>;
 
+const serving = () => (globals[SERVING_KEY] as number | undefined) ?? 0;
+
 export function enterPlatformServe(): () => void {
-  globals[SERVING_KEY] = ((globals[SERVING_KEY] as number | undefined) ?? 0) + 1;
-  let left = false;
-  return () => {
-    if (left) return;
-    left = true;
-    globals[SERVING_KEY] = Math.max(0, ((globals[SERVING_KEY] as number | undefined) ?? 1) - 1);
-  };
+  globals[SERVING_KEY] = serving() + 1;
+  return () => { globals[SERVING_KEY] = serving() - 1; };
 }
 
-export function isServingOnPlatform(): boolean {
-  return ((globals[SERVING_KEY] as number | undefined) ?? 0) > 0;
-}
+export const isServingOnPlatform = (): boolean => serving() > 0;
