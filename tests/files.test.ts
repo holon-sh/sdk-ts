@@ -230,3 +230,58 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(forged.blob());
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
+
+test("discovery auth challenges (1001/1002) are deferred so file calls reach tools/call URL elicitation", { timeout: 10000 }, async t => {
+  const elicited: string[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as { id: number; method: string; params?: { inputResponses?: Record<string, unknown> } };
+    res.setHeader("content-type", "application/json");
+    if (body.method === "server/discover") {
+      res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1002, message: "Let caller act as you" } }));
+      return;
+    }
+    if (body.method === "tools/call" && !body.params?.inputResponses) {
+      res.writeHead(200).end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          resultType: "input_required",
+          inputRequests: {
+            allow: {
+              method: "elicitation/create",
+              params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" },
+            },
+          },
+          requestState: "allow-state",
+        },
+      }));
+      return;
+    }
+    res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } }));
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await server[Symbol.asyncDispose]();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const saved = process.env;
+  process.env = { ...saved, FILES_MCP_URL: `${origin}/mcp` };
+  t.after(() => { process.env = saved; });
+
+  const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
+  const result = await client.tools.save(
+    { file: new Blob(["hello"], { type: "text/plain" }) },
+    {
+      elicit: params => {
+        if (params.mode === "url") elicited.push(params.url);
+        return { action: "accept" };
+      },
+    },
+  ) as CompleteResult<unknown>;
+  assert.equal(textOf(result), "done");
+  assert.deepEqual(elicited, ["https://console.example/delegations"]);
+});

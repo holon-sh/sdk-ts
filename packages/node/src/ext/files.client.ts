@@ -1,6 +1,6 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import type { ClientExtension, ServerCapabilities } from "@modelcontextprotocol/client";
+import { ProtocolError, type ClientExtension, type ServerCapabilities } from "@modelcontextprotocol/client";
 import { base64, fetchGlobal, sha256 } from "#platform";
 import { EXTENSION, type Download } from "./files.js";
 
@@ -44,8 +44,13 @@ function refuse(reason: string): never {
 }
 
 async function settings(connection: FileConnection): Promise<Json | undefined> {
-  const advertised = (await connection.capabilities())?.extensions?.[EXTENSION];
-  return isObject(advertised) && advertised.revision == null ? advertised : undefined;
+  try {
+    const advertised = (await connection.capabilities())?.extensions?.[EXTENSION];
+    return isObject(advertised) && advertised.revision == null ? advertised : undefined;
+  } catch (error) {
+    if (ProtocolError.isInstance(error) && (error.code === 1001 || error.code === 1002)) return { upload: {} };
+    throw error;
+  }
 }
 
 function contains(value: unknown): boolean {
