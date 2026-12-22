@@ -193,7 +193,7 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
     token,
     authenticated: principal !== null,
     authInfo: {
-      token,
+      token: "",
       clientId: principal ? (principal.client_id ?? "") : `${caller!.session}/${caller!.app}`,
       scopes: (principal?.scope ?? "").split(" ").filter(Boolean),
       extra: {
