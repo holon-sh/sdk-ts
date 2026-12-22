@@ -1,4 +1,4 @@
-import { isInputRequiredResult, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
+import { isInputRequiredResult, ProtocolError, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool } from "@modelcontextprotocol/client";
 import type { IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
@@ -81,7 +81,8 @@ export function createApps<R extends Contracts, O extends string = never>(identi
       actAs: (subject: string, options?: { actor?: string }) => {
         const trimmed = typeof subject === "string" ? subject.trim() : "";
         if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
-        return view({ kind: "user", subject: trimmed, actor: options?.actor?.trim() || undefined });
+        const rawActor = options?.actor?.trim();
+        return view({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined });
       },
       asApp: () => view({ kind: "app" }),
     });
@@ -137,6 +138,72 @@ const reserved = new Set<string>(RESERVED);
 const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
   typeof value === "object" && value !== null && "resultType" in value && value.resultType === "task";
 
+const HEADER_MISMATCH = -32020;
+const RFC9110_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const PERMITTED_HEADER_TYPES = new Set(["string", "integer", "boolean"]);
+const NON_REACHABLE_SCHEMA_KEYS = [
+  "items", "prefixItems", "contains", "additionalProperties", "unevaluatedProperties",
+  "unevaluatedItems", "propertyNames", "patternProperties", "dependentSchemas",
+  "oneOf", "anyOf", "allOf", "not", "if", "then", "else", "$defs", "definitions",
+] as const;
+const OBJECT_VALUED_SCHEMA_KEYS = new Set(["patternProperties", "dependentSchemas", "$defs", "definitions"]);
+
+function encodeMcpParamValue(value: string): string {
+  const plain = value.length > 0
+    && !(value.startsWith("=?base64?") && value.endsWith("?="))
+    && value === value.trim()
+    && [...value].every(ch => { const c = ch.codePointAt(0)!; return c === 9 || (c >= 32 && c <= 126); });
+  if (plain) return value;
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCodePoint(byte);
+  return `=?base64?${btoa(binary)}?=`;
+}
+
+function mcpParamHeaders(inputSchema: unknown, args: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  if (!inputSchema || typeof inputSchema !== "object" || !args) return undefined;
+  const declarations: Array<{ path: string[]; headerName: string }> = [];
+  const seenLower = new Set<string>();
+  const visit = (node: unknown, path: string[], reachable: boolean): boolean => {
+    if (!node || typeof node !== "object") return true;
+    const schema = node as Record<string, unknown>;
+    if (Object.hasOwn(schema, "x-mcp-header")) {
+      const raw = schema["x-mcp-header"];
+      const type = typeof schema.type === "string" ? schema.type : undefined;
+      if (!reachable || path.length === 0 || typeof raw !== "string" || !RFC9110_TOKEN.test(raw) || !type || !PERMITTED_HEADER_TYPES.has(type)) return false;
+      const lower = raw.toLowerCase();
+      if (seenLower.has(lower)) return false;
+      seenLower.add(lower);
+      declarations.push({ path, headerName: raw });
+    }
+    if (schema.properties && typeof schema.properties === "object") {
+      for (const [key, child] of Object.entries(schema.properties as Record<string, unknown>)) {
+        if (!visit(child, [...path, key], reachable)) return false;
+      }
+    }
+    for (const key of NON_REACHABLE_SCHEMA_KEYS) {
+      const sub = schema[key];
+      if (sub === undefined) continue;
+      const branches = Array.isArray(sub) ? sub : sub && typeof sub === "object" && OBJECT_VALUED_SCHEMA_KEYS.has(key) ? Object.values(sub as Record<string, unknown>) : [sub];
+      for (const branch of branches) if (!visit(branch, [], false)) return false;
+    }
+    return true;
+  };
+  if (!visit(inputSchema, [], true) || declarations.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const { path, headerName } of declarations) {
+    let value: unknown = args;
+    for (const key of path) value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+    if (value === undefined || value === null) continue;
+    const text = typeof value === "string" ? value
+      : typeof value === "boolean" ? (value ? "true" : "false")
+      : typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)) ? String(value)
+      : undefined;
+    if (text !== undefined) out[`Mcp-Param-${headerName}`] = encodeMcpParamValue(text);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
 
 function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "startTask" | "tools"> {
@@ -145,22 +212,50 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
-    const sent = { ...patient(options), allowInputRequired: true, ...(tool && { toolDefinition: { ...tool.definition, outputSchema: undefined } as Tool }) };
+    const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(tool && { toolDefinition: { ...tool.definition, outputSchema: undefined } as Tool }) };
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
+      let liveSchema: unknown = tool?.definition.inputSchema;
       const { arguments: args, files } = await prepare(request.arguments, {
         label, connection,
-        schema: async ({ client }) => tool?.definition.inputSchema ?? (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
+        schema: async ({ client }) => liveSchema ??= (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
       let next: typeof request = files.size ? { ...request, arguments: args } : request;
       let uploaded = false;
+      let refreshed = false;
+      let activeSent = sent;
       for (let round = 0; ;) {
+        const rawPath = Boolean(connection && (files.size > 0 || acceptTask));
         let result: WireToolResult;
         try {
-          result = connection && (files.size > 0 || acceptTask)
-            ? await connection.client.request({ method: "tools/call", params: next }, unchecked<WireToolResult>(), sent)
-            : await client.callTool(next, sent);
+          if (rawPath) {
+            const headers = connection!.client.getProtocolEra() === "modern" && !("document" in globalThis)
+              ? mcpParamHeaders(liveSchema, next.arguments)
+              : undefined;
+            const callOptions = headers ? { ...activeSent, headers: { ...activeSent.headers, ...headers } } : activeSent;
+            result = await connection!.client.request({ method: "tools/call", params: next }, unchecked<WireToolResult>(), callOptions);
+          } else {
+            result = await client.callTool(next, activeSent);
+          }
         } catch (error) {
+          if (
+            connection
+            && ProtocolError.isInstance(error)
+            && error.code === HEADER_MISMATCH
+            && !refreshed
+            && !uploaded
+            && (rawPath || activeSent.toolDefinition !== undefined)
+          ) {
+            refreshed = true;
+            const listed = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
+            const refreshedTool = listed.tools.find(({ name }) => name === request.name);
+            liveSchema = refreshedTool?.inputSchema;
+            activeSent = {
+              ...activeSent,
+              ...(refreshedTool && { toolDefinition: { ...refreshedTool, outputSchema: undefined } }),
+            };
+            continue;
+          }
           if (uploaded) throw new Error(`${label}: the outcome is unknown; the tool may have run (${error instanceof Error ? error.message : String(error)}).`, { cause: error });
           throw error;
         }
