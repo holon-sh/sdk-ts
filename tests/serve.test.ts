@@ -145,8 +145,12 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
 test("an environment-bound dependency acts for the caller, actAs, or asApp, and fails closed after an authenticated request ends or disconnects", { timeout: 10000 }, async t => {
   const sent: string[] = [];
   const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
     server.registerTool("ping", {}, () => ({ content: [] }));
+    server.registerTool("export", {}, () => ({
+      content: [],
+      _meta: { [EXTENSION]: { downloads: [{ name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" }] } },
+    }));
     return server;
   }, req => sent.push(`${req.headers["x-holon-subject"]} ${req.headers["x-holon-actor"]} ${req.headers["x-holon-context"]} ${req.headers.authorization}`));
   const received = () => [...new Set(sent.splice(0))];
@@ -169,6 +173,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   let lateImplicit!: Promise<unknown>;
   let lateExplicit!: Promise<unknown>;
   let lateApp!: Promise<unknown>;
+  let savedDownload: Download | undefined;
+  let expiredErr: unknown;
+  let downloadInBobErr: unknown;
   const mcp = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("relay", {}, async () => {
@@ -193,6 +200,18 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
       await disconnectCallDone.catch(() => {});
       disconnectExplicitDone = ping(peers.peer.actAs("bob"));
       await disconnectExplicitDone;
+      return { content: [] };
+    });
+    server.registerTool("expired", {}, async () => {
+      try { await ping(); } catch (error) { expiredErr = error; }
+      return { content: [] };
+    });
+    server.registerTool("alice_export", {}, async () => {
+      savedDownload = (await peers.peer.callTool({ name: "export", arguments: {} }) as CompleteResult<unknown>).downloads?.[0];
+      return { content: [] };
+    });
+    server.registerTool("bob_read", {}, async () => {
+      try { await savedDownload!.blob(); } catch (error) { downloadInBobErr = error; }
       return { content: [] };
     });
     return server;
@@ -274,6 +293,24 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   const streamed = await globalThis.fetch(`${origin}/mcp/stream`, { method: "POST", headers: { "x-holon-context": token } });
   assert.equal(await streamed.text(), "firstsecond");
   assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
+
+  // Outside an active request on platform: fail closed without actAs/asApp.
+  await assert.rejects(ping(), /outside an active request/);
+  await ping(peers.peer.asApp());
+  assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
+
+  // Expired X-Holon-Context JWT fails fast locally before contacting peer.
+  const expiredToken = context({ exp: 1, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
+  await call(origin, "expired", { "x-holon-context": expiredToken });
+  assert.match(String(expiredErr), /caller context has expired/);
+  assert.deepEqual(received(), []);
+
+  // Download.blob() stays bound to Alice's originating request even when awaited inside Bob's request.
+  const futureExp = Math.floor(Date.now() / 1000) + 300;
+  await call(origin, "alice_export", { "x-holon-context": context({ exp: futureExp, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } }) });
+  assert.ok(savedDownload);
+  await call(origin, "bob_read", { "x-holon-context": context({ exp: futureExp, principal: { iss: "https://issuer.example", sub: "bob", client_id: "web" } }) });
+  assert.match(String(downloadInBobErr), /after its request has ended/);
 });
 
 test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
@@ -337,91 +374,4 @@ test("serve closes unread POST bodies cleanly while keeping bodyless responses a
   });
   assert.equal(missingResp.status, 404);
   assert.notEqual(missingResp.connection, "close");
-});
-
-test("environment-bound peer calls fail closed outside a served platform request, fail fast on expired context, and bind Download.blob to the originating request", { timeout: 10000 }, async t => {
-  const peerContexts: Array<string | undefined> = [];
-  const fileBody = "secret-bytes";
-  const peerHandler = createMcpHandler(() => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
-    server.registerTool("ping", {}, () => ({ content: [] }));
-    server.registerTool("export", {}, () => ({
-      content: [],
-      _meta: {
-        [EXTENSION]: {
-          downloads: [{
-            name: "secret.txt",
-            mimeType: "text/plain",
-            size: fileBody.length,
-            path: "/secret.txt",
-            credentials: "include",
-          }],
-        },
-      },
-    }));
-    return server;
-  });
-  const peerOrigin = await start(t, {
-    default: {
-      fetch: async (req, opts) => {
-        peerContexts.push(req.headers.get("x-holon-context") ?? undefined);
-        if (new URL(req.url).pathname === "/mcp/secret.txt") return new Response(fileBody);
-        return peerHandler.fetch(req, opts);
-      },
-    },
-  });
-  environment(t, { PEER_MCP_URL: `${peerOrigin}/mcp` });
-  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: null });
-
-  let savedDownload: Download | undefined;
-  let expiredErr: unknown;
-  let downloadInBobErr: unknown;
-  const appHandler = createMcpHandler(() => {
-    const server = new McpServer({ name: "app", version: "1.0.0" });
-    server.registerTool("expired", {}, async () => {
-      try {
-        await peers.peer.callTool({ name: "ping", arguments: {} });
-      } catch (error) {
-        expiredErr = error;
-      }
-      return { content: [] };
-    });
-    server.registerTool("alice_export", {}, async () => {
-      const res = await peers.peer.callTool({ name: "export", arguments: {} }) as CompleteResult<unknown>;
-      savedDownload = res.downloads?.[0];
-      return { content: [] };
-    });
-    server.registerTool("bob_read", {}, async () => {
-      try {
-        await savedDownload!.blob();
-      } catch (error) {
-        downloadInBobErr = error;
-      }
-      return { content: [] };
-    });
-    return server;
-  });
-  const origin = await start(t, { default: appHandler }, { HOLON_PLATFORM: "1" });
-
-  // Outside any active request while serving on platform: fail closed without actAs/asApp.
-  await assert.rejects(
-    peers.peer.callTool({ name: "ping", arguments: {} }),
-    /outside an active request/,
-  );
-  await peers.peer.asApp().callTool({ name: "ping", arguments: {} });
-
-  // Expired X-Holon-Context JWT fails fast locally before contacting peer.
-  const expiredToken = context({ exp: 1, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
-  const beforeExpired = peerContexts.length;
-  await call(origin, "expired", { "x-holon-context": expiredToken });
-  assert.match(String(expiredErr), /caller context has expired/);
-  assert.equal(peerContexts.length, beforeExpired);
-
-  // Download.blob() stays bound to Alice's originating request even when awaited inside Bob's request.
-  const aliceToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
-  const bobToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "bob", client_id: "web" } });
-  await call(origin, "alice_export", { "x-holon-context": aliceToken });
-  assert.ok(savedDownload);
-  await call(origin, "bob_read", { "x-holon-context": bobToken });
-  assert.match(String(downloadInBobErr), /after its request has ended/);
 });
