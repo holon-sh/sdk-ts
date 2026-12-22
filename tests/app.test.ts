@@ -118,7 +118,14 @@ test("a definition that cannot work fails where it is defined", () => {
   assert.throws(() => defineApp(manifest, { look }, { setup: (async () => {}) as () => void }), /cannot be async/);
   assert.throws(() => defineApp(manifest, { look }, { confirmWithin: -1 }), /whole number of seconds/);
   // A function added since the signatures were last read has none.
-  assert.throws(() => defineApp(manifest, { look, added: look }), /added has no generated signature yet: run holon types generate/);
+  assert.throws(() => defineApp(manifest, { look, added: look }), /added is not among the functions read from this app's source/);
+  // Signatures may be found only when the first app is defined, and are then found once.
+  let found = 0;
+  const lazy = bind(() => (found++, { look: { description: "Looks.", text: true } }));
+  assert.equal(found, 0);
+  void lazy.defineApp(manifest, { look }).close();
+  void lazy.defineApp(manifest, { look }).close();
+  assert.equal(found, 1);
 });
 
 test("a caller reads the failures meant for it, and no others", async t => {
@@ -154,21 +161,21 @@ test("a caller reads the failures meant for it, and no others", async t => {
       if (id === "broken") throw secret;
       if (id === "protocol") throw new ProtocolError(ProtocolErrorCode.InternalError, "Tool billing_secret_tool not found");
       if (id === "wrong") return { ...row, total: "five" as unknown as number };
-      // The compiler lets a value with more members through; the signature does not.
+      // The compiler lets a value with more members stand for its type; what is sent is what the type declares.
       if (id === "more") return Object.assign({ passwordHash: "x" }, row);
-      // Nor does it see what a value turns into as JSON.
+      // Whatever the value turns into as JSON.
       if (id === "json") return Object.assign(Object.create({ toJSON: () => ({ ...row, passwordHash: "x" }) }), row);
       return row;
     }),
   }, { page: dist }));
   t.after(() => app.close());
-  assert.deepEqual(await app.functions.find({ id: "a1" }), row);
+  for (const id of ["a1", "more", "json"]) assert.deepEqual(await app.functions.find({ id }), row);
   await assert.rejects(app.functions.find({ id: "missing" }), (error: ToolCallError) => {
     assert.deepEqual([error.text, error.data], ["There is no order missing.", { code: "not_found" }]);
     return true;
   });
   const told = /^find failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/;
-  for (const id of ["broken", "protocol", "wrong", "more", "json", "bigint", "hostile", "revoked", "long"]) {
+  for (const id of ["broken", "protocol", "wrong", "bigint", "hostile", "revoked", "long"]) {
     await assert.rejects(app.functions.find({ id }), (error: ToolCallError) => (assert.match(error.text!, told, id), true));
   }
   await assert.rejects(app.functions.shown({ id: "promise" }), (error: ToolCallError) => (assert.match(error.text!, /^shown failed\. The app's logs have the cause/), true));
@@ -177,7 +184,7 @@ test("a caller reads the failures meant for it, and no others", async t => {
   // A caller's own mistake is the caller's to read.
   await assert.rejects(app.functions.find({ id: 7 as unknown as string }), /Input validation error/);
   // The cause is in the log, under the reference the caller was given, as one entry no message can forge another in.
-  assert.equal(logged.length, 10);
+  assert.equal(logged.length, 8);
   // An entry is bounded, a message's own lines are not frames, and an error that cannot be printed is still reported.
   assert.ok(logged.every(entry => entry.split("\n").every(line => line.length < 4200)));
   assert.ok(logged.every(entry => !/^    at chargeCard/m.test(entry)));
@@ -322,9 +329,11 @@ test("functions register on a server made with the MCP SDK", async t => {
   const functions = { greet: ({ name }: { name: string }) => `Hello, ${name}!`, clear: destructive(() => "cleared", { confirm: () => "Clear everything?" }) };
   // The server checks request state with a codec of its own, as the MCP SDK documents, and a function's confirm still works on it.
   const codec = createRequestStateCodec<string>({ key: crypto.getRandomValues(new Uint8Array(32)) });
+  const { addFunctions } = bind(signatures);
   const handler = createMcpHandler(() => {
     const server = new McpServer(manifest, { requestState: { verify: codec.verify } });
-    bind(signatures).addFunctions(server, functions);
+    // Listed in the call, as they must be for their signatures to be read, and so a new object for every request.
+    addFunctions(server, { greet: functions.greet, clear: functions.clear });
     server.registerTool("raw", { description: "Raw." }, () => ({ content: [{ type: "text", text: "raw" }] }));
     return server;
   });

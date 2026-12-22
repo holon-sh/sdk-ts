@@ -22,6 +22,7 @@
     "@types/node": "^22.0.0",
     "publint": "0.3.25",
     "typescript": "~7.0.2",
+    "typescript-7.1": "npm:typescript@~7.1.2",
     "zod": "4.6.7"
   }
 }

@@ -50,6 +50,10 @@
     "./testing": {
       "types": "./dist/testing.d.ts",
       "import": "./dist/testing.js"
+    },
+    "./signatures": {
+      "types": "./dist/signatures.d.ts",
+      "import": "./dist/signatures.js"
     }
   },
   "typesVersions": {
@@ -61,7 +65,8 @@
       "serve": ["./dist/serve.d.ts"],
       "page": ["./dist/page.d.ts"],
       "app": ["./dist/app.d.ts"],
-      "testing": ["./dist/testing.d.ts"]
+      "testing": ["./dist/testing.d.ts"],
+      "signatures": ["./dist/signatures.d.ts"]
     }
   },
   "imports": {

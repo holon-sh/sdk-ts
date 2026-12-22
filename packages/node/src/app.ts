@@ -151,10 +151,10 @@ export interface AddOptions {
   confirmWithin?: number;
 }
 
-function addFunctions(signatures: Signatures, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
+function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
   const { confirmWithin } = options;
   if (confirmWithin !== undefined && !(Number.isInteger(confirmWithin) && confirmWithin > 0)) throw new TypeError("confirmWithin is a whole number of seconds, at least 1");
-  const confirmation = confirmations(functions, confirmWithin);
+  const confirmation = sealer(confirmWithin);
   // A confirm's sealed question goes to the function it was asked for and to nothing else, before any check of the
   // app's own: that check sees only the app's own state, and no other tool sees a state it did not make.
   server.server.use("tools/call", (request, ctx, next) => {
@@ -170,7 +170,7 @@ function addFunctions(signatures: Signatures, server: McpServer, functions: Read
     if (reserved.has(name)) throw new TypeError(`Function name ${name} is a name JavaScript gives or calls on every object; choose another`);
     if (typeof fn !== "function") throw new TypeError(`${name} must be a function`);
     const signature = signatures[name];
-    if (!signature) throw new TypeError(`${name} has no generated signature yet: run holon types generate, or holon dev, which keeps them current`);
+    if (!signature) throw new TypeError(`${name} is not among the functions read from this app's source: list it where defineApp or addFunctions is called`);
     const { effect, fn: run = fn, options: stated = {} as Options } = declared.get(fn) ?? {};
     if (stated.page && !options.page) throw new TypeError(`${name} shows the app's page, but the app defines none: give defineApp its page`);
     const output = signature.outputSchema && fromJsonSchema(signature.outputSchema as never, validator);
@@ -202,8 +202,9 @@ function addFunctions(signatures: Signatures, server: McpServer, functions: Read
           return { content: blocks(value) };
         }
         if (value === undefined) throw new Error(`${name} returned nothing, and its signature says it returns an object`);
-        // What is checked is what is sent: the value as JSON carries it, whatever its toJSON or getters make of it.
-        const sent: unknown = JSON.parse(JSON.stringify(value));
+        // What is sent is the value as JSON carries it, whatever its toJSON or getters make of it, and of that only
+        // what the function's type declares: a row with more columns than its type sends the ones the type names.
+        const sent = await declaredOnly(JSON.parse(JSON.stringify(value)), signature.outputSchema!);
         const checked = await output["~standard"].validate(sent);
         if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
         if (!stated.content) return { structuredContent: sent };
@@ -267,15 +268,23 @@ export type DefinedApp<F = Record<string, AppFunction>> = McpHttpHandler & {
 };
 /** Defines an app from its functions, by name. The result is the module's default export. */
 export type DefineApp = <const F extends Readonly<Record<string, AppFunction>>>(manifest: Manifest, functions: F, options?: AppOptions) => DefinedApp<F>;
-/** Registers functions on an McpServer made with the MCP SDK, each with `server.registerTool`. Pass the same object each time, as a factory does. */
+/** Registers functions on an McpServer made with the MCP SDK, each with `server.registerTool`. */
 export type AddFunctions = (server: McpServer, functions: Readonly<Record<string, AppFunction>>, options?: AddOptions) => void;
 
 /**
- * Binds `defineApp` and `addFunctions` to the signatures `holon types generate` read from an app's functions. The
- * generated `#holon-sh` calls this, and an app imports the two from there.
+ * Binds `defineApp` and `addFunctions` to the signatures read from an app's functions, or to where to find them when
+ * the first is called. The generated `#holon-sh` calls this, and an app imports the two from there.
  */
-export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctions: AddFunctions } {
-  const add: AddFunctions = (server, functions, options) => addFunctions(signatures, server, functions, options);
+export function bind(source: Signatures | (() => Signatures)): { defineApp: DefineApp; addFunctions: AddFunctions } {
+  let read: Signatures | undefined;
+  const signatures = () => (read ??= typeof source === "function" ? source() : source);
+  // One key seals every question these functions ask, whichever server and request asks it.
+  let sealing: { confirmations: Confirmations; ttlSeconds: number } | undefined;
+  const sealer: Sealer = (ttlSeconds = 600) => {
+    if (sealing && sealing.ttlSeconds !== ttlSeconds) throw new TypeError("confirmWithin differs from the one this app's functions were first added with");
+    return (sealing ??= { confirmations: confirmations(ttlSeconds), ttlSeconds }).confirmations;
+  };
+  const add: AddFunctions = (server, functions, options) => addFunctions(signatures(), sealer, server, functions, options);
   const defineApp: DefineApp = (manifest, given, definition = {}) => {
     if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
     const unknown = plain(definition) ? unknownKey(definition, ["page", "confirmWithin", "extensions", "server", "handler", "setup"]) : "options that are not a plain object";
@@ -297,13 +306,38 @@ export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctio
     };
     // A definition the MCP SDK refuses fails here, where the app is defined, and not in its first request.
     void createServer().close();
-    // What fails outside a function, such as a setup that throws for one request, is logged like what fails inside one.
-    const handler = createMcpHandler(createServer, { onerror: error => report("The app's server failed", error), ...definition.handler });
+    // What goes wrong outside a function, such as a setup that throws for one request, is logged like what fails inside one.
+    const handler = createMcpHandler(createServer, { onerror: error => report("The app's MCP handler reported an error", error), ...definition.handler });
     // The context Holon signed for a request stays with the platform's own calls: nothing an app registers is handed it.
     const fetch: McpHttpHandler["fetch"] = (request, given) => handler.fetch(request, given?.authInfo ? { ...given, authInfo: { ...given.authInfo, token: "" } } : given);
     return Object.freeze({ ...handler, fetch, ...(dist && { frontend: new URL("web/", dist) }), createServer });
   };
   return { defineApp, addFunctions: add };
+}
+
+type Schema = { type?: string; properties?: Record<string, Schema>; additionalProperties?: Schema | boolean; items?: Schema; anyOf?: Schema[] };
+const alternatives = new WeakMap<Schema, ReturnType<typeof fromJsonSchema>>();
+
+// A value reduced to what a schema read from a type declares. TypeScript lets a value with more members stand for
+// a type with fewer; what is sent is the type's.
+async function declaredOnly(value: unknown, schema: Schema): Promise<unknown> {
+  if (schema.anyOf) {
+    for (const alternative of schema.anyOf) {
+      const reduced = await declaredOnly(value, alternative);
+      let checker = alternatives.get(alternative);
+      if (!checker) alternatives.set(alternative, (checker = fromJsonSchema(alternative as never, validator)));
+      if (!(await checker["~standard"].validate(reduced)).issues) return reduced;
+    }
+    return value;
+  }
+  if (schema.type === "array" && Array.isArray(value) && schema.items) return Promise.all(value.map(item => declaredOnly(item, schema.items!)));
+  if (schema.type !== "object" || !plain(value)) return value;
+  const kept: Record<string, unknown> = {};
+  for (const [key, member] of Object.entries(value)) {
+    const declares = schema.properties && Object.hasOwn(schema.properties, key) ? schema.properties[key] : schema.additionalProperties;
+    if (declares) kept[key] = declares === true ? member : await declaredOnly(member, declares);
+  }
+  return kept;
 }
 
 type Failure = CallToolResult & { content: [{ type: "text"; text: string }] };
@@ -379,7 +413,7 @@ interface Confirmations {
   /** True once the caller has accepted this question about these arguments; otherwise the result to return instead of running. */
   settle(tool: string, sent: unknown, question: string, raw: ServerContext): Promise<true | CallToolResult | InputRequiredResult>;
 }
-const sealers = new WeakMap<object, { confirmations: Confirmations; ttlSeconds: number }>();
+type Sealer = (ttlSeconds?: number) => Confirmations;
 // The sealed state a call carried for a function's confirm, by the request it was taken from.
 const seals = new WeakMap<object, string>();
 
@@ -390,10 +424,7 @@ const seals = new WeakMap<object, string>();
  *
  * https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr
  */
-function confirmations(tools: object, ttlSeconds = 600): Confirmations {
-  const existing = sealers.get(tools);
-  if (existing && existing.ttlSeconds !== ttlSeconds) throw new TypeError("confirmWithin differs from the one these functions were first added with");
-  if (existing) return existing.confirmations;
+function confirmations(ttlSeconds: number): Confirmations {
   let codec: RequestStateCodec<Asked> | undefined;
   // One process serves every round of a question it asked. The key is made when the first is asked, not when the app is defined.
   const sealed = () => (codec ??= createRequestStateCodec<Asked>({
@@ -421,7 +452,6 @@ function confirmations(tools: object, ttlSeconds = 600): Confirmations {
       });
     },
   };
-  sealers.set(tools, { confirmations: made, ttlSeconds });
   return made;
 }
 
