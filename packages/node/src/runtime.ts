@@ -81,7 +81,8 @@ export function createApps<R extends Contracts, O extends string = never>(identi
       actAs: (subject: string, options?: { actor?: string }) => {
         const trimmed = typeof subject === "string" ? subject.trim() : "";
         if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
-        return view({ kind: "user", subject: trimmed, actor: options?.actor?.trim() || undefined });
+        const rawActor = options?.actor?.trim();
+        return view({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined });
       },
       asApp: () => view({ kind: "app" }),
     });

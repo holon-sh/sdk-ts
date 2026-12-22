@@ -115,9 +115,12 @@ If the connection drops, the client reconnects and picks up where it left off.
 Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background work after a request ends—narrow the client view:
 
 ```ts
+await apps.agent.actAs(subject).tools.run({ prompt });
 await apps.agent.actAs(subject, { actor: "scheduler" }).tools.run({ prompt });
 await apps.agent.asApp().tools.health({});
 ```
+
+Pass `actor` only when calling on behalf of another app whose `mayAct` lists this app (for example, a scheduler running a call prepared by another app).
 
 ## Run an app without Holon
 
