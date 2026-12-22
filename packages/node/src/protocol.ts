@@ -96,7 +96,8 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
   cancel(): void;
 }
 
-type Reserved = "then" | "toJSON" | "toString" | "valueOf" | "toLocaleString";
+export const RESERVED = ["then", "toJSON", "toString", "valueOf", "toLocaleString"] as const;
+type Reserved = (typeof RESERVED)[number];
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
 interface Preparable<P> { readonly prepare: (input: P) => ToolCall }
 export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
