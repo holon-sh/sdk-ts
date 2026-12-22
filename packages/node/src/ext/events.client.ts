@@ -34,8 +34,14 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
   ): Promise<Subscription> => {
     signal?.throwIfAborted();
+    const resolved = link.endpoint();
+    const { scopeSignal } = resolved;
+    if (scopeSignal?.aborted) {
+      throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+    }
+    const stopSignal = signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(), { extensions: [ext], discover: true });
+    const connection = link.connect(resolved, { extensions: [ext], discover: true });
     const pollBatches: Array<{ remaining: number; cursor: string | null }> = [];
     const pollSeen = new Set<string>();
     const rawRequest = connection.client.request.bind(connection.client);
@@ -64,7 +70,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
-      await untilAborted(connection.ready, signal);
+      await untilAborted(connection.ready, stopSignal);
       sub = await untilAborted(
         ext.subscribe({
           name: event,
@@ -74,22 +80,25 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
           ...(maxAgeMs !== undefined && { maxAgeMs }),
           ...(onGap && { onGap: () => onGap() }),
         }),
-        signal,
+        stopSignal,
       );
     } catch (error) {
       await connection.close();
+      if (scopeSignal?.aborted && !signal?.aborted) {
+        throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+      }
       throw error;
     }
 
     let closed: Promise<void> | undefined;
     const stop = () => (closed ??= (async () => {
-      signal?.removeEventListener("abort", onAbort);
+      stopSignal?.removeEventListener("abort", onAbort);
       await sub.cancel().catch(() => {});
       await connection.close().catch(() => {});
     })());
     const onAbort = () => { void stop(); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) void stop();
+    stopSignal?.addEventListener("abort", onAbort, { once: true });
+    if (stopSignal?.aborted) void stop();
 
     const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${name} ${event}`);
     let hasPendingCursor = false;

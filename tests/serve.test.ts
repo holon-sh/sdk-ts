@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { EXTENSION, type Download } from "holon-sh/ext/files";
@@ -473,4 +474,73 @@ test("environment-bound peer calls fail closed outside a served platform request
   assert.ok(savedDownload);
   await call(origin, "bob_read", { "x-holon-context": bobToken });
   assert.match(String(downloadInBobErr), /after its request has ended/);
+});
+
+test("environment-bound event subscriptions and resource watches stop when their authenticated request ends unless actAs is used", { timeout: 10000 }, async t => {
+  const uri = "orders://summary";
+  const eventsExt = new EventsExtension();
+  const said = eventsExt.registerEvent("room.said", {
+    emitOnly: true,
+    inputSchema: z.object({ room: z.string() }),
+    payloadSchema: z.object({ text: z.string() }),
+  });
+  const peer = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { resources: { subscribe: true } }, extensions: [eventsExt] });
+    server.registerResource("summary", uri, { mimeType: "application/json" }, () => ({
+      ttlMs: 0,
+      cacheScope: "private",
+      contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ total: 1 }) }],
+    }));
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: peer.endpoint });
+  const contract = { tools: [], resources: [{ name: uri, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
+  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: contract });
+
+  const implicitIds: string[] = [];
+  const explicitIds: string[] = [];
+  let implicitLoop!: Promise<void>;
+  let explicitSub!: Awaited<ReturnType<typeof peers.peer.ext.events.subscribe>>;
+  let watchPromise!: Promise<void>;
+  let firstWatch!: () => void;
+  const watchReady = new Promise<void>(resolve => (firstWatch = resolve));
+  const explicitStop = new AbortController();
+  t.after(() => explicitStop.abort());
+
+  const appHandler = createMcpHandler(() => {
+    const server = new McpServer({ name: "app", version: "1.0.0" });
+    server.registerTool("start_streams", {}, async () => {
+      const implicitSub = await peers.peer.ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push" });
+      explicitSub = await peers.peer.actAs("alice").ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push", signal: explicitStop.signal });
+      implicitLoop = (async () => {
+        for await (const item of implicitSub) implicitIds.push(item.eventId);
+      })();
+      watchPromise = peers.peer.resources[uri].watch(() => { firstWatch(); });
+      void watchPromise.catch(() => {});
+      await watchReady;
+      await said.emit({ eventId: "during", data: { text: "during" } });
+      while (!implicitIds.includes("during")) await new Promise(resolve => setTimeout(resolve, 10));
+      return { content: [] };
+    });
+    return server;
+  });
+  const origin = await start(t, { default: appHandler }, { HOLON_PLATFORM: "1" });
+  const aliceToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
+
+  await call(origin, "start_streams", { "x-holon-context": aliceToken });
+  await implicitLoop;
+  await assert.rejects(watchPromise, /after its request has ended/);
+
+  await said.emit({ eventId: "after", data: { text: "after" } });
+  const explicitIter = explicitSub[Symbol.asyncIterator]();
+  while (!explicitIds.includes("after")) {
+    const step = await explicitIter.next();
+    if (step.done) break;
+    explicitIds.push(step.value.eventId);
+  }
+  explicitStop.abort();
+  await explicitIter.return?.();
+
+  assert.deepEqual(implicitIds, ["during"]);
+  assert.ok(explicitIds.includes("after"));
 });

@@ -212,21 +212,27 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      for (let established = false; !signal?.aborted; await sleep(1000, signal)) {
+      const { scopeSignal } = resolved;
+      if (scopeSignal?.aborted && !signal?.aborted) {
+        throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+      }
+      const stopSignal = signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+      for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
         const current = link.connect(resolved);
         let failure: unknown;
         try {
-          await untilAborted(current.ready, signal);
+          await untilAborted(current.ready, stopSignal);
           const { client } = current;
           if (!(await current.capabilities())?.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
           let reads = Promise.resolve();
-          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal, cacheMode: "bypass" })))))
+          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal: stopSignal, cacheMode: "bypass" })))))
             .catch(error => { failure ??= error; return current.close(); }));
           client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === uri) void refresh(); });
-          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal });
+          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal: stopSignal });
           if (!subscription.honoredFilter.resourceSubscriptions?.includes(uri)) throw new Error(`${name} did not accept a subscription to ${uri}.`);
-          established = true;
           await refresh();
+          if (failure) throw failure;
+          established = true;
           await subscription.closed;
         } catch (error) {
           failure ??= error;
@@ -234,6 +240,9 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
           await current.close();
         }
         if (signal?.aborted) return;
+        if (scopeSignal?.aborted) {
+          throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+        }
         if (failure && !established) throw failure;
       }
     };
