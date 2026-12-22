@@ -220,13 +220,23 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
 
-test("discovery auth challenges (1001/1002) are deferred so file calls reach tools/call URL elicitation", { timeout: 10000 }, async t => {
+test("discovery auth challenges (1001/1002) are deferred so file calls reach tools/call URL elicitation and inline bytes after approval", { timeout: 10000 }, async t => {
   const elicited: string[] = [];
+  let authorized = false;
+  let receivedData: string | undefined;
   const server = createServer(async (req, res) => {
-    const body = JSON.parse((await readBody(req)).toString()) as { id: number; method: string; params?: { inputResponses?: Record<string, unknown> } };
+    const body = JSON.parse((await readBody(req)).toString()) as { id: number; method: string; params?: { arguments?: { file?: { data?: string } }; inputResponses?: Record<string, unknown> } };
     res.setHeader("content-type", "application/json");
     if (body.method === "server/discover") {
-      res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1002, message: "Let caller act as you" } }));
+      if (!authorized) {
+        res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1002, message: "Let caller act as you" } }));
+        return;
+      }
+      res.writeHead(200).end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EXTENSION]: { maxInlineBytes: 1024 } } } },
+      }));
       return;
     }
     if (body.method === "tools/call" && !body.params?.inputResponses) {
@@ -246,10 +256,11 @@ test("discovery auth challenges (1001/1002) are deferred so file calls reach too
       }));
       return;
     }
+    receivedData = body.params?.arguments?.file?.data;
     res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } }));
   });
-  const origin = await listen(t, server);
-  environment(t, { FILES_MCP_URL: `${origin}/mcp` });
+  const endpoint = await listen(t, server);
+  environment(t, { FILES_MCP_URL: endpoint });
 
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const result = await client.tools.save(
@@ -257,10 +268,12 @@ test("discovery auth challenges (1001/1002) are deferred so file calls reach too
     {
       elicit: params => {
         if (params.mode === "url") elicited.push(params.url);
+        authorized = true;
         return { action: "accept" };
       },
     },
   ) as CompleteResult<unknown>;
   assert.equal(textOf(result), "done");
   assert.deepEqual(elicited, ["https://console.example/delegations"]);
+  assert.equal(receivedData, Buffer.from("hello").toString("base64"));
 });

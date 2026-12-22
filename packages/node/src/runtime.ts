@@ -148,7 +148,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     const sent = { ...patient(options), allowInputRequired: true, ...(tool && { toolDefinition: { ...tool.definition, outputSchema: undefined } as Tool }) };
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
-      const { arguments: args, files } = await prepare(request.arguments, {
+      let { arguments: args, files, finish } = await prepare(request.arguments, {
         label, connection,
         schema: async ({ client }) => tool?.definition.inputSchema ?? (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
@@ -182,6 +182,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
           if (question.method !== "elicitation/create") return result;
           inputResponses[key] = await elicit(question.params);
         }
+        if (finish) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
     }, acceptTask ? { tasks: true } : undefined);
