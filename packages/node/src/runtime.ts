@@ -247,8 +247,12 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
           ) {
             refreshed = true;
             const listed = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
-            liveSchema = listed.tools.find(({ name }) => name === request.name)?.inputSchema;
-            activeSent = { ...activeSent, toolDefinition: undefined };
+            const refreshedTool = listed.tools.find(({ name }) => name === request.name);
+            liveSchema = refreshedTool?.inputSchema;
+            activeSent = {
+              ...activeSent,
+              ...(refreshedTool && { toolDefinition: { ...refreshedTool, outputSchema: undefined } }),
+            };
             continue;
           }
           if (uploaded) throw new Error(`${label}: the outcome is unknown; the tool may have run (${error instanceof Error ? error.message : String(error)}).`, { cause: error });
