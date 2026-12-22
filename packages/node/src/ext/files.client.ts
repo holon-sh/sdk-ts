@@ -1,15 +1,15 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import type { ClientExtension, ServerCapabilities } from "@modelcontextprotocol/client";
+import type { ClientExtension } from "@modelcontextprotocol/client";
 import { base64, fetchGlobal, sha256 } from "#platform";
 import { EXTENSION, type Download } from "./files.js";
+import type { Connection } from "../link.js";
 
 /** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. */
-export const filesCapability: { upload: Record<string, never>; download: Record<string, never> } = { upload: {}, download: {} };
 export const filesExtension: ClientExtension = {
   id: EXTENSION,
   setup(ctx) {
-    ctx.capability(filesCapability);
+    ctx.capability({ upload: {}, download: {} });
     ctx.acceptResultType("tools/call", "upload_required");
   },
 };
@@ -22,12 +22,6 @@ export const isUploadRequiredResult = (value: unknown): value is UploadRequiredR
   isObject(value) && value.resultType === "upload_required";
 
 type Json = Record<string, unknown>;
-
-interface FileConnection {
-  capabilities(): Promise<ServerCapabilities | undefined>;
-  resolved: { endpoint: URL | string; fetch?: typeof fetch; fileOrigins?: string[]; installationUID?: string };
-  authorization?: string;
-}
 
 interface FileInput { id: string; name?: string; mimeType: string; size: number; digest?: { algorithm: "sha-256"; value: string }; data?: string }
 interface Attachment { blob: Blob; input: FileInput }
@@ -43,7 +37,7 @@ function refuse(reason: string): never {
   throw new Error(reason);
 }
 
-async function settings(connection: FileConnection): Promise<Json | undefined> {
+async function settings(connection: Connection): Promise<Json | undefined> {
   const advertised = (await connection.capabilities())?.extensions?.[EXTENSION];
   return isObject(advertised) && advertised.revision == null ? advertised : undefined;
 }
@@ -119,7 +113,7 @@ function baseName(name: unknown): string | undefined {
   return base && base !== "." && base !== ".." ? base : undefined;
 }
 
-export async function prepare<C extends FileConnection>(args: Json | undefined, { label, connection, schema }: { label: string; connection: C | undefined; schema: (connection: C) => Promise<unknown> }): Promise<{ arguments: Json | undefined; files: Files }> {
+export async function prepare(args: Json | undefined, { label, connection, schema }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown> }): Promise<{ arguments: Json | undefined; files: Files }> {
   const files: Files = new Map();
   if (!contains(args)) return { arguments: args, files };
   if (!connection) throw new Error(`${label}: file arguments need an endpoint binding; the tool was not called.`);
@@ -131,12 +125,12 @@ export async function prepare<C extends FileConnection>(args: Json | undefined, 
   await Promise.all(found.map(async ({ blob, schema, input }) => {
     const descriptor = present(schema["x-mcp-file"]) ?? {};
     const name = baseName((blob as { name?: unknown }).name);
-    if (blob.size > (descriptor.maxSize as number)) throw new Error(`${label}: ${quoted(name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
+    if (typeof descriptor.maxSize === "number" && blob.size > descriptor.maxSize) throw new Error(`${label}: ${quoted(name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
     Object.assign(input, { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: blob.type || "application/octet-stream", size: blob.size });
     if (list(schema.required).includes("digest")) input.digest = { algorithm: "sha-256", value: await sha256(blob) };
     files.set(input.id, { blob, input });
   }));
-  let budget = Number.isSafeInteger(server.maxInlineBytes) ? server.maxInlineBytes as number : 0;
+  let budget = typeof server.maxInlineBytes === "number" && Number.isSafeInteger(server.maxInlineBytes) && server.maxInlineBytes > 0 ? server.maxInlineBytes : 0;
   for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
     if (blob.size === 0) continue;
     if (blob.size <= budget) {
@@ -150,7 +144,7 @@ export async function prepare<C extends FileConnection>(args: Json | undefined, 
 }
 
 interface Form { fileField: string; fields: Array<{ name: string; value: string }> }
-interface Target { url: string; path: boolean; allowlisted: boolean; include: boolean; headers: Record<string, string>; method: string; form?: Form; expiresAt?: string }
+interface Target { url: string; path: boolean; allowlisted: boolean; include: boolean; headers: Record<string, string>; method: "PUT" | "POST"; form?: Form; expiresAt?: string }
 
 const UPLOAD = new Set(["fileId", "url", "path", "method", "form", "headers", "credentials", "expiresAt", "_meta"]);
 const DOWNLOAD = new Set(["name", "mimeType", "size", "digest", "url", "path", "headers", "credentials", "expiresAt", "_meta"]);
@@ -168,53 +162,56 @@ const loopback = (host: string) => host === "localhost" || host.endsWith(".local
 const expired = (target: { expiresAt?: string }) => target.expiresAt !== undefined && Date.parse(target.expiresAt) <= Date.now();
 const timestamp = (value: unknown): value is string | undefined => value === undefined || typeof value === "string" && TIMESTAMP.test(value) && !Number.isNaN(Date.parse(value));
 
-function parse(url: string): URL | undefined {
-  try { return new URL(url); } catch { return undefined; }
-}
-
-function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConnection): Target {
+function check(raw: unknown, kind: "upload" | "download", { resolved }: Connection): Target {
   const target = present(raw);
   if (!target) refuse("not an object");
   const unknown = Object.keys(target).find(key => !(kind === "upload" ? UPLOAD : DOWNLOAD).has(key));
   if (unknown !== undefined) refuse(`unknown member ${JSON.stringify(unknown)}`);
-  if (typeof target.url === "string" === (typeof target.path === "string") || [target.url, target.path].some(value => value !== undefined && typeof value !== "string")) refuse("needs exactly one of url and path");
+  if ((target.url !== undefined) === (target.path !== undefined)) refuse("needs exactly one of url and path");
   if (target.credentials !== "omit" && target.credentials !== "include") refuse("credentials must be omit or include");
   const { expiresAt } = target;
   if (!timestamp(expiresAt)) refuse("expiresAt is not an RFC 3339 timestamp");
-  if (target.headers !== undefined && !(isObject(target.headers) && Object.values(target.headers).every(value => typeof value === "string"))) refuse("headers must map names to strings");
-  const headers = (target.headers ?? {}) as Record<string, string>;
+  if (target.headers !== undefined && !isObject(target.headers)) refuse("headers must map names to strings");
+  let method: "PUT" | "POST" = "PUT";
   let form: Form | undefined;
   if (kind === "upload") {
-    if (typeof target.fileId !== "string") refuse("fileId is not a string");
     if (target.method !== undefined && target.method !== "PUT" && target.method !== "POST") refuse("method must be PUT or POST");
+    method = target.method ?? "PUT";
     if (target.form !== undefined) {
       const raw = present(target.form);
-      if (target.method !== "POST") refuse("a form target must use POST");
+      if (method !== "POST") refuse("a form target must use POST");
       if (!raw || Object.keys(raw).some(key => key !== "fields" && key !== "fileField") || !Array.isArray(raw.fields) || typeof raw.fileField !== "string") refuse("form is malformed");
-      const fields = raw.fields.map(present);
       if (!FORM_NAME.test(raw.fileField)) refuse("form fileField is not allowed");
-      for (const field of fields) {
+      const fields: Form["fields"] = [];
+      for (const entry of raw.fields) {
+        const field = present(entry);
         if (!field || Object.keys(field).some(key => key !== "name" && key !== "value") || typeof field.name !== "string" || typeof field.value !== "string") refuse("a form field is malformed");
         if (!FORM_NAME.test(field.name) || field.name === raw.fileField || /[\r\n\0]/.test(field.value)) refuse("a form field is not allowed");
+        fields.push({ name: field.name, value: field.value });
       }
-      form = { fileField: raw.fileField, fields: fields as Form["fields"] };
+      form = { fileField: raw.fileField, fields };
     }
   }
   const include = target.credentials === "include";
-  for (const [name, value] of Object.entries(headers)) {
-    const lower = name.toLowerCase();
-    if (!TOKEN.test(name) || !FIELD_VALUE.test(value)) refuse("a header is not valid HTTP");
-    if (FORBIDDEN.has(lower) || lower.startsWith("proxy-") || lower.startsWith("sec-")
-      || OVERRIDES.has(lower) && value.split(",").some(method => ["connect", "trace", "track"].includes(method.trim().toLowerCase()))) refuse(`header ${name} is not allowed`);
-    if ((target.path !== undefined || include) && (ROUTING.has(lower) || lower.startsWith("x-forwarded-"))) refuse(`header ${name} is not allowed with this target`);
-    if (form && FORM_HEADERS.has(lower)) refuse(`header ${name} is not allowed with a form`);
+  const headers: Record<string, string> = {};
+  if (target.headers !== undefined) {
+    for (const [name, value] of Object.entries(target.headers)) {
+      if (typeof value !== "string") refuse("headers must map names to strings");
+      const lower = name.toLowerCase();
+      if (!TOKEN.test(name) || !FIELD_VALUE.test(value)) refuse("a header is not valid HTTP");
+      if (FORBIDDEN.has(lower) || lower.startsWith("proxy-") || lower.startsWith("sec-")
+        || OVERRIDES.has(lower) && value.split(",").some(method => ["connect", "trace", "track"].includes(method.trim().toLowerCase()))) refuse(`header ${name} is not allowed`);
+      if ((target.path !== undefined || include) && (ROUTING.has(lower) || lower.startsWith("x-forwarded-"))) refuse(`header ${name} is not allowed with this target`);
+      if (form && FORM_HEADERS.has(lower)) refuse(`header ${name} is not allowed with a form`);
+      headers[name] = value;
+    }
   }
   const endpoint = new URL(resolved.endpoint);
   const origins = resolved.fileOrigins && new Set(resolved.fileOrigins.map(origin => new URL(origin).origin));
   let url: URL;
   let allowlisted = false;
-  if (typeof target.url === "string") {
-    const parsed = parse(target.url);
+  if (target.url !== undefined) {
+    const parsed = typeof target.url === "string" ? URL.parse(target.url) : null;
     if (!parsed || parsed.username || parsed.password) refuse("url is not an absolute URL without userinfo");
     url = parsed;
     allowlisted = origins?.has(url.origin) ?? false;
@@ -222,17 +219,16 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: FileConn
     if (url.protocol !== "https:" && !(url.protocol === "http:" && allowlisted && loopback(url.hostname))) refuse("url is not https");
     if (include && url.origin !== endpoint.origin) refuse("credentials include is honored only at the server's origin");
   } else {
-    const path = target.path as string;
-    if (!PATH.test(path)) refuse("path is not a valid path");
+    if (typeof target.path !== "string" || !PATH.test(target.path)) refuse("path is not a valid path");
     if (endpoint.protocol !== "https:" && !loopback(endpoint.hostname) && !origins?.has(endpoint.origin)) refuse("a path under an http MCP address needs loopback or fileOrigins");
     url = new URL(endpoint);
-    url.pathname = url.pathname.replace(/\/$/, "") + path;
+    url.pathname = url.pathname.replace(/\/$/, "") + target.path;
     url.hash = "";
   }
-  return { url: url.href, path: target.path !== undefined, allowlisted, include, headers, method: (target.method ?? "PUT") as string, form, expiresAt };
+  return { url: url.href, path: target.path !== undefined, allowlisted, include, headers, method, form, expiresAt };
 }
 
-function send(target: Target, init: RequestInit, { resolved, authorization }: FileConnection): Promise<Response> {
+function send(target: Target, init: RequestInit, { resolved, authorization }: Connection): Promise<Response> {
   const headers = new Headers(target.headers);
   if (target.include && authorization) headers.set("authorization", authorization);
   if (target.path && resolved.installationUID) headers.set("x-holon-installation-uid", resolved.installationUID);
@@ -255,7 +251,7 @@ function multipart({ fields, fileField }: Form, { blob, input }: Attachment): { 
   return { body: new Blob(parts), type: `multipart/form-data; boundary=${boundary}` };
 }
 
-async function transfer(target: Target, file: Attachment, connection: FileConnection, signal: AbortSignal): Promise<void> {
+async function transfer(target: Target, file: Attachment, connection: Connection, signal: AbortSignal): Promise<void> {
   const { body, type } = target.form ? multipart(target.form, file) : { body: file.blob.slice(0, file.blob.size, ""), type: undefined };
   for (let attempt = 0; ; attempt++) {
     if (expired(target)) throw new Error("its target expired");
@@ -275,17 +271,17 @@ async function transfer(target: Target, file: Attachment, connection: FileConnec
   }
 }
 
-export async function upload(request: Json, files: Files, connection: FileConnection, signal: AbortSignal | undefined, label: string): Promise<string> {
+export async function upload(request: Json, files: Files, connection: Connection, signal: AbortSignal | undefined, label: string): Promise<string> {
   const fail = (reason: string) => new Error(`${label}: ${reason}; the tool did not run.`);
   const { requestState, uploads } = request;
   if (typeof requestState !== "string") throw fail("the server's upload request has no requestState");
-  const waiting = new Set<unknown>([...files.values()].filter(({ input }) => input.size > 0 && input.data === undefined).map(({ input }) => input.id));
-  const ids = list(uploads).map(target => (target as { fileId?: unknown } | null | undefined)?.fileId);
-  if (!Array.isArray(uploads) || ids.length !== waiting.size || new Set(ids).size !== ids.length || !ids.every(id => waiting.has(id))) {
+  const waiting = new Set([...files.values()].filter(({ input }) => input.size > 0 && input.data === undefined).map(({ input }) => input.id));
+  const ids = list(uploads).map(target => isObject(target) && typeof target.fileId === "string" ? target.fileId : undefined);
+  if (!Array.isArray(uploads) || ids.length !== waiting.size || new Set(ids).size !== ids.length || !ids.every((id): id is string => id !== undefined && waiting.has(id))) {
     throw fail("the server's upload request does not list each file sent without data exactly once");
   }
-  const targets = uploads.map((target: { fileId: string }) => {
-    const file = files.get(target.fileId)!;
+  const targets = uploads.map((target, index) => {
+    const file = files.get(ids[index]!)!;
     try { return { file, target: check(target, "upload", connection) }; } catch (error) { throw fail(`the upload target for ${quoted(file.input.name)} was rejected (${(error as Error).message})`); }
   });
   const controller = new AbortController();
@@ -301,7 +297,7 @@ export async function upload(request: Json, files: Files, connection: FileConnec
   return requestState;
 }
 
-function download(raw: unknown, connection: FileConnection): Download | undefined {
+function download(raw: unknown, connection: Connection): Download | undefined {
   const { name, mimeType, size, digest, expiresAt }: Json = present(raw) ?? {};
   if (name !== undefined && typeof name !== "string" || typeof mimeType !== "string" || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || !timestamp(expiresAt)) return undefined;
   let value: string | undefined;
@@ -345,7 +341,7 @@ function download(raw: unknown, connection: FileConnection): Download | undefine
   return Object.freeze({ ...(name !== undefined && { name }), mimeType, size, ...(value !== undefined && { digest: { algorithm: "sha-256" as const, value } }), ...(expiresAt !== undefined && { expiresAt }), blob });
 }
 
-export async function downloads<R extends { resultType?: string; _meta?: object }>(result: R, connection: FileConnection): Promise<R & { downloads?: Download[] }> {
+export async function downloads<R extends { resultType?: string; _meta?: object }>(result: R, connection: Connection): Promise<R & { downloads?: Download[] }> {
   if (result.resultType === "input_required" || !isObject(result._meta) || !(EXTENSION in result._meta)) return result;
   const { [EXTENSION]: meta, ...rest } = result._meta;
   const handles = await settings(connection).catch(() => undefined) ? list((meta as { downloads?: unknown } | null | undefined)?.downloads).flatMap(target => download(target, connection) ?? []) : [];
