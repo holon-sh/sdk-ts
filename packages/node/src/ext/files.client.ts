@@ -1,10 +1,11 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import type { ClientExtension } from "@modelcontextprotocol/client";
+import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
 import { base64, fetchGlobal, sha256 } from "#platform";
 import { sleep } from "../link.js";
 import { EXTENSION, type Download } from "./files.js";
 import type { Connection } from "../link.js";
+import type { CallOptions } from "../protocol.js";
 
 /** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. */
 export const filesExtension: ClientExtension = {
@@ -38,9 +39,15 @@ function refuse(reason: string): never {
   throw new Error(reason);
 }
 
-async function settings(connection: Connection): Promise<Json | undefined> {
-  const advertised = (await connection.capabilities())?.extensions?.[EXTENSION];
-  return isObject(advertised) && advertised.revision == null ? advertised : undefined;
+async function discoverSettings(connection: Connection, options?: CallOptions): Promise<Json | undefined | "deferred"> {
+  options?.signal?.throwIfAborted();
+  try {
+    const advertised = (await connection.capabilities(options))?.extensions?.[EXTENSION];
+    return isObject(advertised) && advertised.revision == null ? advertised : undefined;
+  } catch (error) {
+    if (ProtocolError.isInstance(error) && (error.code === 1001 || error.code === 1002)) return "deferred";
+    throw error;
+  }
 }
 
 function contains(value: unknown): boolean {
@@ -114,11 +121,13 @@ function baseName(name: unknown): string | undefined {
   return base && base !== "." && base !== ".." ? base : undefined;
 }
 
-export async function prepare(args: Json | undefined, { label, connection, schema }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown> }): Promise<{ arguments: Json | undefined; files: Files }> {
+type DeferredFiles = () => Promise<DeferredFiles | undefined>;
+
+export async function prepare(args: Json | undefined, { label, connection, schema, options }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown>; options?: CallOptions }): Promise<{ arguments: Json | undefined; files: Files; finish?: DeferredFiles }> {
   const files: Files = new Map();
   if (!contains(args)) return { arguments: args, files };
   if (!connection) throw new Error(`${label}: file arguments need an endpoint binding; the tool was not called.`);
-  const server = await settings(connection);
+  const server = await discoverSettings(connection, options);
   if (!server) throw new Error(`${label}: the server does not accept files; the tool was not called.`);
   const root = await schema(connection);
   const found: Found[] = [];
@@ -131,17 +140,30 @@ export async function prepare(args: Json | undefined, { label, connection, schem
     if (list(schema.required).includes("digest")) input.digest = { algorithm: "sha-256", value: await sha256(blob) };
     files.set(input.id, { blob, input });
   }));
-  let budget = typeof server.maxInlineBytes === "number" && Number.isSafeInteger(server.maxInlineBytes) && server.maxInlineBytes > 0 ? server.maxInlineBytes : 0;
-  for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
-    if (blob.size === 0) continue;
-    if (blob.size <= budget) {
-      budget -= blob.size;
-      input.data = await base64(blob);
-    } else if (!isObject(server.upload)) {
-      throw new Error(`${label}: the server cannot receive ${quoted(input.name)} (${blob.size} bytes): it takes ${budget} more bytes inline and no uploads; the tool was not called.`);
+  const encodeInline = async (advertised: Json) => {
+    let budget = typeof advertised.maxInlineBytes === "number" && Number.isSafeInteger(advertised.maxInlineBytes) && advertised.maxInlineBytes > 0 ? advertised.maxInlineBytes : 0;
+    for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
+      if (blob.size === 0) continue;
+      if (blob.size <= budget) {
+        budget -= blob.size;
+        input.data = await base64(blob);
+      } else if (!isObject(advertised.upload)) {
+        throw new Error(`${label}: the server cannot receive ${quoted(input.name)} (${blob.size} bytes): it takes ${budget} more bytes inline and no uploads; the tool was not called.`);
+      }
     }
+  };
+  if (server !== "deferred") {
+    await encodeInline(server);
+    return { arguments: replaced, files };
   }
-  return { arguments: replaced, files };
+  const finish: DeferredFiles = async () => {
+    const resolved = await discoverSettings(connection, options);
+    if (resolved === "deferred") return finish;
+    if (!resolved) throw new Error(`${label}: the server does not accept files; the tool was not called.`);
+    await encodeInline(resolved);
+    return undefined;
+  };
+  return { arguments: replaced, files, finish };
 }
 
 interface Form { fileField: string; fields: Array<{ name: string; value: string }> }
@@ -349,6 +371,7 @@ function download(raw: unknown, connection: Connection): Download | undefined {
 export async function downloads<R extends { resultType?: string; _meta?: object }>(result: R, connection: Connection): Promise<R & { downloads?: Download[] }> {
   if (result.resultType === "input_required" || !isObject(result._meta) || !(EXTENSION in result._meta)) return result;
   const { [EXTENSION]: meta, ...rest } = result._meta;
-  const handles = await settings(connection).catch(() => undefined) ? list((meta as { downloads?: unknown } | null | undefined)?.downloads).flatMap(target => download(target, connection) ?? []) : [];
+  const discovered = await discoverSettings(connection).catch(() => undefined);
+  const handles = discovered && discovered !== "deferred" ? list((meta as { downloads?: unknown } | null | undefined)?.downloads).flatMap(target => download(target, connection) ?? []) : [];
   return { ...result, _meta: rest, ...(handles.length > 0 && { downloads: handles }) };
 }
