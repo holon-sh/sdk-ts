@@ -7,11 +7,12 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { context, propagation, type TextMapGetter } from "@opentelemetry/api";
+import { context, propagation, trace, type TextMapGetter } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
-import { setupTelemetry } from "./telemetry.node.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -38,7 +39,7 @@ export async function load(entry: string): Promise<App> {
 export async function serve({ default: handler, frontend }: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   const platform = HOLON_PLATFORM === "1";
-  const telemetry = await setupTelemetry();
+  const shutdownTelemetry = await setupTelemetry();
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
@@ -57,7 +58,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
     void deadline.then(() => server.closeAllConnections());
     await Promise.race([handler.close?.().catch((error: unknown) => console.error(error)), deadline]);
     await closing;
-    await telemetry.shutdown();
+    await shutdownTelemetry();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
     process.exit();
   };
@@ -165,8 +166,9 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const [first, last] = asked[1] ? [Number(asked[1]), asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1] : [size - Number(asked[2]), size - 1];
     if (first >= size || last < 0) return void res.writeHead(416, { ...headers, "content-range": `bytes */${size}` }).end();
     if (first <= last) {
-      const part = contents.subarray(Math.max(first, 0), last + 1);
-      res.writeHead(206, { ...headers, "content-range": `bytes ${Math.max(first, 0)}-${last}/${size}`, "content-length": part.length });
+      const start = Math.max(first, 0);
+      const part = contents.subarray(start, last + 1);
+      res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${last}/${size}`, "content-length": part.length });
       return void res.end(part);
     }
   }
@@ -192,11 +194,8 @@ function prefersMarkdown(accept = ""): boolean {
 const contextForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
 const callerForm = /^([^/]+)\/([^/]+)$/;
 
-type Fields = Record<string, unknown>;
-const isObject = (value: unknown): value is Fields => typeof value === "object" && value !== null && !Array.isArray(value);
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
-const text = (value: unknown) => (isString(value) ? value : "");
-const principalTypes = { iss: isString, sub: isString, client_id: isString, scope: isString, claims: isObject, act: isObject };
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
@@ -204,7 +203,7 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
   if (contexts.length > 1 || callers.length > 1) return undefined;
   const token = contexts[0] ?? "";
-  const parsed = contexts.length ? contextOf(token) : { principal: null };
+  const parsed = contexts.length ? contextOf(token) : { principal: null, expiresAt: undefined };
   const found = callers.length ? callerForm.exec(callers[0]!) : null;
   if (parsed === undefined || (callers.length && !found)) return undefined;
   const { principal, expiresAt } = parsed;
@@ -216,20 +215,20 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
     expiresAt,
     authInfo: {
       token,
-      clientId: text(principal?.client_id),
-      scopes: text(principal?.scope).split(" ").filter(Boolean),
+      clientId: principal?.client_id ?? "",
+      scopes: (principal?.scope ?? "").split(" ").filter(Boolean),
       extra: {
         ...(caller && { caller }),
         ...(principal && {
-          iss: text(principal.iss), sub: text(principal.sub),
-          ...(principal.claims != null && { claims: principal.claims }), ...(principal.act != null && { act: principal.act }),
+          iss: principal.iss, sub: principal.sub,
+          ...(principal.claims && { claims: principal.claims }), ...(principal.act && { act: principal.act }),
         }),
       },
     },
   };
 }
 
-function contextOf(token: string): { principal: Fields | null; expiresAt?: number } | undefined {
+function contextOf(token: string) {
   const payload = contextForm.exec(token)?.[1];
   let claims: unknown;
   try {
@@ -241,11 +240,38 @@ function contextOf(token: string): { principal: Fields | null; expiresAt?: numbe
   const expiresAt = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : undefined;
   const principal = claims.principal ?? null;
   if (principal === null) return { principal: null, expiresAt };
-  const typed = isObject(principal)
-    && isString(principal.iss) && principal.iss.length > 0
-    && isString(principal.sub) && principal.sub.length > 0
-    && Object.entries(principalTypes).every(([name, is]) => principal[name] == null || is(principal[name]));
-  return typed ? { principal, expiresAt } : undefined;
+  if (!isObject(principal) || !isString(principal.iss) || !principal.iss || !isString(principal.sub) || !principal.sub) return undefined;
+  const { iss, sub, client_id, scope, claims: userClaims, act } = principal;
+  if (client_id != null && !isString(client_id) || scope != null && !isString(scope)
+    || userClaims != null && !isObject(userClaims) || act != null && !isObject(act)) return undefined;
+  return { principal: { iss, sub, client_id, scope, claims: userClaims, act }, expiresAt };
+}
+
+/**
+ * Registers what an app needs to continue the traces it is called in, unless the app registered its own: an
+ * AsyncLocalStorage context manager and the W3C trace context and baggage propagators always, and a tracer provider
+ * exporting over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true". Without a provider,
+ * context still flows from each request to the calls it makes, and nothing is exported.
+ */
+async function setupTelemetry(): Promise<() => Promise<void>> {
+  const manager = new AsyncLocalStorageContextManager().enable();
+  if (!context.setGlobalContextManager(manager)) manager.disable();
+  propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
+  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return async () => {};
+  // The SDK loads only when it will export, so an app without an endpoint never pays for it.
+  const [{ BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+    import("@opentelemetry/sdk-trace"),
+    import("@opentelemetry/exporter-trace-otlp-proto"),
+    import("@opentelemetry/resources"),
+  ]);
+  // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, which Holon sets in an app's pod, name the app and its session.
+  const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
+  const provider = new TracerProvider({ resource, spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })] });
+  if (!trace.setGlobalTracerProvider(provider)) {
+    await provider.shutdown();
+    return async () => {};
+  }
+  return () => provider.shutdown().catch((error: unknown) => console.error(error));
 }
 
 async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
@@ -258,10 +284,14 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
   try {
     const root = await realpath(fileURLToPath(directory));
     let name = await realpath(fileURLToPath(new URL(`.${pathname}`, directory)));
-    const index = (await stat(name)).isDirectory();
-    if (index) name = await realpath(join(name, "index.html"));
+    let info = await stat(name);
+    const index = info.isDirectory();
+    if (index) {
+      name = await realpath(join(name, "index.html"));
+      info = await stat(name);
+    }
     const path = relative(root, name);
-    if (isAbsolute(path) || path.split(sep)[0] === ".." || !(await stat(name)).isFile()) return;
+    if (isAbsolute(path) || path.split(sep)[0] === ".." || !info.isFile()) return;
     return { name, index };
   } catch {
     return undefined;

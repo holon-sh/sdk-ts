@@ -1,16 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/server";
-import { listen, serve as serveMcp, temporary } from "./helpers.ts";
+import { connectClient, listen, readBody, serve as serveMcp, spawnServe, temporary } from "./helpers.ts";
 
-const repository = dirname(import.meta.dirname);
 const TRACE = "0af7651916cd43dd8448eb211c80319c";
 const INCOMING = `00-${TRACE}-b7ad6b7169203331-01`;
 
@@ -32,23 +28,8 @@ async function app(t: TestContext, env: Record<string, string>) {
       return server;
     });
   `);
-  const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
-  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), join(root, "app.mjs")], {
-    env: { ...process.env, PORT: "0", OTEL_SERVICE_NAME: "relay-app", OTEL_RESOURCE_ATTRIBUTES: "holon.session=s1", ...env },
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  t.after(() => child.kill("SIGKILL"));
-  const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
-  const origin = /http:\/\/[^/]+/.exec((await lines.next()).value)![0];
-  const client = new Client({ name: "test", version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
-    fetch: (input, init) => {
-      const headers = new Headers(init?.headers);
-      headers.set("traceparent", INCOMING);
-      return fetch(input, { ...init, headers });
-    },
-  }));
-  t.after(() => client.close());
+  const { child, origin } = await spawnServe(t, join(root, "app.mjs"), { OTEL_SERVICE_NAME: "relay-app", OTEL_RESOURCE_ATTRIBUTES: "holon.session=s1", ...env });
+  const client = await connectClient(t, `${origin}/mcp`, { headers: { traceparent: INCOMING } });
   return { child, relay: () => client.callTool({ name: "relay", arguments: {} }) };
 }
 
@@ -75,9 +56,7 @@ test("without an OTLP endpoint, holon-serve exports nothing and still passes the
 test("with an OTLP endpoint, holon-serve exports its spans, named for the app and its session, and flushes them on SIGTERM", { timeout: 15000 }, async t => {
   const exports: Array<{ path: string; type: string; body: Buffer }> = [];
   const collector = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    exports.push({ path: req.url ?? "", type: req.headers["content-type"] ?? "", body: Buffer.concat(chunks) });
+    exports.push({ path: req.url ?? "", type: req.headers["content-type"] ?? "", body: await readBody(req) });
     res.writeHead(200, { "content-type": "application/x-protobuf" }).end();
   });
   const otlp = (await listen(t, collector)).replace(/\/mcp$/, "");
