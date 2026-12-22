@@ -6,6 +6,7 @@ import { Agent, request, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { EXTENSION, type Download } from "holon-sh/ext/files";
@@ -379,4 +380,103 @@ test("serve closes unread POST bodies cleanly while keeping bodyless responses a
   });
   assert.equal(missingResp.status, 404);
   assert.notEqual(missingResp.connection, "close");
+});
+
+test("environment-bound event subscriptions and resource watches stop when their authenticated request ends unless actAs is used", { timeout: 10000 }, async t => {
+  const uri = "orders://summary";
+  const eventsExt = new EventsExtension();
+  const said = eventsExt.registerEvent("room.said", {
+    emitOnly: true,
+    inputSchema: z.object({ room: z.string() }),
+    payloadSchema: z.object({ text: z.string() }),
+  });
+  const peer = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { resources: { subscribe: true } }, extensions: [eventsExt] });
+    server.registerResource("summary", uri, { mimeType: "application/json" }, () => ({
+      ttlMs: 0,
+      cacheScope: "private",
+      contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ total: 1 }) }],
+    }));
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: peer.endpoint });
+  const contract = { tools: [], resources: [{ name: uri, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
+  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: contract });
+
+  const implicitIds: string[] = [];
+  const explicitIds: string[] = [];
+  let implicitLoop!: Promise<void>;
+  let explicitSub!: Awaited<ReturnType<typeof peers.peer.ext.events.subscribe>>;
+  let watchPromise!: Promise<void>;
+  const watchReady = Promise.withResolvers<void>();
+  const duringSeen = Promise.withResolvers<void>();
+  const discoverArrived = Promise.withResolvers<void>();
+  const discoverDone = Promise.withResolvers<void>();
+  t.after(() => discoverDone.resolve());
+  const explicitStop = new AbortController();
+  t.after(() => explicitStop.abort());
+  let stalledWatch!: Promise<void>;
+
+  const appHandler = createMcpHandler(() => {
+    const server = new McpServer({ name: "app", version: "1.0.0" });
+    server.registerTool("start_streams", {}, async () => {
+      const implicitSub = await peers.peer.ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push" });
+      explicitSub = await peers.peer.actAs("alice").ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push", signal: explicitStop.signal });
+      implicitLoop = (async () => {
+        for await (const item of implicitSub) {
+          implicitIds.push(item.eventId);
+          if (item.eventId === "during") duringSeen.resolve();
+        }
+      })();
+      watchPromise = peers.peer.resources[uri].watch(() => { watchReady.resolve(); });
+      void watchPromise.catch(() => {});
+      await watchReady.promise;
+      await said.emit({ eventId: "during", data: { text: "during" } });
+      await duringSeen.promise;
+      return { content: [] };
+    });
+    return server;
+  });
+  const origin = await start(t, {
+    default: {
+      fetch: async (req, opts) => {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === "/mcp/stall-peer") {
+          discoverArrived.resolve();
+          await discoverDone.promise;
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/mcp/stall-watch") {
+          stalledWatch = peers.peer.resources[uri].watch(() => {});
+          void stalledWatch.catch(() => {});
+          await discoverArrived.promise;
+          return new Response(null, { status: 204 });
+        }
+        return appHandler.fetch(req, opts);
+      },
+    },
+  }, { HOLON_PLATFORM: "1" });
+  const aliceToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
+
+  await call(origin, "start_streams", { "x-holon-context": aliceToken });
+  await implicitLoop;
+  await assert.rejects(watchPromise, /after its request has ended/);
+
+  await said.emit({ eventId: "after", data: { text: "after" } });
+  const explicitIter = explicitSub[Symbol.asyncIterator]();
+  while (!explicitIds.includes("after")) {
+    const step = await explicitIter.next();
+    if (step.done) break;
+    explicitIds.push(step.value.eventId);
+  }
+  explicitStop.abort();
+  await explicitIter.return?.();
+
+  assert.deepEqual(implicitIds, ["during"]);
+  assert.ok(explicitIds.includes("after"));
+
+  // Disconnecting while watch capability discovery is in flight settles immediately.
+  environment(t, { PEER_MCP_URL: `${origin}/mcp/stall-peer` });
+  await globalThis.fetch(`${origin}/mcp/stall-watch`, { method: "POST", headers: { "x-holon-context": aliceToken }, body: "{}" });
+  await assert.rejects(stalledWatch, /after its request has ended/);
 });

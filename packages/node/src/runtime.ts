@@ -3,7 +3,7 @@ import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, 
 import type { IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
-import { endpointLink, environment, hostedLink, patient, schemas, sleep, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
+import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { RESERVED, ToolCallError } from "./protocol.js";
 import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
@@ -316,21 +316,25 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      for (let established = false; !signal?.aborted; await sleep(1000, signal)) {
+      const { scopeSignal } = resolved;
+      throwIfScopeEnded(scopeSignal, signal);
+      const stopSignal = scopedSignal(signal, scopeSignal);
+      for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
         const current = link.connect(resolved);
         let failure: unknown;
         try {
-          await untilAborted(current.ready, signal);
+          await untilAborted(current.ready, stopSignal);
           const { client } = current;
-          if (!(await current.capabilities())?.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
+          if (!(await current.capabilities({ signal: stopSignal }))?.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
           let reads = Promise.resolve();
-          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal, cacheMode: "bypass" })))))
+          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal: stopSignal, cacheMode: "bypass" })))))
             .catch(error => { failure ??= error; return current.close(); }));
           client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === uri) void refresh(); });
-          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal });
+          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal: stopSignal });
           if (!subscription.honoredFilter.resourceSubscriptions?.includes(uri)) throw new Error(`${name} did not accept a subscription to ${uri}.`);
-          established = true;
           await refresh();
+          if (failure) throw failure;
+          established = true;
           await subscription.closed;
         } catch (error) {
           failure ??= error;
@@ -338,6 +342,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
           await current.close();
         }
         if (signal?.aborted) return;
+        throwIfScopeEnded(scopeSignal, signal);
         if (failure && !established) throw failure;
       }
     };

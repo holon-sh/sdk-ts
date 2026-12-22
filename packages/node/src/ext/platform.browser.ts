@@ -16,6 +16,10 @@ export function fetchGlobal(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, init);
 }
 
+export function peerScopeSignal(): AbortSignal | undefined {
+  return undefined;
+}
+
 export function peerFetch(): typeof fetch {
   return fetch;
 }

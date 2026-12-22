@@ -3,7 +3,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { peerFetch, type IdentityOverride } from "#platform";
+import { peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -42,7 +42,7 @@ export type Link = HostedLink | EndpointLink;
 const PRIOR: unique symbol = Symbol("prior");
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
 
-type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery };
+type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery; scopeSignal?: AbortSignal };
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
@@ -50,7 +50,8 @@ export function environment(name: string, identity?: IdentityOverride): Endpoint
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const endpoint = process.env[`${prefix}URL`];
   const token = process.env[`${prefix}TOKEN`];
-  if (endpoint) return { endpoint, scoped: true, fetch: peerFetch(identity), [PRIOR]: peer, ...(token && { authProvider: { token: async () => token } }) };
+  const scopeSignal = peerScopeSignal(identity);
+  if (endpoint) return { endpoint, scoped: true, fetch: peerFetch(identity), [PRIOR]: peer, ...(scopeSignal && { scopeSignal }), ...(token && { authProvider: { token: async () => token } }) };
   throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
 }
 
@@ -206,6 +207,16 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
     signal.addEventListener("abort", aborted, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
   });
+}
+
+export function scopedSignal(signal: AbortSignal | undefined, scopeSignal: AbortSignal | undefined): AbortSignal | undefined {
+  return signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+}
+
+export function throwIfScopeEnded(scopeSignal: AbortSignal | undefined, signal?: AbortSignal): void {
+  if (scopeSignal?.aborted && !signal?.aborted) {
+    throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+  }
 }
 
 export function patient(options?: CacheableRequestOptions): CacheableRequestOptions {

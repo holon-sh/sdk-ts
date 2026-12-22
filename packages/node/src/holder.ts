@@ -5,6 +5,7 @@ export interface Answering {
   authenticated: boolean;
   ended: boolean;
   expiresAt?: number;
+  signal?: AbortSignal;
 }
 
 const KEY = Symbol.for("holon.request");

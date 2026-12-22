@@ -1,5 +1,5 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
 import type { Contract, RuntimeClient } from "../runtime.js";
 
@@ -29,8 +29,12 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
   ): Promise<Subscription> => {
     signal?.throwIfAborted();
+    const resolved = link.endpoint();
+    const { scopeSignal } = resolved;
+    throwIfScopeEnded(scopeSignal, signal);
+    const stopSignal = scopedSignal(signal, scopeSignal);
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(), { extensions: [ext], discover: true });
+    const connection = link.connect(resolved, { extensions: [ext], discover: true });
     const pollBatches: Array<{ remaining: number; cursor: string | null }> = [];
     if (delivery !== "push") {
       const pollSeen = new Set<string>();
@@ -56,7 +60,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
-      await untilAborted(connection.ready, signal);
+      await untilAborted(connection.ready, stopSignal);
       sub = await untilAborted(
         ext.subscribe({
           name: event,
@@ -66,22 +70,23 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
           ...(maxAgeMs !== undefined && { maxAgeMs }),
           ...(onGap && { onGap: () => onGap() }),
         }),
-        signal,
+        stopSignal,
       );
     } catch (error) {
       await connection.close();
+      throwIfScopeEnded(scopeSignal, signal);
       throw error;
     }
 
     let closed: Promise<void> | undefined;
     const stop = () => (closed ??= (async () => {
-      signal?.removeEventListener("abort", onAbort);
+      stopSignal?.removeEventListener("abort", onAbort);
       await sub.cancel().catch(() => {});
       await connection.close().catch(() => {});
     })());
     const onAbort = () => { void stop(); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) void stop();
+    stopSignal?.addEventListener("abort", onAbort, { once: true });
+    if (stopSignal?.aborted) void stop();
 
     const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${name} ${event}`);
     let pendingCursor: string | null | undefined;

@@ -30,6 +30,12 @@ export async function fetchGlobal(url: string, init: RequestInit): Promise<Respo
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
+export function peerScopeSignal(identity?: IdentityOverride): AbortSignal | undefined {
+  if (identity) return undefined;
+  const request = holder.getStore();
+  return request?.authenticated && request.token ? request.signal : undefined;
+}
+
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
   const request = identity ? undefined : holder.getStore();
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {

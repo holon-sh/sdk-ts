@@ -98,10 +98,10 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       return;
     }
     const { token, authenticated, authInfo, expiresAt } = admitted;
-    const request: Answering = { token, authenticated, ended: false, expiresAt };
+    const gone = new AbortController();
+    const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal };
     const active = propagation.extract(context.active(), req.headers, headerGetter);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
-    const gone = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) {
         request.ended = true;

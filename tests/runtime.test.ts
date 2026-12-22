@@ -101,6 +101,20 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   await watching;
 
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
+
+  let initialReads = 0;
+  const broken = await serve(t, () => {
+    const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
+    server.registerResource("summary", uri, { mimeType: "application/json" }, () => {
+      initialReads++;
+      throw new Error("boom");
+    });
+    return server;
+  });
+  const brokenClient = bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders;
+  t.after(() => brokenClient.close());
+  await assert.rejects(brokenClient.resources[uri].watch(() => {}), /boom/);
+  assert.equal(initialReads, 1);
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
