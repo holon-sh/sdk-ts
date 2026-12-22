@@ -159,7 +159,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
 
   const released = Promise.withResolvers<void>();
   const disconnectStarted = Promise.withResolvers<void>();
+  const disconnectAborted = Promise.withResolvers<void>();
   const disconnectResumed = Promise.withResolvers<void>();
+  let disconnectAbortDone!: Promise<unknown>;
   let disconnectCallDone!: Promise<unknown>;
   let disconnectExplicitDone!: Promise<unknown>;
   const phases: string[][] = [];
@@ -195,6 +197,13 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
     return server;
   });
   const fetch: App["default"]["fetch"] = async (request, options) => {
+    if (request.headers.get("mcp-name") === "slow") {
+      request.signal.addEventListener("abort", () => {
+        disconnectAbortDone = ping();
+        void disconnectAbortDone.catch(() => {});
+        disconnectAborted.resolve();
+      }, { once: true });
+    }
     if (new URL(request.url).pathname !== "/mcp/stream") return mcp.fetch(request, options);
     const chunks = ["first", "second"];
     return new Response(new ReadableStream({
@@ -229,15 +238,16 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
     "undefined undefined undefined Bearer peer-secret",
   ]);
 
-  // After mid-tool disconnect, caller credentials are revoked (fail closed, never anonymous or left active).
+  // After mid-tool disconnect, caller credentials are revoked before abort listeners run (fail closed, never anonymous).
   const controller = new AbortController();
   const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders({ "x-holon-context": token }, { signal: controller.signal }) } });
   const slowCall = slowClient.callTool({ name: "slow", arguments: {} }).catch(() => {});
   await disconnectStarted.promise;
   controller.abort();
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await disconnectAborted.promise;
   disconnectResumed.resolve();
   await slowCall;
+  await assert.rejects(disconnectAbortDone, /after its request has ended/);
   await assert.rejects(disconnectCallDone, /after its request has ended/);
   await disconnectExplicitDone;
   assert.deepEqual(received(), ["bob undefined undefined Bearer peer-secret"]);
@@ -287,7 +297,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.equal(await stream, "closed");
 });
 
-test("serve closes unread POST bodies cleanly and revokes caller identity before firing disconnect abort", { timeout: 10000 }, async t => {
+test("serve closes unread POST bodies cleanly while keeping bodyless responses alive", { timeout: 10000 }, async t => {
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   t.after(() => agent.destroy());
   const rejectOrigin = await start(t, {
@@ -326,42 +336,4 @@ test("serve closes unread POST bodies cleanly and revokes caller identity before
   });
   assert.equal(missingResp.status, 404);
   assert.notEqual(missingResp.connection, "close");
-
-  const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
-    server.registerTool("ping", {}, () => ({ content: [] }));
-    return server;
-  });
-  environment(t, { PEER_MCP_URL: peer.endpoint });
-  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: null });
-  let started!: () => void;
-  const isStarted = new Promise<void>(resolve => (started = resolve));
-  let release!: () => void;
-  const released = new Promise<void>(resolve => (release = resolve));
-  let abortListenerError!: Promise<unknown>;
-  let postDisconnectError!: Promise<unknown>;
-  const origin = await start(t, {
-    default: {
-      fetch: async req => {
-        req.signal.addEventListener("abort", () => {
-          abortListenerError = peers.peer.callTool({ name: "ping", arguments: {} }).then(() => undefined, error => error);
-        });
-        started();
-        await released;
-        postDisconnectError = peers.peer.callTool({ name: "ping", arguments: {} }).then(() => undefined, error => error);
-        await postDisconnectError;
-        return new Response(null, { status: 204 });
-      },
-    },
-  }, { HOLON_PLATFORM: "1" });
-  const token = context({ principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
-  const conn = request(`${origin}/mcp`, { method: "POST", headers: { "x-holon-context": token } });
-  conn.on("error", () => {});
-  conn.end("{}");
-  await isStarted;
-  conn.destroy();
-  await new Promise(resolve => setTimeout(resolve, 30));
-  release();
-  assert.match(String(await abortListenerError), /after its request has ended/);
-  assert.match(String(await postDisconnectError), /after its request has ended/);
 });
