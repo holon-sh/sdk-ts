@@ -1,8 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
 import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, Icon, InputRequiredResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ServerExtension, ToolAnnotations } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type Caller, type Principal } from "./context.js";
 import { createPage, type Page } from "./page.js";
+import { derive } from "./signatures.js";
 import { trace } from "./telemetry.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -25,12 +27,16 @@ export interface Context {
 }
 
 /**
- * A function an app offers. Its first parameter is an object of named arguments and its result an object, text or
- * nothing: `holon types generate` and `holon dev` read both from its types, and its description from its doc comment.
+ * A function an app offers. It takes an object of named arguments and then its context, or its context alone, or
+ * nothing, and returns an object, text or nothing: both are read from its types, and its description from the doc
+ * comment above it.
  */
 // A function's parameters are checked where it is defined; here they only have to be a function's.
 export type AppFunction = (input: never, ctx: Context) => unknown;
-type Input<F> = F extends (...args: infer P) => unknown ? (P extends [] ? undefined : P[0]) : never;
+// What a caller sends a function, which is nothing when it takes its context alone.
+type Input<F> = F extends (...args: infer P) => unknown ? (P extends [] ? undefined : P[0] extends Context ? undefined : P[0]) : never;
+/** A check of a function's own: it is asked with a copy of the arguments, where the function takes any, and the context. */
+export type Check<F, R> = [Input<F>] extends [undefined] ? (ctx: Context) => Awaitable<R> : (input: Input<F>, ctx: Context) => Awaitable<R>;
 type Output<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
 
 /** What a function's declaration may add, whatever it does. */
@@ -38,10 +44,11 @@ export interface Declared<F extends AppFunction> {
   title?: string;
   /**
    * Whether this caller may use the function with this input, by what only the app knows, such as who owns a record.
-   * It is asked before `confirm` and the function, and only `true` allows. Who may reach the function at all, and with
-   * which scopes or from which apps, is set on the installation and changes without the code: it is not decided here.
+   * It is asked before `confirm` and the function, and only `true` allows; a caller it refuses is told only that the
+   * function is not allowed, unless it throws a ToolError, whose words are sent. Who may reach the function at all, and
+   * with which scopes or from which apps, is set on the installation and changes without the code: it is not decided here.
    */
-  authorize?: (input: Input<F>, ctx: Context) => Awaitable<boolean>;
+  authorize?: Check<F, boolean>;
   /** Show the app's page with the function's result in MCP Apps hosts, to the model, the page or both. */
   page?: boolean | { visibility: ("model" | "app")[] };
   /** What a model reads beside a structured result, made from a copy of it. Without it, the result as JSON. */
@@ -58,10 +65,10 @@ export interface Changing<F extends AppFunction> extends Declared<F> {
    * question about those arguments from that caller. An accept can be sent again until it expires, so a function that
    * must not repeat keeps its own record. Callers admitted without an identity are one caller.
    */
-  confirm?: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false;
+  confirm?: Check<F, string> | false;
 }
 /** A function that may remove or overwrite says whether it asks first. */
-export interface Destroying<F extends AppFunction> extends Changing<F> { confirm: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false }
+export interface Destroying<F extends AppFunction> extends Changing<F> { confirm: Check<F, string> | false }
 
 /**
  * A function with `authorize` or `confirm`. It runs only when the app is called: calling it from code would skip both,
@@ -138,7 +145,7 @@ export class ToolError extends Error {
   }
 }
 
-/** What `holon types generate` reads from a function: its doc comment, and its parameter and result types as JSON Schema. */
+/** What is read from a function: its doc comment, and its parameter and result types as JSON Schema. */
 export interface Signature {
   description: string;
   inputSchema?: Record<string, unknown>;
@@ -146,7 +153,7 @@ export interface Signature {
   /** The function returns text, which is sent as it is. One that returns neither text nor an object sends nothing. */
   text?: boolean;
 }
-/** The signatures of an app's functions, by name, as the generated `#holon-sh` holds them. */
+/** The signatures of an app's functions, by name. */
 export type Signatures = Readonly<Record<string, Signature>>;
 
 // The names every object has or JavaScript calls implicitly, which a generated client cannot offer as methods.
@@ -165,7 +172,7 @@ export interface AddOptions {
   confirmWithin?: number;
 }
 
-function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
+function register(signatures: Signatures, sealer: Sealer, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
   const unknown = plain(options) ? unknownKey(options, ["page", "request", "confirmWithin"]) : "options that are not a plain object";
   if (unknown) throw new TypeError(`addFunctions does not take ${unknown}`);
   const { confirmWithin = 600 } = options;
@@ -186,20 +193,22 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
     if (reserved.has(name)) throw new TypeError(`Function name ${name} is a name JavaScript gives or calls on every object; choose another`);
     if (typeof fn !== "function") throw new TypeError(`${name} must be a function`);
     const signature = signatures[name];
-    if (!signature) throw new TypeError(`${name} is not among the functions read from this app's source: list it where defineApp or addFunctions is called`);
+    if (!signature) throw new TypeError(`${name} is not among the functions read from this app's source: list it by name where defineApp or addFunctions is called`);
     const { effect, fn: run = fn, options: stated = {} as Options } = declared.get(fn) ?? {};
     if (stated.page && !options.page) throw new TypeError(`${name} shows the app's page, but the app defines none: give defineApp its page`);
     const output = signature.outputSchema && fromJsonSchema(signature.outputSchema as never, validator);
     if (stated.content && !output) throw new TypeError(`${name} returns ${signature.text ? "text, which is sent as it is" : "nothing"}: content is for a function that returns an object`);
 
+    // A function with no input takes its context alone, and so do its checks. Each check is given its own copy of the
+    // arguments: what one is asked about is what the function gets.
+    const given = (input: unknown, ctx: Context, copy = false) => (signature.inputSchema ? [copy ? structuredClone(input) : input, ctx] : [ctx]);
     const call = async (input: unknown, raw: ServerContext): Promise<unknown> => {
       try {
         const ctx = context(raw);
         if (stated.authorize) {
           let allowed: unknown = false;
           try {
-            // Each check is given its own copy of the arguments: what one is asked about is what the function gets.
-            allowed = await stated.authorize(structuredClone(input) as never, ctx);
+            allowed = await (stated.authorize as (...args: unknown[]) => unknown)(...given(input, ctx, true));
           } catch (error) {
             if (error instanceof ToolError) throw error;
             // A check that fails says no more than one that refuses, or its failing would tell which records exist.
@@ -211,12 +220,12 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
           // A connection from before 2026-07-28 is asked in the course of the call, and keeps no state between rounds.
           const legacy = !((server.server.getNegotiatedProtocolVersion() ?? "") >= "2026-07-28");
           if (legacy && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-          const settled = await confirmation.settle(name, input, await stated.confirm(structuredClone(input) as never, ctx), raw, { legacy, within: confirmWithin });
+          const settled = await confirmation.settle(name, input, await (stated.confirm as (...args: unknown[]) => Awaitable<string>)(...given(input, ctx, true)), raw, { legacy, within: confirmWithin });
           if (settled !== true) return settled;
         }
         // A caller who has left is not there to have asked for it.
         ctx.signal.throwIfAborted();
-        const value = await run(input as never, ctx);
+        const value = await (run as (...args: unknown[]) => unknown)(...given(input, ctx));
         if (!output) {
           // A function typed as returning nothing sends nothing, whatever a value typed any brought back.
           if (!signature.text || value === undefined) return { content: [] };
@@ -296,9 +305,38 @@ export type DefineApp = <const F extends Readonly<Record<string, AppFunction>>>(
 /** Registers functions on an McpServer made with the MCP SDK, each with `server.registerTool`. */
 export type AddFunctions = (server: McpServer, functions: Readonly<Record<string, AppFunction>>, options?: AddOptions) => void;
 
+// What reads a file's functions for it. Where an app is evaluated without the file system, as the CLI does to read its
+// contract, whoever evaluates it reads them and leaves them here, on the file's import.meta.
+interface Placed { url?: string; holon?: { signatures?: () => Signatures } }
+const files = new Map<string, { defineApp: DefineApp; addFunctions: AddFunctions }>();
+function placed(meta: ImportMeta, what: string) {
+  const { url, holon } = (meta ?? {}) as Placed;
+  if (typeof url !== "string" || !url.startsWith("file:")) throw new TypeError(`${what} takes import.meta first: the file its functions are written in, where their types are read`);
+  let bound = files.get(url);
+  if (!bound) files.set(url, (bound = bind(() => holon?.signatures?.() ?? derive(fileURLToPath(url)))));
+  return bound;
+}
+
 /**
- * Binds `defineApp` and `addFunctions` to the signatures read from an app's functions, or to where to find them when
- * the first is called. The generated `#holon-sh` calls this, and an app imports the two from there.
+ * Defines an app from functions. Each becomes one tool of an MCP server, registered with the MCP SDK's
+ * `server.registerTool`: its name is its name in the list, and its description and schemas are read from its doc
+ * comment and types in the file `import.meta` names, when the app starts.
+ *
+ * ```ts
+ * export default defineApp(import.meta, { name: "com.example/orders", version: "0.1.0", description: "Orders" }, { greet, remove });
+ * ```
+ */
+export function defineApp<const F extends Readonly<Record<string, AppFunction>>>(meta: ImportMeta, manifest: Manifest, functions: F, options?: AppOptions): DefinedApp<F> {
+  return placed(meta, "defineApp").defineApp(manifest, functions, options);
+}
+
+/** Registers functions on an McpServer made with the MCP SDK, each with `server.registerTool`, beside whatever else it has. */
+export function addFunctions(meta: ImportMeta, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options?: AddOptions): void {
+  placed(meta, "addFunctions").addFunctions(server, functions, options);
+}
+
+/**
+ * `defineApp` and `addFunctions` for signatures already in hand, without reading any: what the two above are made of.
  */
 export function bind(source: Signatures | (() => Signatures)): { defineApp: DefineApp; addFunctions: AddFunctions } {
   let read: Signatures | undefined;
@@ -306,7 +344,7 @@ export function bind(source: Signatures | (() => Signatures)): { defineApp: Defi
   // One key seals every question these functions ask, whichever server and request asks it.
   let sealing: Confirmations | undefined;
   const sealer: Sealer = () => (sealing ??= confirmations());
-  const add: AddFunctions = (server, functions, options) => addFunctions(signatures(), sealer, server, functions, options);
+  const add: AddFunctions = (server, functions, options) => register(signatures(), sealer, server, functions, options);
   const defineApp: DefineApp = (manifest, given, definition = {}) => {
     if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
     const unknown = plain(definition) ? unknownKey(definition, ["page", "confirmWithin", "extensions", "server", "handler", "setup"]) : "options that are not a plain object";

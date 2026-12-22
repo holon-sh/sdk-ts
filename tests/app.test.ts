@@ -236,8 +236,9 @@ test("a function is told who Holon admitted, and decides only what the app alone
   t.mock.method(console, "error", () => {});
   const { defineApp } = bind({ via: { description: "Names the caller.", text: true }, context: { description: "Returns its context.", text: true }, remove: { description: "Removes an order.", inputSchema: object(id), text: true }, peek: { description: "Looks at an order.", inputSchema: object(id), text: true } });
   const definition = defineApp(manifest, {
-    via: (_: Record<string, never>, { principal, caller, origin }: Context) => `${principal?.subject ?? "nobody"} via ${caller?.app ?? "nothing"} at ${origin}`,
-    context: (_: Record<string, never>, ctx: Context) => JSON.stringify([ctx, ctx.mcp.http?.authInfo?.token]),
+    // A function with no input takes its context alone.
+    via: ({ principal, caller, origin }: Context) => `${principal?.subject ?? "nobody"} via ${caller?.app ?? "nothing"} at ${origin}`,
+    context: (ctx: Context) => JSON.stringify([ctx, ctx.mcp.http?.authInfo?.token]),
     remove: destructive(({ id }: { id: string }) => `removed ${id}`, {
       authorize: ({ id }, { principal }) => principal !== null && id.startsWith(principal.subject),
       confirm: ({ id }) => (asked.push(id), `Remove order ${id}?`),
@@ -360,6 +361,19 @@ test("the MCP SDK's own tools keep working beside an app's functions", async t =
   // The app's own check sees its own state, and not the sealed question of a confirm.
   assert.equal(await client.functions.remove({}, { elicit: accept }), "removed");
   assert.deepEqual(verified, ["step-2"]);
+  // A test says what it expects a person to be asked, and fails when they are asked something else, or nothing.
+  const asking = bind({ remove: { description: "Removes.", inputSchema: object(id), text: true }, blank: { description: "Clears.", text: true }, quiet: { description: "Keeps.", inputSchema: object(id), text: true } });
+  const asks = await testApp(asking.defineApp(manifest, {
+    remove: destructive(({ id }: { id: string }) => `removed ${id}`, { confirm: ({ id }) => `Remove order ${id}?` }),
+    // A function that takes no input has checks that take none.
+    blank: destructive(({ principal }: Context) => `cleared for ${principal?.subject}`, { authorize: ({ principal }) => principal !== null, confirm: ({ principal }) => `Clear every order of ${principal?.subject}?` }),
+    quiet: write(({ id }: { id: string }) => `kept ${id}`),
+  }), { principal: { subject: "ada" } });
+  t.after(() => asks.close());
+  assert.equal(await asks.functions.remove({ id: "a1" }, { confirm: "Remove order a1?" }), "removed a1");
+  assert.equal(await asks.functions.blank({}, { confirm: "Clear every order of ada?" }), "cleared for ada");
+  await assert.rejects(asks.functions.remove({ id: "a1" }, { confirm: "Remove order a2?" }), /remove was expected to ask "Remove order a2\?", and asked "Remove order a1\?"/);
+  await assert.rejects(asks.functions.quiet({ id: "a1" }, { confirm: "Keep it?" }), /quiet was expected to ask "Keep it\?", and ran without asking/);
   // A middleware of the app's own that passes a copy of the request on does not lose a confirm's question.
   const copying = await testApp(defineApp(manifest, { remove: destructive(() => "removed", { confirm: () => "Remove it?" }) }, {
     setup: server => void server.server.use("tools/call", (request, ctx, next) => next(request, { ...ctx, mcpReq: { ...ctx.mcpReq } })),

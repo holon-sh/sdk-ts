@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { DefinedApp } from "./app.js";
+import type { Context, DefinedApp } from "./app.js";
 import type { Caller, IdentityClaims } from "./context.js";
 import { bindApps, type CallOptions, type RuntimeClient, type ToolCallOptions, type ToolResult } from "./runtime.js";
 import { handle, type App } from "./serve.js";
@@ -15,8 +15,20 @@ export interface TestOptions {
   caller?: Caller;
 }
 
+/** How a test answers a function that asks first. */
+export interface TestCallOptions extends ToolCallOptions {
+  /**
+   * The question the function is expected to ask, which is accepted when it is the one asked. A call that asks another
+   * question, or none, fails: so a test shows what a person would be asked, and that they are.
+   */
+  confirm?: string;
+}
+// A result as its caller reads it: JSON, in which a date is its text.
+type Sent<T> = T extends Date ? string : T extends readonly (infer E)[] ? Sent<E>[] : T extends object ? { [K in keyof T]: Sent<T[K]> } : T;
 type Call<F> = F extends (...args: infer P) => infer R
-  ? P extends [] ? (input?: Record<string, never>, options?: ToolCallOptions) => Promise<Awaited<R>> : (input: P[0], options?: ToolCallOptions) => Promise<Awaited<R>>
+  ? P extends [] ? (input?: Record<string, never>, options?: TestCallOptions) => Promise<Sent<Awaited<R>>>
+    : P[0] extends Context ? (input?: Record<string, never>, options?: TestCallOptions) => Promise<Sent<Awaited<R>>>
+    : (input: P[0], options?: TestCallOptions) => Promise<Sent<Awaited<R>>>
   : never;
 
 /** An app under test, called as a client calls it. */
@@ -64,8 +76,17 @@ export async function testApp<T = Record<string, never>>(app: DefinedApp<T> | Ap
     const structured = new Set(tools.filter(tool => tool.outputSchema).map(tool => tool.name));
     const calls: Record<string, unknown> = Object.create(null);
     for (const { name } of tools) {
-      calls[name] = async (input: Record<string, unknown> = {}, callOptions?: ToolCallOptions) => {
-        const result = await client.tools[name]!(input, callOptions);
+      calls[name] = async (input: Record<string, unknown> = {}, { confirm, ...callOptions }: TestCallOptions = {}) => {
+        let asked: string | undefined;
+        const elicit: ToolCallOptions["elicit"] = confirm === undefined ? callOptions.elicit : question => {
+          asked = (question as { message?: string }).message;
+          return asked === confirm ? { action: "accept", content: {} } : { action: "decline" };
+        };
+        const result = await client.tools[name]!(input, { ...callOptions, elicit }).catch((error: unknown) => {
+          if (confirm !== undefined && asked !== confirm) throw new Error(`${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "ran into this before asking anything" : `asked ${JSON.stringify(asked)}`}`, { cause: error });
+          throw error;
+        });
+        if (confirm !== undefined && asked === undefined) throw new Error(`${name} was expected to ask ${JSON.stringify(confirm)}, and ran without asking`);
         if (structured.has(name)) return result;
         const { content } = result as ToolResult<unknown> & { content: { type: string; text?: string }[] };
         return content.length ? content.map(part => part.text).join("\n") : undefined;
