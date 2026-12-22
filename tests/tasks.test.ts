@@ -83,6 +83,7 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
     const request = new Request(input, init);
     if (request.url.endsWith(file.path)) return new Response(label);
     if (request.headers.get("mcp-method") === "tools/call") tenantHeaders.push(request.headers.get("mcp-param-tenant"));
+    if (request.headers.get("mcp-method") === "tools/list" && !request.headers.has("x-workspace")) return new Response(null, { status: 403 });
     const body = request.method === "POST" ? await request.clone().json() as { method?: string; params?: { inputResponses?: unknown; _meta?: Record<string, ClientCapabilities> } } : undefined;
     if (body?.method && body.method !== "server/discover") {
       const declared = body.params?._meta?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS] ? "declared" : "undeclared";
@@ -104,16 +105,21 @@ for (const row of rows) {
   });
 }
 
-test("a task and a call send the x-mcp-header arguments their contract declares, or the server's own when the contract is stale", async t => {
+test("a task and a call send the x-mcp-header arguments their contract declares, or the server's own when the contract is stale or missing", async t => {
   const { app, tenantHeaders } = packer(t, {
     tools: [
       { name: "route", inputSchema: { type: "object", properties: { tenant: { type: "string", "x-mcp-header": "Tenant" } }, required: ["tenant"] } },
       { name: "ping", inputSchema: { type: "object", properties: { tenant: { type: "string" } }, required: ["tenant"] } },
     ],
   });
-  const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } });
+  const options = { headers: { "x-workspace": "a" } };
+  const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } }, options);
   assert.equal(started.resultType, "task");
-  const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } });
+  const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } }, options);
   assert.equal(result.resultType, "complete");
   assert.deepEqual(tenantHeaders, ["acme", null, "gamma"]);
+
+  const untyped = packer(t);
+  await untyped.app.startTask({ name: "route", arguments: { tenant: "beta" } }, options);
+  assert.equal(untyped.tenantHeaders.at(-1), "beta");
 });

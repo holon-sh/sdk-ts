@@ -14,12 +14,15 @@ export interface Connection {
   authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
+  /** Call a tool that may answer with a task or an upload request, or read a task. */
+  tasks(): TasksClientExtension;
   close(): Promise<void>;
 }
 
 export interface ConnectOptions {
   extensions?: ClientExtension[];
   discover?: boolean;
+  tasks?: boolean;
 }
 
 interface Shared {
@@ -72,7 +75,9 @@ class Transport extends StreamableHTTPClientTransport {
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
 function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
-  const extensions: ClientExtension[] = [filesExtension, ...(options?.extensions ?? [])];
+  let setup!: Parameters<ClientExtension["setup"]>[0];
+  const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
+  const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
     { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
@@ -100,6 +105,11 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     resolved,
     ready,
     capabilities,
+    tasks: () => {
+      const tasks = new TasksClientExtension();
+      tasks.setup({ ...setup, acceptResultType: () => {} });
+      return tasks;
+    },
     close: async () => {
       await transport.terminateSession().catch(() => {});
       await transport.close();
@@ -119,11 +129,10 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
     const scoped = resolved.scoped === true;
-    const connectOpts = mode?.tasks ? { extensions: [new TasksClientExtension()] } : undefined;
     const slot = mode?.tasks ? "tasks" : "default";
     const active = scoped
-      ? connect(identity, resolved, undefined, connectOpts)
-      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, connectOpts));
+      ? connect(identity, resolved, undefined, mode)
+      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, mode));
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
