@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Tool } from "./app.js";
+import type { DefinedApp } from "./app.js";
 import type { Caller, IdentityClaims } from "./context.js";
 import { bindApps, type CallOptions, type RuntimeClient, type ToolCallOptions, type ToolResult } from "./runtime.js";
 import { handle, type App } from "./serve.js";
@@ -15,14 +15,14 @@ export interface TestOptions {
   caller?: Caller;
 }
 
-type Call<D> = D extends Tool<infer I, infer O>
-  ? undefined extends I ? (input?: Record<string, never>, options?: ToolCallOptions) => Promise<O> : (input: I, options?: ToolCallOptions) => Promise<O>
+type Call<F> = F extends (...args: infer P) => infer R
+  ? P extends [] ? (input?: Record<string, never>, options?: ToolCallOptions) => Promise<Awaited<R>> : (input: P[0], options?: ToolCallOptions) => Promise<Awaited<R>>
   : never;
 
 /** An app under test, called as a client calls it. */
 export interface TestApp<T> {
-  /** The app's tools, typed by their definitions. Each resolves to the tool's result, and rejects with ToolCallError when the tool failed or asked a question the call did not answer. */
-  readonly tools: { readonly [K in keyof T]: Call<T[K]> };
+  /** The app's functions, typed as they are written. Each resolves to the function's result, and rejects with ToolCallError when it failed or asked a question the call did not answer. */
+  readonly functions: { readonly [K in keyof T]: Call<T[K]> };
   /** The complete MCP result of a call, error results included. */
   readonly callTool: RuntimeClient["callTool"];
   /** Reads a JSON resource by its URI. */
@@ -39,11 +39,11 @@ export interface TestApp<T> {
  *
  * ```ts
  * const app = await testApp((await import("./server.ts")).default, { principal: { subject: "ada" } });
- * assert.deepEqual(await app.tools.greet({ name: "Ada" }), { result: "Hello, Ada!" });
+ * assert.deepEqual(await app.functions.greet({ name: "Ada" }), { result: "Hello, Ada!" });
  * ```
  */
-export async function testApp<T = Record<string, never>>(app: App["default"] & { readonly tools?: T; readonly frontend?: URL }, options: TestOptions = {}): Promise<TestApp<T>> {
-  const http = createServer({ maxHeaderSize: 65536 }, handle({ default: app, frontend: app.frontend }, { platform: true }));
+export async function testApp<T = Record<string, never>>(app: DefinedApp<T> | App["default"], options: TestOptions = {}): Promise<TestApp<T>> {
+  const http = createServer({ maxHeaderSize: 65536 }, handle({ default: app, frontend: (app as DefinedApp<T>).frontend }, { platform: true }));
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
   const endpoint = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
@@ -68,11 +68,11 @@ export async function testApp<T = Record<string, never>>(app: App["default"] & {
         const result = await client.tools[name]!(input, callOptions);
         if (structured.has(name)) return result;
         const { content } = result as ToolResult<unknown> & { content: { type: string; text?: string }[] };
-        return content.every(part => part.type === "text") ? content.map(part => part.text).join("\n") : content;
+        return content.length ? content.map(part => part.text).join("\n") : undefined;
       };
     }
     const tested: TestApp<T> = {
-      tools: Object.freeze(calls) as TestApp<T>["tools"],
+      functions: Object.freeze(calls) as TestApp<T>["functions"],
       callTool: client.callTool,
       read: async (uri: string, callOptions?: CallOptions) => {
         const reader = bindApps(identity, { app: { tools, resources: [{ name: uri }] } }, { app: binding }).app;

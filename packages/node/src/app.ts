@@ -1,25 +1,22 @@
-import { createMcpHandler, createRequestStateCodec, inputRequired, inputResponse, isInputRequiredResult, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, Icon, InputRequiredResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ScopeChallengeHandler, ServerContext, ServerExtension, StandardSchemaWithJSON, ToolAnnotations, ToolStructuredContent } from "@modelcontextprotocol/server";
+import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, Icon, InputRequiredResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ScopeChallengeHandler, ServerContext, ServerExtension, ToolAnnotations } from "@modelcontextprotocol/server";
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type Caller, type Principal } from "./context.js";
 import { createPage, type Page } from "./page.js";
 import { trace } from "./telemetry.js";
 
 type Awaitable<T> = T | Promise<T>;
-type Schema = StandardSchemaWithJSON;
-type Parsed<S> = S extends Schema ? StandardSchemaWithJSON.InferOutput<S> : undefined;
-type Sent<S> = S extends Schema ? StandardSchemaWithJSON.InferInput<S> : undefined;
-type Returned<O> = O extends Schema ? ToolStructuredContent<O> : string | ContentBlock[];
 
 /** An app's identity: what its MCP server reports of itself. A server.json has these members too. */
 export interface Manifest { name: string; version: string; title?: string; description?: string; websiteUrl?: string; icons?: Icon[] }
 
 /**
- * What a tool receives besides its input. `principal` is who the call acts for, a person or a service, and `caller`
- * the app that made it, as Holon admitted them; `origin` is the address the app was reached at. `mcp` is the MCP SDK's
- * own context, for what this one leaves out.
+ * What a function receives after its input. `principal` is who the call acts for, a person or a service, and `caller`
+ * the app that made it, as Holon admitted them: who may call is the installation's decision, so either may be null.
+ * `origin` is the address the app was reached at, and `mcp` the MCP SDK's own context, for what this one leaves out.
  */
-export interface ToolContext<SignedIn extends boolean = false> {
-  readonly principal: SignedIn extends true ? Principal : Principal | null;
+export interface Context {
+  readonly principal: Principal | null;
   readonly caller: Caller | null;
   readonly origin: string | null;
   /** Aborted when the caller cancels or leaves. */
@@ -27,121 +24,79 @@ export interface ToolContext<SignedIn extends boolean = false> {
   readonly mcp: ServerContext;
 }
 
-type Question<I extends Schema | undefined, SignedIn extends boolean> = (input: Parsed<I>, ctx: ToolContext<SignedIn>) => Awaitable<string>;
+/**
+ * A function an app offers. Its first parameter is an object of named arguments and its result an object, text or
+ * nothing: `holon types generate` and `holon dev` read both from its types, and its description from its doc comment.
+ */
+// A function's parameters are checked where it is defined; here they only have to be a function's.
+export type AppFunction = (input: never, ctx: Context) => unknown;
+type Input<F> = F extends (...args: infer P) => unknown ? (P extends [] ? undefined : P[0]) : never;
+type Output<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
 
-/** What every tool states, whatever it does. */
-export interface ToolDefinition<I extends Schema | undefined, O extends Schema | undefined, SignedIn extends boolean> {
-  /** What the tool does, for the model that chooses it. */
-  description: string;
+/** What a function's declaration may add, whatever it does. */
+export interface Declared<F extends AppFunction> {
   title?: string;
-  /** The tool's arguments. Without it, the tool takes none. */
-  input?: I;
-  /** The tool's structured result. Without it, `run` returns text or content blocks. */
-  output?: O;
-  /** Whether the tool reaches systems outside the app, such as the web. */
-  openWorld?: boolean;
-  /** Refuse callers who are not signed in, so `ctx.principal` is never null. */
-  signedIn?: SignedIn;
-  /** Whether this caller may use the tool with this input. It is asked before `confirm` and `run`. */
-  authorize?: (input: Parsed<I>, ctx: ToolContext<SignedIn>) => Awaitable<boolean>;
-  /** Show the app's page with the tool's result in MCP Apps hosts, to the model, the page or both. */
+  /**
+   * Whether this caller may use the function with this input, by what only the app knows, such as who owns a record.
+   * It is asked before `confirm` and the function. Who may reach the function at all is set on the installation.
+   */
+  authorize?: (input: Input<F>, ctx: Context) => Awaitable<boolean>;
+  /** Show the app's page with the function's result in MCP Apps hosts, to the model, the page or both. */
   page?: boolean | { visibility: ("model" | "app")[] };
   /** What a model reads beside a structured result. Without it, the result as JSON. */
-  content?: (output: NoInfer<Returned<O>>) => string | ContentBlock[];
+  content?: (output: Output<F>) => string | ContentBlock[];
   /** The rest of what `registerTool` takes, as the MCP SDK defines it. */
   mcp?: { icons?: Icon[]; scopeChallenge?: ScopeChallengeHandler; _meta?: Record<string, unknown> };
-  /** Returns the tool's result, or the MCP SDK's `inputRequired(...)` to ask its caller for more. */
-  run: (input: Parsed<I>, ctx: ToolContext<SignedIn>) => Awaitable<Returned<O> | InputRequiredResult>;
 }
-/** What a tool that changes something may add. */
-export interface Changing<I extends Schema | undefined, SignedIn extends boolean> {
+/** What a function that changes something may add. */
+export interface Changing<F extends AppFunction> extends Declared<F> {
   /** Calling it again with the same input changes nothing more. */
   idempotent?: boolean;
   /**
-   * Ask the caller before running, with the question this returns. `run` is called only for an accept of that question
-   * about those arguments from that caller. An accept can be sent again until it expires, so a tool that must not
-   * repeat keeps its own record.
+   * Ask the caller before running, with the question this returns. The function is called only for an accept of that
+   * question about those arguments from that caller. An accept can be sent again until it expires, so a function that
+   * must not repeat keeps its own record.
    */
-  confirm?: Question<I, SignedIn> | false;
+  confirm?: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false;
 }
-/** A tool that may remove or overwrite says whether it asks first. */
-export interface Destroying<I extends Schema | undefined, SignedIn extends boolean> extends Changing<I, SignedIn> { confirm: Question<I, SignedIn> | false }
+/** A function that may remove or overwrite says whether it asks first. */
+export interface Destroying<F extends AppFunction> extends Changing<F> { confirm: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false }
 
-declare const types: unique symbol;
-/** A defined tool, typed by the arguments its callers send and the result they receive. */
-export interface Tool<in I = never, out O = unknown> { readonly [types]?: (input: I) => O }
+type Options = Changing<AppFunction>;
+const declared = new WeakMap<AppFunction, { effect: "read" | "write" | "destructive"; options: Options }>();
+const allowed = ["title", "authorize", "page", "content", "mcp"];
 
-type Define<Kind extends "read" | "write" | "destructive"> = <I extends Schema | undefined = undefined, O extends Schema | undefined = undefined, const SignedIn extends boolean = false>(
-  definition: ToolDefinition<I, O, SignedIn> & (Kind extends "read" ? unknown : Kind extends "write" ? Changing<I, SignedIn> : Destroying<I, SignedIn>),
-) => Tool<Sent<I>, Returned<O>>;
-
-type Loose = ToolDefinition<Schema | undefined, Schema | undefined, boolean> & Changing<Schema | undefined, boolean>;
-interface Defined { definition: Loose; annotations: ToolAnnotations }
-// A tool's definition stays here, so the only way to run it is to call it as its clients do.
-const defined = new WeakMap<Tool, Defined>();
-
-const stated = ["description", "title", "input", "output", "openWorld", "signedIn", "authorize", "page", "content", "mcp", "run"];
-const target = "draft-2020-12";
-
-function define(effect: "read" | "write" | "destructive") {
-  return (definition: Loose): Tool => {
-    const allowed = effect === "read" ? stated : [...stated, "idempotent", "confirm"];
-    const unknown = Object.keys(definition).find(key => !allowed.includes(key));
-    if (unknown) throw new TypeError(`A ${effect} tool does not take ${unknown}`);
-    if (typeof definition.description !== "string" || !definition.description.trim()) throw new TypeError("A tool needs a description");
-    if (typeof definition.run !== "function") throw new TypeError("A tool needs run");
-    if (effect === "destructive" && definition.confirm !== false && typeof definition.confirm !== "function") throw new TypeError("A destructive tool says whether it asks first: give confirm a question, or false");
-    if (definition.mcp?._meta && "ui" in definition.mcp._meta) throw new TypeError("page names a tool's view: leave ui out of _meta");
-    // A schema that cannot be listed fails here, and not in every later tools/list.
-    listed(definition.input, "input");
-    listed(definition.output, "output");
-    const tool: Tool = Object.freeze({});
-    defined.set(tool, {
-      definition: Object.freeze({ ...definition }),
-      annotations: {
-        readOnlyHint: effect === "read",
-        ...(effect !== "read" && { destructiveHint: effect === "destructive" }),
-        ...(definition.idempotent !== undefined && { idempotentHint: definition.idempotent }),
-        ...(definition.openWorld !== undefined && { openWorldHint: definition.openWorld }),
-      },
-    });
-    return tool;
-  };
-}
-
-function listed(schema: Schema | undefined, side: "input" | "output") {
-  let json: Record<string, unknown> | undefined;
-  try {
-    json = schema?.["~standard"].jsonSchema?.[side]({ target });
-  } catch (error) {
-    throw new TypeError(`A tool's ${side} must be a schema JSON Schema can state: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (json && json.type !== undefined && json.type !== "object") throw new TypeError(`A tool's ${side} describes an object, not ${JSON.stringify(json.type)}`);
+function declare<F extends AppFunction>(effect: "read" | "write" | "destructive", fn: F, options: Options = {}): F {
+  if (typeof fn !== "function") throw new TypeError(`${effect} takes the function it declares`);
+  const unknown = Object.keys(options).find(key => !(effect === "read" ? allowed : [...allowed, "idempotent", "confirm"]).includes(key));
+  if (unknown) throw new TypeError(`A ${effect} function does not take ${unknown}`);
+  if (effect === "destructive" && options.confirm !== false && typeof options.confirm !== "function") throw new TypeError("A destructive function says whether it asks first: give confirm a question, or false");
+  if (options.mcp?._meta && "ui" in options.mcp._meta) throw new TypeError("page names a function's view: leave ui out of _meta");
+  // The function is still one: calling it runs it. What it declares is kept beside it.
+  const made = ((input: never, ctx: Context) => fn(input, ctx)) as F;
+  declared.set(made, { effect, options: Object.freeze({ ...options }) });
+  return made;
 }
 
 /**
- * Defines a tool by what it does to the world outside its result: `tool.read` changes nothing, `tool.write` adds or
- * updates, and `tool.destructive` may remove or overwrite. The effect becomes the tool's MCP annotations.
+ * Declares that a function changes nothing outside its result. A function declared by none of `read`, `write` and
+ * `destructive` says nothing, and its callers assume the most: that it may change or remove anything.
  *
  * ```ts
- * const greet = tool.read({
- *   description: "Greet someone by name.",
- *   input: z.strictObject({ name: z.string().describe("Who to greet.") }),
- *   output: z.strictObject({ result: z.string() }),
- *   run: ({ name }) => ({ result: `Hello, ${name}!` }),
- * });
+ * /** Greet someone by name. *\/
+ * const greet = read(({ name }: { name: string }) => ({ result: `Hello, ${name}!` }));
  * ```
  */
-export const tool: { readonly read: Define<"read">; readonly write: Define<"write">; readonly destructive: Define<"destructive"> } = Object.freeze({
-  read: define("read") as Define<"read">,
-  write: define("write") as Define<"write">,
-  destructive: define("destructive") as Define<"destructive">,
-});
+export function read<F extends AppFunction>(fn: F, options?: Declared<F>): F { return declare("read", fn, options as Options); }
+/** Declares that a function adds or updates, and removes nothing. */
+export function write<F extends AppFunction>(fn: F, options?: Changing<F>): F { return declare("write", fn, options as Options); }
+/** Declares that a function may remove or overwrite. */
+export function destructive<F extends AppFunction>(fn: F, options: Destroying<F>): F { return declare("destructive", fn, options as Options); }
 
 /**
- * A failure the caller should read: its message becomes the tool's error result, and `data` its structured content.
- * Anything else a tool throws is the app's own fault, so the caller is told only that it failed, with a reference to
- * find the cause in the app's logs.
+ * A failure the caller should read: its message becomes the function's error result, and `data` its structured content.
+ * Anything else a function throws is the app's own fault, so the caller is told only that it failed, with a reference
+ * to find the cause in the app's logs.
  */
 export class ToolError extends Error {
   readonly data?: Record<string, unknown>;
@@ -152,78 +107,58 @@ export class ToolError extends Error {
   }
 }
 
-/** A JSON resource: one value, which its readers are typed and checked by. */
-export interface ResourceDefinition<O extends Schema, SignedIn extends boolean> {
-  /** The resource's name, as hosts list it. Without it, its URI. */
-  name?: string;
-  description?: string;
-  output: O;
-  /** Refuse readers who are not signed in, so `ctx.principal` is never null. */
-  signedIn?: SignedIn;
-  read: (ctx: ToolContext<SignedIn>) => Awaitable<ToolStructuredContent<O>>;
-}
-/** A defined resource. */
-export interface Resource<out O = unknown> { readonly [types]?: () => O }
-const resources = new WeakMap<Resource, ResourceDefinition<Schema, boolean>>();
-
-/** Defines a resource that holds one JSON value. */
-export function resource<O extends Schema, const SignedIn extends boolean = false>(definition: ResourceDefinition<O, SignedIn>): Resource<StandardSchemaWithJSON.InferOutput<O>> {
-  if (typeof definition.read !== "function") throw new TypeError("A resource needs read");
-  listed(definition.output, "output");
-  const made: Resource = Object.freeze({});
-  resources.set(made, Object.freeze({ ...definition }) as unknown as ResourceDefinition<Schema, boolean>);
-  return made;
-}
+/** What `holon types generate` reads from a function: its doc comment, and its parameter and result types as JSON Schema. */
+export interface Signature { description: string; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }
+/** The signatures of an app's functions, by name, as the generated `#holon-sh` holds them. */
+export type Signatures = Readonly<Record<string, Signature>>;
 
 // The names JavaScript calls implicitly, which a generated client cannot offer as methods.
 const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
 // https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
 const named = /^[A-Za-z0-9_.-]{1,128}$/;
+// @cfworker/json-schema needs no eval, which contract evaluation and an MCP Apps host's CSP both forbid.
+const validator = new CfWorkerJsonSchemaValidator();
 
 export interface AddOptions {
-  /** The app's page, for the tools that show it. */
+  /** The app's page, for the functions that show it. */
   page?: Page;
   /** The request the server was created for, as `createMcpHandler` gives it to a factory. */
   request?: McpRequestContext;
-  /** How long a caller has to answer a tool's `confirm`, in seconds: ten minutes unless given. */
+  /** How long a caller has to answer a function's `confirm`, in seconds: ten minutes unless given. */
   confirmWithin?: number;
 }
 
-/**
- * Registers tools on an McpServer, each with `server.registerTool`. `defineApp` does this for an app's tools; call it
- * yourself to add tools defined here to a server you create with the MCP SDK. Pass the same `tools` object each time,
- * as a factory does: the questions its tools ask are sealed for it.
- */
-export function addTools(server: McpServer, tools: Readonly<Record<string, Tool>>, options: AddOptions = {}): void {
+function addFunctions(signatures: Signatures, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
   const { confirmWithin } = options;
   if (confirmWithin !== undefined && !(Number.isInteger(confirmWithin) && confirmWithin > 0)) throw new TypeError("confirmWithin is a whole number of seconds, at least 1");
-  const confirmation = confirmations(tools, confirmWithin);
-  for (const [name, made] of Object.entries(tools)) {
-    const found = defined.get(made);
-    if (!named.test(name)) throw new TypeError(`Tool name ${JSON.stringify(name)} must be 1 to 128 of the characters A-Z, a-z, 0-9, _, - and .`);
-    if (reserved.has(name)) throw new TypeError(`Tool name ${name} is a name JavaScript calls on every object; choose another`);
-    if (!found) throw new TypeError(`Tool ${name} must be defined with tool.read, tool.write or tool.destructive`);
-    const { definition, annotations } = found;
-    if (definition.page && !options.page) throw new TypeError(`Tool ${name} shows the app's page, but the app defines none: give defineApp its page`);
+  const confirmation = confirmations(functions, confirmWithin);
+  for (const [name, fn] of Object.entries(functions)) {
+    if (!named.test(name)) throw new TypeError(`Function name ${JSON.stringify(name)} must be 1 to 128 of the characters A-Z, a-z, 0-9, _, - and .`);
+    if (reserved.has(name)) throw new TypeError(`Function name ${name} is a name JavaScript calls on every object; choose another`);
+    if (typeof fn !== "function") throw new TypeError(`${name} must be a function`);
+    const signature = signatures[name];
+    if (!signature) throw new TypeError(`${name} has no generated signature yet: run holon types generate, or holon dev, which keeps them current`);
+    const { effect, options: stated = {} as Options } = declared.get(fn) ?? {};
+    if (stated.page && !options.page) throw new TypeError(`${name} shows the app's page, but the app defines none: give defineApp its page`);
+    const output = signature.outputSchema && fromJsonSchema(signature.outputSchema as never, validator);
 
-    const call = async (given: Given | undefined, raw: ServerContext): Promise<unknown> => {
-      if (given && "thrown" in given) return crashed(name, given.thrown);
+    const call = async (input: unknown, raw: ServerContext): Promise<unknown> => {
       const ctx = context(raw);
-      if (definition.signedIn && !ctx.principal) return failure(`Sign in to use ${name}.`);
       try {
-        if (definition.authorize && !(await definition.authorize(given?.input as never, ctx))) return failure(`${name} is not allowed for this caller.`);
-        if (definition.confirm) {
+        if (stated.authorize && !(await stated.authorize(input as never, ctx))) return failure(`${name} is not allowed for this caller.`);
+        if (stated.confirm) {
           if (options.request?.era === "legacy") return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-          const settled = await confirmation.settle(name, given?.sent, await definition.confirm(given?.input as never, ctx), raw);
+          const settled = await confirmation.settle(name, input, await stated.confirm(input as never, ctx), raw);
           if (settled !== true) return settled;
         }
-        const value = await definition.run(given?.input as never, ctx);
-        if (isInputRequiredResult(value)) return value;
-        if (!definition.output) return { content: blocks(value as string | ContentBlock[]) };
-        // The value sent is the one the schema parsed, so a member the output does not declare is never sent.
-        const checked = await definition.output["~standard"].validate(value);
-        if (checked.issues) throw new Error(`${name} returned a value its output does not describe: ${checked.issues.map(issue => `${issue.path?.map(part => (typeof part === "object" ? part.key : part)).join(".") ?? ""}: ${issue.message}`).join("; ")}`);
-        return { structuredContent: checked.value, ...(definition.content && { content: blocks(definition.content(checked.value as never)) }) };
+        const value = await fn(input as never, ctx);
+        if (!output) {
+          if (value !== undefined && typeof value !== "string") throw new Error(`${name} returned a value its signature does not describe: it returns text or nothing`);
+          return { content: value === undefined ? [] : blocks(value) };
+        }
+        const checked = await output["~standard"].validate(value);
+        if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
+        return { structuredContent: value, ...(stated.content && { content: blocks(stated.content(value as never)) }) };
       } catch (error) {
         // The two errors the MCP SDK answers itself, with what a client acts on.
         if (error instanceof ProtocolError && (error.code === ProtocolErrorCode.UrlElicitationRequired || error.code === ProtocolErrorCode.MissingRequiredClientCapability)) throw error;
@@ -234,57 +169,35 @@ export function addTools(server: McpServer, tools: Readonly<Record<string, Tool>
         return crashed(name, error);
       }
     };
-    const view = definition.page && options.page && { ui: { ...options.page.meta.ui, ...(typeof definition.page === "object" && { visibility: definition.page.visibility }) } };
-    const config = {
-      ...(definition.title && { title: definition.title }),
-      description: definition.description,
-      ...(definition.output && { outputSchema: definition.output }),
-      annotations,
-      ...(definition.mcp?.icons && { icons: definition.mcp.icons }),
-      ...(definition.mcp?.scopeChallenge && { scopeChallenge: definition.mcp.scopeChallenge }),
-      ...((definition.mcp?._meta || view) && { _meta: { ...definition.mcp?._meta, ...view } }),
+    const annotations: ToolAnnotations | undefined = effect && {
+      readOnlyHint: effect === "read",
+      ...(effect !== "read" && { destructiveHint: effect === "destructive" }),
+      ...(stated.idempotent !== undefined && { idempotentHint: stated.idempotent }),
     };
-    // registerTool's types tie a callback to its schemas; these were checked where the tool was defined.
+    const view = stated.page && options.page && { ui: { ...options.page.meta.ui, ...(typeof stated.page === "object" && { visibility: stated.page.visibility }) } };
+    const config = {
+      ...(stated.title && { title: stated.title }),
+      description: signature.description,
+      ...(output && { outputSchema: output }),
+      ...(annotations && { annotations }),
+      ...(stated.mcp?.icons && { icons: stated.mcp.icons }),
+      ...(stated.mcp?.scopeChallenge && { scopeChallenge: stated.mcp.scopeChallenge }),
+      ...((stated.mcp?._meta || view) && { _meta: { ...stated.mcp?._meta, ...view } }),
+    };
+    // registerTool's types tie a callback to its schemas; these were read from the function's own types.
     const registerTool = server.registerTool.bind(server) as (name: string, config: object, callback: (...args: never[]) => unknown) => unknown;
-    if (definition.input) registerTool(name, { ...config, inputSchema: received(definition.input) }, (given: Given, raw: ServerContext) => call(given, raw));
+    if (signature.inputSchema) registerTool(name, { ...config, inputSchema: fromJsonSchema(signature.inputSchema as never, validator) }, (input: unknown, raw: ServerContext) => call(input, raw));
     else registerTool(name, config, (raw: ServerContext) => call(undefined, raw));
   }
 }
 
-/** Registers resources on an McpServer, each with `server.registerResource`, by URI. */
-export function addResources(server: McpServer, byUri: Readonly<Record<string, Resource>>): void {
-  const mimeType = "application/json";
-  for (const [uri, made] of Object.entries(byUri)) {
-    const definition = resources.get(made);
-    if (!URL.canParse(uri)) throw new TypeError(`Resource ${JSON.stringify(uri)} must be named by its URI`);
-    if (!definition) throw new TypeError(`Resource ${uri} must be defined with resource()`);
-    const outputSchema = definition.output["~standard"].jsonSchema.output({ target });
-    server.registerResource(definition.name ?? uri, uri, { ...(definition.description && { description: definition.description }), mimeType, _meta: { "sh.holon/outputSchema": outputSchema } }, async (url, raw) => {
-      const ctx = context(raw);
-      if (definition.signedIn && !ctx.principal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, `Sign in to read ${uri}.`);
-      try {
-        const checked = await definition.output["~standard"].validate(await definition.read(ctx));
-        if (checked.issues) throw new Error(`${uri} read a value its output does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
-        return { contents: [{ uri: url.href, mimeType, text: JSON.stringify(checked.value) }] };
-      } catch (error) {
-        if (error instanceof ToolError) throw new ProtocolError(ProtocolErrorCode.InternalError, error.message);
-        throw new ProtocolError(ProtocolErrorCode.InternalError, crashed(uri, error).content[0].text);
-      }
-    });
-  }
-}
-
-export interface AppDefinition<T extends Readonly<Record<string, Tool>>> {
-  /** The app's tools, by name. */
-  tools: T;
-  /** The app's JSON resources, by URI. */
-  resources?: Readonly<Record<string, Resource>>;
+export interface AppOptions {
   /**
    * The directory `holon-ui/vite` builds the app's page into: `new URL("./dist/", import.meta.url)`. With `dist`, `ui`
    * is the view's `_meta.ui`, such as its `csp`.
    */
   page?: URL | { dist: URL; ui?: Parameters<typeof createPage>[1] };
-  /** How long a caller has to answer a tool's `confirm`, in seconds: ten minutes unless given. */
+  /** How long a caller has to answer a function's `confirm`, in seconds: ten minutes unless given. */
   confirmWithin?: number;
   /** MCP extensions, such as `createEvents()`. */
   extensions?: readonly ServerExtension[];
@@ -293,92 +206,74 @@ export interface AppDefinition<T extends Readonly<Record<string, Tool>>> {
   /** What `createMcpHandler(factory, options)` takes. */
   handler?: CreateMcpHandlerOptions;
   /**
-   * Whatever else the MCP SDK does: called with each McpServer the app creates, after its tools are registered, and
-   * once as the app is defined. What it registers, it registers before it returns.
+   * Whatever else the MCP SDK does: called with each McpServer the app creates, after its functions are registered,
+   * and once as the app is defined. What it registers, it registers before it returns.
    */
   setup?: (server: McpServer, extra: { request?: McpRequestContext; page?: Page }) => void;
 }
 
+declare const types: unique symbol;
 /** An app: the handler `createMcpHandler` returns, which `holon dev`, `holon-serve` and `holon types` take as a module's default export. */
-export type DefinedApp<T extends Readonly<Record<string, Tool>> = Readonly<Record<string, Tool>>> = McpHttpHandler & {
-  readonly tools: T;
+export type DefinedApp<F = Record<string, AppFunction>> = McpHttpHandler & {
+  readonly [types]?: F;
   /** The directory of the page's files, when the app has a page. */
   readonly frontend?: URL;
   /** A new McpServer with everything the app defines, as the factory `createMcpHandler` takes. */
   createServer(request?: McpRequestContext): McpServer;
 };
+/** Defines an app from its functions, by name. The result is the module's default export. */
+export type DefineApp = <const F extends Readonly<Record<string, AppFunction>>>(manifest: Manifest, functions: F, options?: AppOptions) => DefinedApp<F>;
+/** Registers functions on an McpServer made with the MCP SDK, each with `server.registerTool`. Pass the same object each time, as a factory does. */
+export type AddFunctions = (server: McpServer, functions: Readonly<Record<string, AppFunction>>, options?: AddOptions) => void;
 
 /**
- * Defines an app from its tools. The result is an MCP handler, as `createMcpHandler` returns, so it is the module's
- * default export:
- *
- * ```ts
- * export default defineApp({ name: "com.example/orders", version: "0.1.0", description: "The orders app" }, { tools: { greet } });
- * ```
+ * Binds `defineApp` and `addFunctions` to the signatures `holon types generate` read from an app's functions. The
+ * generated `#holon-sh` calls this, and an app imports the two from there.
  */
-export function defineApp<const T extends Readonly<Record<string, Tool>>>(manifest: Manifest, definition: AppDefinition<T>): DefinedApp<T> {
-  if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
-  const tools = Object.freeze({ ...definition.tools });
-  const paged = definition.page instanceof URL ? { dist: definition.page } : definition.page;
-  if (paged && !(paged.dist instanceof URL && paged.dist.protocol === "file:")) throw new TypeError("page is the directory the page is built into, as a file URL: new URL(\"./dist/\", import.meta.url)");
-  const dist = paged && new URL(paged.dist.href.replace(/\/?$/, "/"));
-  const page = dist && createPage(new URL("mcp/index.html", dist), paged.ui);
-  const { name, version, title, description, websiteUrl, icons } = manifest;
-  const info = { name, version, ...(title && { title }), ...(description && { description }), ...(websiteUrl && { websiteUrl }), ...(icons && { icons }) };
-  const theirs = definition.server?.requestState?.verify;
-  const options: McpServerOptions = {
-    ...definition.server,
-    extensions: [...(page ? [page] : []), ...(definition.extensions ?? [])],
-    // A confirm's sealed question is checked where it is answered, so the app's own check sees only its own state.
-    ...(theirs && { requestState: { verify: (state, ctx) => (state.startsWith(SEAL) ? undefined : theirs(state, ctx)) } }),
+export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctions: AddFunctions } {
+  const add: AddFunctions = (server, functions, options) => addFunctions(signatures, server, functions, options);
+  const defineApp: DefineApp = (manifest, given, definition = {}) => {
+    if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
+    const functions = Object.freeze({ ...given });
+    const paged = definition.page instanceof URL ? { dist: definition.page } : definition.page;
+    if (paged && !(paged.dist instanceof URL && paged.dist.protocol === "file:")) throw new TypeError("page is the directory the page is built into, as a file URL: new URL(\"./dist/\", import.meta.url)");
+    const dist = paged && new URL(paged.dist.href.replace(/\/?$/, "/"));
+    const page = dist && createPage(new URL("mcp/index.html", dist), paged.ui);
+    const { name, version, title, description, websiteUrl, icons } = manifest;
+    const info = { name, version, ...(title && { title }), ...(description && { description }), ...(websiteUrl && { websiteUrl }), ...(icons && { icons }) };
+    const theirs = definition.server?.requestState?.verify;
+    const options: McpServerOptions = {
+      ...definition.server,
+      extensions: [...(page ? [page] : []), ...(definition.extensions ?? [])],
+      // A confirm's sealed question is checked where it is answered, so the app's own check sees only its own state.
+      ...(theirs && { requestState: { verify: (state, ctx) => (state.startsWith(SEAL) ? undefined : theirs(state, ctx)) } }),
+    };
+    const createServer = (request?: McpRequestContext) => {
+      const server = new McpServer(info, options);
+      add(server, functions, { page, request, confirmWithin: definition.confirmWithin });
+      const set: unknown = definition.setup?.(server, { request, page });
+      if (set && typeof (set as { then?: unknown }).then === "function") throw new TypeError("setup registers what it adds before it returns: it cannot be async");
+      return server;
+    };
+    // A definition the MCP SDK refuses fails here, where the app is defined, and not in its first request.
+    void createServer().close();
+    return Object.freeze({ ...createMcpHandler(createServer, definition.handler), ...(dist && { frontend: new URL("web/", dist) }), createServer });
   };
-  const createServer = (request?: McpRequestContext) => {
-    const server = new McpServer(info, options);
-    addTools(server, tools, { page, request, confirmWithin: definition.confirmWithin });
-    addResources(server, definition.resources ?? {});
-    const set: unknown = definition.setup?.(server, { request, page });
-    if (set && typeof (set as { then?: unknown }).then === "function") throw new TypeError("setup registers what it adds before it returns: it cannot be async");
-    return server;
-  };
-  // A definition the MCP SDK refuses fails here, where the app is defined, and not in its first request.
-  void createServer().close();
-  return Object.freeze({ ...createMcpHandler(createServer, definition.handler), tools, ...(dist && { frontend: new URL("web/", dist) }), createServer });
+  return { defineApp, addFunctions: add };
 }
 
 type Failure = CallToolResult & { content: [{ type: "text"; text: string }] };
 const failure = (message: string, data?: Record<string, unknown>): Failure => ({ isError: true, content: [{ type: "text", text: message }], ...(data && { structuredContent: data }) });
 const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value === "string" ? [{ type: "text", text: value }] : value);
 
-/** The arguments as their caller sent them, beside the input the schema parsed from them. */
-type Given = { sent: unknown; input: unknown } | { thrown: unknown };
-
-// A tool's schema as registerTool takes it, listed as written. It hands on the arguments as sent, which a confirm seals,
-// and a schema that throws is the app's failure, not a message for the caller.
-function received(schema: Schema): Schema {
-  const standard = schema["~standard"];
-  return {
-    "~standard": {
-      ...standard,
-      validate: async (sent: unknown) => {
-        try {
-          const result = await standard.validate(sent);
-          return result.issues ? result : { value: { sent, input: result.value } };
-        } catch (thrown) {
-          return { value: { thrown } };
-        }
-      },
-    },
-  } as Schema;
-}
-
-function context(raw: ServerContext): ToolContext<boolean> {
+function context(raw: ServerContext): Context {
   const { principal: admitted, caller, origin } = getContext(raw.http);
   // A principal names who it is; one that does not is nobody.
   const principal = admitted?.issuer && admitted.subject ? admitted : null;
   const authInfo = raw.http?.authInfo;
   // The context Holon signed for this request stays with the platform's own calls: a tool has no use for it.
   const mcp = authInfo ? { ...raw, http: { ...raw.http, authInfo: { ...authInfo, token: "" } } } : raw;
-  return Object.freeze(Object.defineProperty({ principal, caller, origin, signal: raw.mcpReq.signal } as ToolContext<boolean>, "mcp", { value: mcp, enumerable: false }));
+  return Object.freeze(Object.defineProperty({ principal, caller, origin, signal: raw.mcpReq.signal } as Context, "mcp", { value: mcp, enumerable: false }));
 }
 
 function crashed(what: string, cause: unknown): Failure {
@@ -415,7 +310,7 @@ interface Confirmations {
 const sealers = new WeakMap<object, Confirmations>();
 
 /**
- * A tool's confirm, over MCP's input_required results. The question a caller accepts is sealed into the request state
+ * A function's confirm, over MCP's input_required results. The question a caller accepts is sealed into the request state
  * with the tool, the arguments as sent and the caller it was asked of, so an answer counts only for that. A client
  * cannot answer a question it was never asked, or carry an answer over to other arguments or another caller.
  *
