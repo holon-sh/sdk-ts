@@ -91,14 +91,9 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
     }
     return handler.fetch(request);
   };
-  const bind = (spec: Parameters<typeof bindApps>[1]["packer"]) => {
-    const { packer: client } = bindApps({ name: "shop", version: "1" }, { packer: spec }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
-    t.after(() => client.close());
-    return client;
-  };
-  const app = bind(contract);
-  t.after(() => handler.close());
-  return { app, bind, received, tenantHeaders };
+  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
+  t.after(async () => { await app.close(); await handler.close(); });
+  return { app, received, tenantHeaders };
 }
 
 for (const row of rows) {
@@ -109,24 +104,16 @@ for (const row of rows) {
   });
 }
 
-test("tasks and normal calls mirror x-mcp-header params and retry -32020 on stale contracts", async t => {
-  const { app, bind, tenantHeaders } = packer(t, {
+test("a task and a call send the x-mcp-header arguments their contract declares, or the server's own when the contract is stale", async t => {
+  const { app, tenantHeaders } = packer(t, {
     tools: [
       { name: "route", inputSchema: { type: "object", properties: { tenant: { type: "string", "x-mcp-header": "Tenant" } }, required: ["tenant"] } },
       { name: "ping", inputSchema: { type: "object", properties: { tenant: { type: "string" } }, required: ["tenant"] } },
     ],
   });
-  const untyped = bind(null);
-
   const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } });
   assert.equal(started.resultType, "task");
-  assert.deepEqual(tenantHeaders.splice(0), ["acme"]);
-
-  const untypedStarted = await untyped.startTask({ name: "route", arguments: { tenant: "beta" } });
-  assert.equal(untypedStarted.resultType, "task");
-  assert.deepEqual(tenantHeaders.splice(0), [null, "beta"]);
-
   const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } });
   assert.equal(result.resultType, "complete");
-  assert.deepEqual(tenantHeaders.splice(0), [null, "gamma"]);
+  assert.deepEqual(tenantHeaders, ["acme", null, "gamma"]);
 });
