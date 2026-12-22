@@ -2,6 +2,7 @@
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import type { ClientExtension, ServerCapabilities } from "@modelcontextprotocol/client";
 import { base64, fetchGlobal, sha256 } from "#platform";
+import { sleep } from "../link.js";
 import { EXTENSION, type Download } from "./files.js";
 
 /** Client extension for the MCP files extension: advertises upload/download capabilities and accepts `upload_required` results on `tools/call`. */
@@ -271,7 +272,7 @@ async function transfer(target: Target, file: Attachment, connection: FileConnec
       const retry = response.status >= 500 || response.status === 408 || response.status === 429;
       if (target.method !== "PUT" || !retry || attempt === 2) throw new Error(`HTTP ${response.status}`);
     }
-    await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
+    await sleep(200 * (attempt + 1), signal);
   }
 }
 
