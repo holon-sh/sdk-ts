@@ -1,15 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import type { AddressInfo } from "node:net";
 import { context, propagation, ROOT_CONTEXT, SpanKind, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider, type ReadableSpan } from "@opentelemetry/sdk-trace";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { serve, type App } from "holon-sh/serve";
-import { serve as serveMcp } from "./helpers.ts";
+import type { App } from "holon-sh/serve";
+import { connectClient, environment, serve as serveMcp, start as startServe } from "./helpers.ts";
 
 const exporter = new InMemorySpanExporter();
 trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }));
@@ -20,30 +18,26 @@ const HEADER_TRACE = "0af7651916cd43dd8448eb211c80319c";
 const META_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736";
 const parent = (traceId: string) => `00-${traceId}-b7ad6b7169203331-01`;
 
-function environment(t: TestContext, variables: Record<string, string>) {
-  const saved = process.env;
-  process.env = { ...saved, ...variables };
-  t.after(() => { process.env = saved; });
-}
-
 async function start(t: TestContext, server: (() => McpServer) | App["default"]) {
-  environment(t, { PORT: "0", OTEL_SERVICE_NAME: "relay-app", OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9" });
-  const http = await serve({ default: typeof server === "function" ? createMcpHandler(server) : server });
-  t.after(() => { http.closeAllConnections(); http.close(); });
-  return `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
+  environment(t, { OTEL_SERVICE_NAME: "relay-app", OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9" });
+  return `${await startServe(t, { default: typeof server === "function" ? createMcpHandler(server) : server })}/mcp`;
 }
 
 async function rawCall(t: TestContext, endpoint: string, name: string, { header, meta }: { header?: string; meta?: Record<string, unknown> }) {
-  const client = new Client({ name: "test", version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
-  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint), {
-    fetch: (input, init) => {
-      const headers = new Headers(init?.headers);
-      if (header) headers.set("traceparent", header);
-      return fetch(input, { ...init, headers });
-    },
-  }));
-  t.after(() => client.close());
+  const client = await connectClient(t, endpoint, header ? { headers: { traceparent: header } } : undefined);
   return client.callTool({ name, arguments: {}, ...(meta && { _meta: meta }) });
+}
+
+async function echoPeer(t: TestContext) {
+  const metas: Array<Record<string, unknown> | undefined> = [];
+  const headers: string[] = [];
+  const { endpoint } = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("echo", {}, async ctx => { metas.push(ctx.mcpReq._meta && { ...ctx.mcpReq._meta }); return { content: [] }; });
+    server.registerTool("fail", {}, async () => ({ content: [], isError: true }));
+    return server;
+  }, req => { if (typeof req.headers.traceparent === "string") headers.push(req.headers.traceparent); });
+  return { endpoint, metas, headers };
 }
 
 const named = (name: string, kind: SpanKind) => (span: ReadableSpan) => span.name === name && span.kind === kind;
@@ -73,18 +67,8 @@ test("a request continues the trace from its traceparent header or params._meta"
 });
 
 test("a call a handler makes carries its trace to the dependency in _meta and headers, and other _meta keys stay", { timeout: 10000 }, async t => {
-  const seen: Array<{ header?: string; meta?: Record<string, unknown> }> = [];
-  const headers: string[] = [];
-  const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
-    server.registerTool("echo", {}, async ctx => {
-      seen.push({ meta: { ...ctx.mcpReq._meta } });
-      return { content: [] };
-    });
-    server.registerTool("fail", {}, async () => ({ content: [], isError: true }));
-    return server;
-  }, req => { if (typeof req.headers.traceparent === "string") headers.push(req.headers.traceparent); });
-  environment(t, { PEER_MCP_URL: peer.endpoint });
+  const { endpoint: peerEndpoint, metas, headers } = await echoPeer(t);
+  environment(t, { PEER_MCP_URL: peerEndpoint });
   const identity = { name: "generated-name", version: "1.0.0" };
   const endpoint = await start(t, () => {
     const server = new McpServer({ name: "app", version: "1.0.0" }, { openTelemetry: true });
@@ -112,8 +96,8 @@ test("a call a handler makes carries its trace to the dependency in _meta and he
   assert.equal(fail.attributes["error.type"], "tool_error");
 
   const sent = `00-${HEADER_TRACE}-${echo.spanContext().spanId}-01`;
-  assert.equal(seen[0]?.meta?.traceparent, sent);
-  assert.equal(seen[0]?.meta?.custom, "kept");
+  assert.equal(metas[0]?.traceparent, sent);
+  assert.equal(metas[0]?.custom, "kept");
   assert.ok(headers.includes(sent), JSON.stringify(headers));
 });
 
@@ -135,13 +119,8 @@ test("a tool error and a JSON-RPC error set attributes on the server span", { ti
 });
 
 test("a dependency call outside any request starts its own trace at its client span", { timeout: 10000 }, async t => {
-  const metas: Array<Record<string, unknown> | undefined> = [];
-  const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
-    server.registerTool("echo", {}, async ctx => { metas.push(ctx.mcpReq._meta); return { content: [] }; });
-    return server;
-  });
-  environment(t, { PEER_MCP_URL: peer.endpoint, OTEL_SERVICE_NAME: "" });
+  const { endpoint, metas } = await echoPeer(t);
+  environment(t, { PEER_MCP_URL: endpoint, OTEL_SERVICE_NAME: "" });
   exporter.reset();
   await context.with(ROOT_CONTEXT, () => createApps({ name: "x", version: "1" }, { peer: null }).peer.callTool({ name: "echo", arguments: {} }));
   const [client] = exporter.getFinishedSpans().filter(named("tools/call echo", SpanKind.CLIENT));
@@ -151,13 +130,8 @@ test("a dependency call outside any request starts its own trace at its client s
 });
 
 test("a page with no propagator keeps the traceparent it puts in _meta", { timeout: 10000 }, async t => {
-  const metas: Array<Record<string, unknown> | undefined> = [];
-  const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" });
-    server.registerTool("echo", {}, async ctx => { metas.push(ctx.mcpReq._meta); return { content: [] }; });
-    return server;
-  });
-  environment(t, { PEER_MCP_URL: peer.endpoint });
+  const { endpoint, metas } = await echoPeer(t);
+  environment(t, { PEER_MCP_URL: endpoint });
   propagation.disable();
   t.after(() => propagation.setGlobalPropagator(new W3CTraceContextPropagator()));
   await createApps({ name: "x", version: "1" }, { peer: null }).peer.callTool({ name: "echo", arguments: {}, _meta: { traceparent: parent(META_TRACE) } });

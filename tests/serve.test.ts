@@ -1,41 +1,27 @@
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { request, type IncomingMessage } from "node:http";
-import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
 import { load, type App } from "holon-sh/serve";
-import { serve as serveMcp, servePage, start, temporary } from "./helpers.ts";
-
-const repository = dirname(import.meta.dirname);
+import { connectClient, environment, readBody, serve as serveMcp, servePage, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
 async function get(origin: string, path: string, method = "GET") {
   const response = await new Promise<IncomingMessage>(resolve => request(origin, { path, method }, resolve).end());
-  let body = "";
-  for await (const chunk of response) body += chunk;
   const { "content-type": type, "x-content-type-options": sniffing } = response.headers;
-  return { status: response.statusCode, type, sniffing, body };
-}
-
-function environment(t: TestContext, variables: Record<string, string>) {
-  const saved = process.env;
-  process.env = { ...saved, ...variables };
-  t.after(() => { process.env = saved; });
+  return { status: response.statusCode, type, sniffing, body: (await readBody(response)).toString() };
 }
 
 const context = (claims: object) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
 
 async function call(origin: string, name: string, headers: Record<string, string> = {}) {
-  const fetchWith: typeof fetch = (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...headers } });
-  const { app } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: fetchWith, authProvider: { token: async () => "client-secret" } } });
+  const { app } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
   const [content] = (await app!.callTool({ name, arguments: {} }) as CompleteResult<unknown>).content;
   return content?.type === "text" ? JSON.parse(content.text) : undefined;
 }
@@ -47,13 +33,12 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   for (const [name, text] of files) writeFileSync(join(root, name!), text!);
   symlinkSync(join(root, "secret"), join(root, "web/escape"));
   let idle!: Request;
-  let cancelled!: () => void;
-  const left = new Promise<void>(resolve => (cancelled = resolve));
+  const left = Promise.withResolvers<void>();
   const fetch = (request: Request) => {
     if (new URL(request.url).pathname !== "/mcp/idle") return Promise.resolve(new Response(null, { status: 202 }));
     idle = request;
     const event = new TextEncoder().encode("data: {}\n\n");
-    return Promise.resolve(new Response(new ReadableStream({ start: stream => stream.enqueue(event), cancel: cancelled })));
+    return Promise.resolve(new Response(new ReadableStream({ start: stream => stream.enqueue(event), cancel: left.resolve })));
   };
   const origin = await start(t, { default: { fetch }, frontend: pathToFileURL(join(root, "web/")) });
 
@@ -62,7 +47,7 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   const listening = request(`${origin}/mcp/idle`, { method: "POST" }).end();
   await once(listening, "response");
   listening.destroy();
-  await Promise.all([left, idle.signal.aborted || once(idle.signal, "abort")]);
+  await Promise.all([left.promise, idle.signal.aborted || once(idle.signal, "abort")]);
 
   const page = { status: 200, sniffing: "nosniff" };
   const { body: _, ...head } = await get(origin, "/app.mjs", "HEAD");
@@ -195,12 +180,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   assert.throws(() => peers.peer.actAs(""), TypeError);
   assert.throws(() => peers.peer.actAs("   "), TypeError);
 
-  let release!: () => void;
-  const released = new Promise<void>(resolve => (release = resolve));
-  let resumeDisconnect!: () => void;
-  let startedDisconnect!: () => void;
-  const disconnectStarted = new Promise<void>(resolve => (startedDisconnect = resolve));
-  const disconnectResumed = new Promise<void>(resolve => (resumeDisconnect = resolve));
+  const released = Promise.withResolvers<void>();
+  const disconnectStarted = Promise.withResolvers<void>();
+  const disconnectResumed = Promise.withResolvers<void>();
   let disconnectCallDone!: Promise<unknown>;
   let disconnectExplicitDone!: Promise<unknown>;
   const phases: string[][] = [];
@@ -219,14 +201,14 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
       phases.push(received());
       await ping(bindApps(identity, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } }).peer);
       phases.push(received());
-      lateImplicit = released.then(() => ping());
-      lateExplicit = released.then(() => ping(peers.peer.actAs("bob")));
-      lateApp = released.then(() => ping(peers.peer.asApp()));
+      lateImplicit = released.promise.then(() => ping());
+      lateExplicit = released.promise.then(() => ping(peers.peer.actAs("bob")));
+      lateApp = released.promise.then(() => ping(peers.peer.asApp()));
       return { content: [] };
     });
     server.registerTool("slow", {}, async () => {
-      startedDisconnect();
-      await disconnectResumed;
+      disconnectStarted.resolve();
+      await disconnectResumed.promise;
       disconnectCallDone = ping();
       await disconnectCallDone.catch(() => {});
       disconnectExplicitDone = ping(peers.peer.actAs("bob"));
@@ -261,7 +243,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
     ["undefined undefined undefined undefined"],
   ]);
 
-  release();
+  released.resolve();
   await assert.rejects(lateImplicit, /after its request has ended/);
   await lateExplicit;
   await lateApp;
@@ -272,41 +254,34 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
 
   // After mid-tool disconnect, caller credentials are revoked (fail closed, never anonymous or left active).
   const controller = new AbortController();
-  const slowFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, {
-    ...init,
-    signal: controller.signal,
-    headers: { ...Object.fromEntries(new Headers(init?.headers)), "x-holon-context": token },
-  });
-  const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: slowFetch } });
+  const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders({ "x-holon-context": token }, { signal: controller.signal }) } });
   const slowCall = slowClient.callTool({ name: "slow", arguments: {} }).catch(() => {});
-  await disconnectStarted;
+  await disconnectStarted.promise;
   controller.abort();
   await new Promise(resolve => setTimeout(resolve, 30));
-  resumeDisconnect();
+  disconnectResumed.resolve();
   await slowCall;
   await assert.rejects(disconnectCallDone, /after its request has ended/);
   await disconnectExplicitDone;
   assert.deepEqual(received(), ["bob undefined undefined Bearer peer-secret"]);
 
   // Anonymous and standalone requests may still fire background calls after the request ends.
-  const standaloneOrigin = await start(t, { default: { fetch } });
-  let releaseAnon!: () => void;
-  const anonReleased = new Promise<void>(resolve => (releaseAnon = resolve));
-  let lateAnon!: Promise<unknown>;
-  const anonMcp = createMcpHandler(() => {
-    const server = new McpServer({ name: "app", version: "1.0.0" });
-    server.registerTool("bg", {}, () => {
-      lateAnon = anonReleased.then(() => ping());
-      return { content: [] };
+  for (const [vars, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
+    const anonReleased = Promise.withResolvers<void>();
+    let lateAnon!: Promise<unknown>;
+    const anonMcp = createMcpHandler(() => {
+      const server = new McpServer({ name: "app", version: "1.0.0" });
+      server.registerTool("bg", {}, () => {
+        lateAnon = anonReleased.promise.then(() => ping());
+        return { content: [] };
+      });
+      return server;
     });
-    return server;
-  });
-  const anonOrigin = await start(t, { default: anonMcp }, { HOLON_PLATFORM: "1" });
-  await call(anonOrigin, "bg", { "x-holon-context": context({}) });
-  releaseAnon();
-  await lateAnon;
-  assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
-  void standaloneOrigin;
+    await call(await start(t, { default: anonMcp }, vars), "bg", headers);
+    anonReleased.resolve();
+    await lateAnon;
+    assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
+  }
 
   const streamed = await globalThis.fetch(`${origin}/mcp/stream`, { method: "POST", headers: { "x-holon-context": token } });
   assert.equal(await streamed.text(), "firstsecond");
@@ -320,18 +295,12 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await assert.rejects(load(join(root, "plain.mjs")));
   await assert.rejects(load(join(root, "named.mjs")));
 
-  const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
   const fixture = JSON.stringify(new URL("./fixtures/app.ts", import.meta.url).href);
   writeFileSync(join(root, "busy.mjs"), `export * from ${fixture}; export { default } from ${fixture}; setInterval(() => {}, 1000);`);
-  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), join(root, "busy.mjs")], { env: { ...process.env, PORT: "0" } });
-  t.after(() => child.kill("SIGKILL"));
+  const { child, origin } = await spawnServe(t, join(root, "busy.mjs"));
   const exited = once(child, "exit");
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const origin = /http:\/\/[^/]+/.exec((await lines.next()).value)![0];
   assert.equal((await get(origin, "/")).body, "<p>fixture</p>");
-  const client = new Client({ name: "test", version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`)));
-  t.after(() => client.close());
+  const client = await connectClient(t, `${origin}/mcp`);
   const active = new Promise<void>(resolve => client.setNotificationHandler("notifications/events/active", { params: z.any() }, () => resolve()));
   const stream = client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).catch(() => "closed");
   await active;

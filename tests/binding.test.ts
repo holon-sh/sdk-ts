@@ -6,7 +6,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
-import { listen, serve } from "./helpers.ts";
+import { environment, listen, readBody, serve } from "./helpers.ts";
 
 function orders(_meta?: Record<string, unknown>) {
   const server = new McpServer({ name: "orders", version: "1" }, { capabilities: { extensions: _meta && { [EXTENSION]: {} } } });
@@ -17,17 +17,9 @@ function orders(_meta?: Record<string, unknown>) {
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
 const identity = { name: "checkout", version: "1" };
 
-function environment(t: TestContext, variables: Record<string, string>) {
-  const saved = process.env;
-  process.env = { ...saved, ...variables };
-  t.after(() => { process.env = saved; });
-}
-
 async function refusingDiscovery(t: TestContext, target: string) {
   return listen(t, createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
+    const body = await readBody(req);
     const { id, method } = body.length ? JSON.parse(String(body)) : {};
     if (method === "server/discover") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: 1001, message: "Connect your account to continue." } }));
     const forwarded = request(target, { method: req.method, headers: req.headers }, reply => reply.pipe(res.writeHead(reply.statusCode!, reply.headers)));
