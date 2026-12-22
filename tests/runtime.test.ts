@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { environment, listen, readBody, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
   const input = z.strictObject({ id: z.string(), limit: z.number().default(5) });
@@ -31,17 +32,14 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  for (const id of ["bad", "unstructured"]) await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }));
-  await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id: "unstructured" } }), /missing structuredContent/);
+  for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
+    await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
+  }
 });
 
 test("an SSE stream that drops before returning a result rejects promptly instead of hanging, while normal SSE completes", { timeout: 10000 }, async t => {
-  const { createServer } = await import("node:http");
-  const { listen } = await import("./helpers.ts");
   const endpoint = await listen(t, createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+    const { id, method, params } = JSON.parse((await readBody(req)).toString());
     if (method === "server/discover") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
         jsonrpc: "2.0",
@@ -89,9 +87,7 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   const arrivals: Array<() => void> = [];
   const next = () => new Promise<void>(resolve => arrivals.push(resolve));
   const controller = new AbortController();
-  const saved = process.env;
-  process.env = { ...saved, ORDERS_MCP_URL: endpoint };
-  t.after(() => { process.env = saved; });
+  environment(t, { ORDERS_MCP_URL: endpoint });
   const peer = createApps(identity, { orders: contract });
   const first = next();
   const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
