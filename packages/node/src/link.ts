@@ -135,7 +135,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     await transport.close();
     throw error;
   });
-  const capabilities = prior ? async (options?: CallOptions) => (await client.discover(patient(options))).capabilities : async () => client.getServerCapabilities();
+  const capabilities = prior ? async (options?: CallOptions) => (await client.discover(options)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
     resolved,
