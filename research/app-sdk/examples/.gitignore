@@ -1,0 +1,7 @@
+node_modules/
+generated/
+package-lock.json
+__pycache__/
+.pytest_cache/
+.venv/
+py-orders/holon/

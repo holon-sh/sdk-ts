@@ -1,0 +1,22 @@
+{
+  "name": "orders",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "holon-sh": "file:../../../../holon-sh-0.0.1.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.1.2"
+  },
+  "scripts": {
+    "test": "node --test app.test.ts"
+  },
+  "imports": {
+    "#holon-sh": "./generated/holon-sh/index.mjs"
+  }
+}

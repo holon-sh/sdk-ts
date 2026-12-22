@@ -1,0 +1,3 @@
+apps:
+  - name: orders
+    path: .

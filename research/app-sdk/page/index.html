@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Holon app SDK proposal</title>
+<meta name="claude:search" content="A design proposal for writing Holon apps as plain functions over the MCP SDKs, in TypeScript and Python. It shows the interface with code examples, how schemas are read from types, what a second adversarial review broke and what each finding became, the evidence, the limits and the decisions still open. A long technical document with code blocks and tables, set in a serif heading face and a monospace body on grey paper.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:ital,wght@0,400;1,400&family=Roboto+Mono:ital,wght@0,400;0,500;1,400&display=swap">
+<style>
+/* Layout: one reading column on grey paper, Caslon for the voice, Roboto Mono for everything else; code and tables may run wider than the prose. */
+:root {
+  --paper: #e4e4e4;
+  --surface: #f3f3f1;
+  --code-surface: #f3f3f1;
+  --ink: #0f0f0f;
+  --prose: #2b2a29;
+  --muted: #51504e;
+  --line: #c9c9c9;
+  --line-soft: #d6d6d6;
+  --well: #dadada;
+  --accent: #014aff;
+  --ready: #1f7a45;
+  --attention: #9a5b00;
+  --error: #b3261e;
+  --syntax-comment: #6f6e6b;
+  --syntax-string: #47711d;
+  --syntax-keyword: #7a3e9d;
+  --font-heading: "Libre Caslon Text", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --font-ui: "Roboto Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --radius-card: 20px;
+  --radius-field: 16px;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #0f0f0f;
+    --surface: #1b1b1a;
+    --code-surface: #181817;
+    --ink: #f3f3f1;
+    --prose: #dcdcd9;
+    --muted: #b5b5b5;
+    --line: #3a3a38;
+    --line-soft: #2a2a29;
+    --well: #232322;
+    --accent: #6b93ff;
+    --ready: #6fcf97;
+    --attention: #e0b060;
+    --error: #ff8a80;
+    --syntax-comment: #8d8c88;
+    --syntax-string: #b5cc8a;
+    --syntax-keyword: #c9a3e0;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #0f0f0f;
+  --surface: #1b1b1a;
+  --code-surface: #181817;
+  --ink: #f3f3f1;
+  --prose: #dcdcd9;
+  --muted: #b5b5b5;
+  --line: #3a3a38;
+  --line-soft: #2a2a29;
+  --well: #232322;
+  --accent: #6b93ff;
+  --ready: #6fcf97;
+  --attention: #e0b060;
+  --error: #ff8a80;
+  --syntax-comment: #8d8c88;
+  --syntax-string: #b5cc8a;
+  --syntax-keyword: #c9a3e0;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--prose);
+  font: 400 15px/1.65 var(--font-ui);
+}
+main { max-width: 1040px; margin: 0 auto; padding: 56px 24px 96px; display: flex; flex-direction: column; gap: 56px; }
+header, section { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+header p, section > p, section > ul, section > ol, section > h3, .note { max-width: 74ch; }
+h1, h2, h3 { font-family: var(--font-heading); font-weight: 400; color: var(--ink); letter-spacing: -0.01em; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(34px, 5vw, 46px); line-height: 1.1; }
+h2 { font-size: clamp(25px, 3.4vw, 31px); line-height: 1.2; padding-top: 28px; border-top: 1px solid var(--line); }
+h3 { font-size: 20px; line-height: 1.3; margin-top: 10px; }
+p, ul, ol { margin: 0; }
+ul, ol { padding-left: 22px; display: flex; flex-direction: column; gap: 8px; }
+.lede { font: 400 19px/1.55 var(--font-heading); color: var(--ink); max-width: 68ch; }
+.meta { font-size: 12px; color: var(--muted); }
+a { color: inherit; text-decoration-color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+strong { color: var(--ink); font-weight: 500; }
+code { font-family: var(--font-ui); font-size: 0.93em; background: var(--well); padding: 1px 5px; border-radius: 6px; color: var(--ink); }
+pre { margin: 0; background: var(--code-surface); border: 1px solid var(--line-soft); border-radius: var(--radius-field); padding: 18px 20px; overflow-x: auto; font: 400 13px/1.6 var(--font-ui); color: var(--ink); tab-size: 2; }
+pre code { background: none; padding: 0; font-size: inherit; }
+pre .c { color: var(--syntax-comment); font-style: italic; }
+pre .s { color: var(--syntax-string); }
+pre .k { color: var(--syntax-keyword); }
+figure { margin: 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+figcaption { font-size: 12px; color: var(--muted); }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); gap: 16px; align-items: start; }
+.pair > * { min-width: 0; }
+.scroll { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: var(--radius-field); background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; line-height: 1.5; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
+th { font-weight: 500; color: var(--ink); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.note { background: var(--well); border-radius: var(--radius-field); padding: 14px 18px; font-size: 14px; }
+.status { display: inline-flex; align-items: baseline; gap: 7px; white-space: nowrap; font-size: 12px; color: var(--ink); }
+.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; transform: translateY(-1px); }
+.status.ready::before { background: var(--ready); }
+.status.attention::before { background: var(--attention); }
+.status.error::before { background: var(--error); }
+nav { font-size: 13px; }
+nav ol { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 22px; flex-direction: row; }
+@media (max-width: 520px) { main { padding: 36px 16px 72px; gap: 44px; } body { font-size: 14px; } pre { padding: 14px; font-size: 12px; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="meta">Holon SDK research · 22 December 2026 · version 3.2, after the second review · prototypes on branch <code>claude/dreamy-cori-yvq3mn</code> of sdk-ts, cli and sdk-py</p>
+<h1>Holon apps as plain functions</h1>
+<p class="lede">An app is a list of functions. Each one's description is its doc comment and its schemas are its types, so nobody writes a schema. What runs is still one <code>registerTool</code> call per function and the handler <code>createMcpHandler</code> returns.</p>
+<p>A second round of four independent reviewers attacked version 3.1 and wrote real apps with it. They broke it in about forty ways across TypeScript and Python. Three of the breaks shared one cause, which changed the architecture again: an app now reads its own functions when it starts, and nothing is generated or stored for them. The fixes made after that round have not been reviewed, and <code>holon dev</code> and <code>holon deploy</code> were never run, because there was no cluster.</p>
+<nav aria-label="Sections"><ol><li><a href="#interface">Interface</a></li><li><a href="#works">How it works</a></li><li><a href="#review">What review broke</a></li><li><a href="#evidence">Evidence</a></li><li><a href="#limits">Limits</a></li><li><a href="#decide">Decisions</a></li><li><a href="#where">Where it is</a></li></ol></nav>
+</header>
+<section id="interface"><h2>The interface</h2><h3>TypeScript</h3>
+<p>This file is a whole app. <code>holon-serve</code>, <code>holon dev</code>, <code>holon types generate</code> and <code>holon check</code> take it as they take any app.</p>
+<pre><code>import { defineApp, destructive, read, ToolError, type Context } from &quot;holon-sh/app&quot;;
+import { orders, type Order } from &quot;./orders.ts&quot;;
+
+<span class="c">/** Greet someone by name. */</span>
+function greet({ name }: { <span class="c">/** Who to greet. */</span> name: string }): { result: string } {
+  return { result: `Hello, ${name}!` };
+}
+
+<span class="c">/** List the caller&#x27;s own orders. */</span>
+const mine = read(({ principal }: Context): { orders: Order[] } =&gt; ({ orders: principal ? orders.of(principal) : [] }));
+
+<span class="c">/** Remove one of the caller&#x27;s orders. */</span>
+const remove = destructive(
+  async ({ id }: { <span class="c">/** The order&#x27;s id. */</span> id: string }, { signal }: Context): Promise&lt;{ removed: string }&gt; =&gt; {
+    if (!(await orders.remove(id, { signal }))) throw new ToolError(`There is no order ${id}.`, { data: { code: &quot;not_found&quot; } });
+    return { removed: id };
+  },
+  {
+    authorize: ({ id }, { principal }) =&gt; principal !== null &amp;&amp; orders.isOwner(id, principal),
+    confirm: ({ id }) =&gt; `Remove order ${id}? This cannot be undone.`,
+  },
+);
+
+export default defineApp(import.meta, { name: &quot;com.example/orders&quot;, version: &quot;0.1.0&quot;, description: &quot;The orders app&quot; }, { greet, mine, remove });</code></pre>
+<div class="scroll"><table><thead><tr><th>Part of the tool</th><th>Read from</th></tr></thead><tbody><tr><td>Name</td><td>The function's name in the list given to <code>defineApp</code>.</td></tr><tr><td>Description</td><td>The doc comment directly above the function.</td></tr><tr><td>Input schema and argument descriptions</td><td>The type of the first parameter, and the doc comment on each member.</td></tr><tr><td>Constraints</td><td>Tags on a member or a named type, such as <code>@minimum 1</code> or <code>@format date-time</code>. A tag the reader does not know is refused.</td></tr><tr><td>Output schema</td><td>The result type the function writes. An object result with no written type is refused.</td></tr><tr><td>Effect</td><td><code>read</code>, <code>write</code> or <code>destructive</code> around the function. A bare function declares nothing.</td></tr></tbody></table></div>
+<ul><li>A function takes <code>(input)</code>, <code>(input, ctx)</code>, <code>(ctx)</code> or nothing, and returns an object, text or nothing.</li><li>Arguments are validated against the schema before the function runs, and the result before it is sent.</li><li>A result is sent reduced to its declared type: a database row with more columns than the type sends only the columns the type names.</li><li><code>authorize</code> runs before <code>confirm</code>, which runs before the function. The function runs only for an accept of that question, about those arguments, from that caller.</li><li>A function with either guard cannot be called from code: its type refuses the call, since calling it would skip both.</li><li>Only <code>ToolError</code> text reaches a caller. Anything else thrown becomes one fixed sentence with a reference, and the cause goes to the log.</li></ul>
+<h3>Tests</h3>
+<p><code>testApp</code> serves the app the way Holon runs it and calls it over HTTP and MCP, so a call meets the checks a deployed call meets. Calls are typed from the app's own functions, and nothing has to be generated first.</p>
+<pre><code>import { testApp } from &quot;holon-sh/testing&quot;;
+import app from &quot;./server.ts&quot;;
+
+const ada = await testApp(app, { principal: { subject: &quot;ada&quot; } });
+assert.deepEqual(await ada.functions.greet({ name: &quot;Ada&quot; }), { result: &quot;Hello, Ada!&quot; });
+await assert.rejects(ada.functions.remove({ id: &quot;eve-1&quot; }), /not allowed/);
+<span class="c">// The test states the question a person is asked. Another question, or none, fails it.</span>
+assert.deepEqual(await ada.functions.remove({ id: &quot;ada-1&quot; }, { confirm: &quot;Remove order ada-1? This cannot be undone.&quot; }), { removed: &quot;ada-1&quot; });</code></pre>
+<h3>With the MCP SDK</h3>
+<p><code>defineApp</code> passes <code>server</code>, <code>handler</code>, <code>extensions</code> and a <code>setup</code> hook through to the MCP SDK. <code>addFunctions</code> registers functions on a server you build yourself, beside tools registered the raw way.</p>
+<pre><code>import { addFunctions, read } from &quot;holon-sh/app&quot;;
+import { createMcpHandler, McpServer } from &quot;@modelcontextprotocol/server&quot;;
+import { z } from &quot;zod&quot;;
+
+export default createMcpHandler(() =&gt; {
+  const server = new McpServer({ name: &quot;com.example/orders&quot;, version: &quot;0.1.0&quot;, description: &quot;The orders app&quot; });
+  addFunctions(import.meta, server, { greet, status });
+  server.registerTool(&quot;raw&quot;, { description: &quot;A tool written with the MCP SDK.&quot;, inputSchema: z.strictObject({ id: z.string() }) }, ({ id }) =&gt; ({ content: [{ type: &quot;text&quot;, text: id }] }));
+  return server;
+});</code></pre>
+<h3>Python</h3>
+<p>The same layer over the Python MCP SDK. The description is the docstring and the schemas come from the annotations, which that SDK already reads.</p>
+<pre><code>from typing import Annotated, TypedDict
+from holon.app import Context, ToolError, define_app, destructive
+from pydantic import Field
+import orders
+
+class Removed(TypedDict):
+    removed: str
+
+def owns(id: str, ctx: Context) -&gt; bool:
+    return ctx.principal is not None and orders.is_owner(id, ctx.principal)
+
+@destructive(authorize=owns, confirm=lambda id: f&quot;Remove order {id}? This cannot be undone.&quot;)
+def remove(id: Annotated[str, Field(description=&quot;The order&#x27;s id.&quot;)]) -&gt; Removed:
+    &quot;&quot;&quot;Remove an order.&quot;&quot;&quot;
+    if not orders.remove(id):
+        raise ToolError(f&quot;There is no order {id}.&quot;)
+    return {&quot;removed&quot;: id}
+
+server = define_app(&quot;com.example/orders&quot;, version=&quot;0.1.0&quot;, description=&quot;The orders app&quot;, functions=[greet, remove])</code></pre>
+</section>
+<section id="works"><h2>How it works</h2>
+<ul><li>Read at start. <code>import.meta</code> names the file the app is written in. The SDK reads that file's <code>defineApp</code> call with the app's own TypeScript 7.1 when the app starts. Nothing is stored, so a schema cannot fall behind its source.</li><li>Compiles to the MCP SDK. Each function is one <code>server.registerTool(name, config, callback)</code>, with its schemas passed as <code>fromJsonSchema(schema, validator)</code>. The app is <code>createMcpHandler(() =&gt; new McpServer(...))</code>.</li><li>The CLI's part is 27 lines. Where it evaluates an app to read its contract, it loads the reader from the app's own SDK. Its generator is as it was before the prototype.</li><li>Raw apps are untouched by construction. The reader runs only when <code>defineApp</code> from <code>holon-sh/app</code> is called. A raw scaffold app's contract is byte-identical to before.</li><li>Nothing the control plane can change is in code. Sign-in, scopes, calling apps, egress, config and secrets stay with <code>holon access set</code> and its siblings. <code>Context</code> reports who was admitted and decides nothing.</li></ul>
+</section>
+<section id="review"><h2>What the second review broke</h2>
+<p>Four reviewers, each asked to break the claims, write real code with the interface, and judge how dishonest the cheapest passing code looks. The findings that mattered most, and what each became:</p>
+<div class="scroll"><table><thead><tr><th>Finding</th><th>Now</th></tr></thead><tbody><tr><td>A type edited outside the app's folder left the app serving the old schema, silently</td><td><span class="status ready">Removed with the stored signatures: there are none</span></td></tr><tr><td>A commented-out import made the CLI break a raw app on the published SDK</td><td><span class="status ready">Removed with the CLI's text scan</span></td></tr><tr><td>Any file that called <code>defineApp</code>, such as a test fixture, could block the app</td><td><span class="status ready">Fixed: only the calling file is read</span></td></tr><tr><td>Tests could not run on a clean checkout</td><td><span class="status ready">Fixed: nothing is generated for functions</span></td></tr><tr><td>A documented delete function was described to the model as "List the orders."</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>A caller could state its own identity through <code>Pick&lt;Context, "caller"&gt;</code></td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>A description was cut at any <code>@</code>; misspelt constraints such as <code>@min 1</code> vanished</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>Declared members of a union result were dropped, so a truncated file read as complete</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>A guarded function called from another function passed <code>holon check</code> and always failed</td><td><span class="status ready">Fixed: its type refuses the call</span></td></tr><tr><td>Python sent undeclared members to callers, in text results and through subclasses</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>Python: an accepted confirm could be spent through another calling app</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>Python: an ordinary decorator over a declaration dropped it silently</td><td><span class="status ready">Fixed, tested</span></td></tr><tr><td>A function that only needs its caller needed a placeholder parameter</td><td><span class="status ready">Fixed: it takes <code>Context</code> alone</span></td></tr><tr><td>Reading types shared many times is slow: 12 seconds for a type nine levels deep</td><td><span class="status attention">Open: partly fixed, was 42 seconds</span></td></tr><tr><td>Callers read validator internals for a misspelt argument</td><td><span class="status attention">Open</span></td></tr><tr><td><code>holon check</code> is silent on every lie and nags two honest states</td><td><span class="status attention">Open: see Limits</span></td></tr></tbody></table></div>
+<p>Every finding, with its status, is in <code>STATUS.md</code> in the handoff folder, and all ten reviewer reports are beside it.</p>
+</section>
+<section id="evidence"><h2>Evidence</h2>
+<div class="scroll"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody><tr><td>sdk-ts: type check and all tests</td><td><span class="status ready">Passes, 86 of 86</span></td></tr><tr><td>cli: Go tests for the four touched packages, and the tooling tests</td><td><span class="status ready">Pass</span></td></tr><tr><td>sdk-py: all tests, <code>ruff</code>, <code>mypy --strict</code></td><td><span class="status ready">Pass, 55 of 55</span></td></tr><tr><td>Example TypeScript app: its test with nothing generated, <code>holon types generate</code>, <code>holon check</code></td><td><span class="status ready">Pass</span></td></tr><tr><td>Hand-built <code>McpServer</code> with functions beside a raw zod tool: generate and check</td><td><span class="status ready">Pass</span></td></tr><tr><td>Raw scaffold app: contract compared with the one from before this work</td><td><span class="status ready">Passes, byte-identical</span></td></tr><tr><td>Example Python app: its test, generate and check</td><td><span class="status ready">Pass</span></td></tr><tr><td><code>holon dev</code> and <code>holon deploy</code> on a cluster</td><td><span class="status attention">Not run</span></td></tr><tr><td>A review of the code changed after the second round</td><td><span class="status attention">Not done</span></td></tr></tbody></table></div>
+<p>The example app takes 0.8 to 0.9 seconds to start, which includes reading its functions.</p>
+</section>
+<section id="limits"><h2>Limits</h2>
+<p>These pass <code>holon types generate</code> and <code>holon check</code> today, in both languages. <code>holon check</code> sees the tool list and none of the source, so it cannot see them. This is the main reason the "no footguns" goal is not met yet.</p>
+<ul><li><code>read(...)</code> around a function that deletes.</li><li><code>{ authorize: () =&gt; true, confirm: false }</code>.</li><li>A result typed <code>string</code> that returns <code>JSON.stringify(row)</code>, which sends every column.</li><li><code>catch (e) { throw new ToolError(e.message) }</code>, which sends the internal message.</li></ul>
+<p>Other limits:</p>
+<ul><li>An app needs TypeScript 7.1 and its source wherever it runs, and spends about a second reading at start.</li><li>Types cannot say what zod can: refinements, transforms, coercion, custom messages. There is no per-function override yet.</li><li>A result is an object, text or nothing. An array, a number or a top-level union of objects is refused.</li><li>Confirm proves the client was asked, not that a person answered.</li><li>Python still differs from TypeScript in about a dozen ways an author would notice. The table is in the Python reviewer's report.</li></ul>
+</section>
+<section id="decide"><h2>Decisions for you</h2>
+<h3>1. Where a function says what it does</h3>
+<p>Today <code>read</code>, <code>write</code> and <code>destructive</code> wrap the function. A reviewer proposed, and ran, grouping in the app's definition instead, with no wrappers at all:</p>
+<pre><code><span class="c">/** Remove one of the caller&#x27;s orders. */</span>
+async function remove({ id }: { <span class="c">/** The order&#x27;s id. */</span> id: string }, { principal, signal }: Context): Promise&lt;{ removed: string }&gt; {
+  own(id, principal);
+  await orders.remove(id, { signal });
+  return { removed: id };
+}
+
+export default defineApp(import.meta, manifest, {
+  read: { greet, count, mine },
+  destructive: { remove },
+  confirm: { remove: ({ id }, { principal }) =&gt; `Cancel the order for ${own(id, principal).item}? This cannot be undone.` },
+});</code></pre>
+<p>Functions stay plain and callable, an undeclared effect cannot be written, and a delete listed under <code>read</code> is one visible line. The cost is that options sit away from the function. I recommend it for TypeScript, after a review of its own. It also settles what a bare function should default to, because there are none.</p>
+<h3>2. Whether <code>authorize</code> exists</h3>
+<p>The same reviewer would drop it for a helper the function calls, which answers a missing record and a forbidden one in the same words. Its name also invites the access rules you want left to the control plane. I recommend dropping it in TypeScript if grouping is chosen, and keeping it in Python with the caller first.</p>
+<h3>3. Where a type cannot say enough</h3>
+<p>Reviewers ran constraints as types, such as <code>number &amp; Integer &amp; Minimum&lt;1&gt;</code>, and a zod schema for one function's input. I recommend both: tags fail quietly, and the reader has needed six fixes around them.</p>
+<h3>4. Where functions are read in production</h3>
+<p>Reading at start cannot go stale and costs a second and a compiler in the image. I recommend keeping it until a deploy has been run, then storing the result at build time for deploys only.</p>
+<h3>5. Making the cheap path the honest one</h3>
+<p>I recommend a source-level check inside <code>holon check</code> for the lies listed under Limits. A reviewer's 40-line sketch of it is in the handoff folder.</p>
+</section>
+<section id="where"><h2>Where it is</h2>
+<div class="scroll"><table><thead><tr><th>Repository</th><th>Commit</th><th>What changed</th></tr></thead><tbody><tr><td>sdk-ts</td><td><code>4723ec2</code></td><td><code>packages/node/src/app.ts</code>, <code>signatures.ts</code>, <code>testing.ts</code>, and their tests</td></tr><tr><td>cli</td><td><code>8f91312</code></td><td>27 lines in <code>tooling/typescript/runner.mjs</code> and <code>sandbox.mjs</code>; the scaffold's TypeScript version</td></tr><tr><td>sdk-py</td><td><code>f76ecec</code></td><td><code>holon/app.py</code>, <code>holon/testing.py</code>, <code>tests/test_app.py</code></td></tr></tbody></table></div>
+<p>The handoff for other assessors is the folder <code>research/app-sdk/</code> on the sdk-ts branch: the intent, the interface, the history, the status of every finding, the plan, steps to reproduce, three example apps, the candidate interfaces and all ten reviewer reports. The cli and sdk-py branches each carry a short pointer to it.</p>
+<p>No pull request is open. These are research prototypes and are not ready to merge.</p>
+</section>
+</main>
+</body>
+</html>
