@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lookup } from "node:dns";
 import { isIP, type LookupFunction } from "node:net";
 import type * as undici from "undici";
-import { holder } from "../holder.js";
+import { holder, isServingOnPlatform } from "../holder.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
@@ -31,6 +31,7 @@ export async function fetchGlobal(url: string, init: RequestInit): Promise<Respo
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
+  const request = identity ? undefined : holder.getStore();
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     if (init.credentials !== "omit") {
       if (identity?.kind === "user") {
@@ -39,11 +40,18 @@ export function peerFetch(identity?: IdentityOverride): typeof fetch {
         if (identity.actor) headers.set("x-holon-actor", identity.actor);
         init = { ...init, headers };
       } else if (identity?.kind !== "app") {
-        const request = holder.getStore();
-        if (request?.ended && request.authenticated) {
-          throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-        }
-        if (request && !request.ended && request.token) {
+        if (!request) {
+          if (isServingOnPlatform()) {
+            throw new Error("Cannot call an environment-bound dependency outside an active request without actAs(...) or asApp().");
+          }
+        } else if (request.ended) {
+          if (request.token && request.authenticated) {
+            throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+          }
+        } else if (request.token) {
+          if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
+            throw new Error("The active request's caller context has expired; long-running work must call dependencies with actAs(...) or asApp().");
+          }
           const headers = new Headers(init.headers);
           headers.set("x-holon-context", request.token);
           init = { ...init, headers };

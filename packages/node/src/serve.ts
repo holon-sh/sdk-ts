@@ -12,7 +12,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
-import { holder, type Answering } from "./holder.js";
+import { enterPlatformServe, holder, type Answering } from "./holder.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -38,11 +38,12 @@ export async function load(entry: string): Promise<App> {
  */
 export async function serve({ default: handler, frontend }: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
+  const platform = HOLON_PLATFORM === "1";
   const shutdownTelemetry = await setupTelemetry();
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
-    respond(handler, HOLON_PLATFORM === "1", directory, req, res).catch((error: unknown) => {
+    respond(handler, platform, directory, req, res).catch((error: unknown) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
@@ -50,6 +51,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   });
   server.listen(Number(PORT), HOST);
   await once(server, "listening");
+  const leavePlatform = platform ? enterPlatformServe() : undefined;
   const stop = async () => {
     const closing = new Promise(resolve => server.close(resolve));
     const deadline = sleep(1000, undefined, { ref: false });
@@ -61,7 +63,10 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
     process.exit();
   };
   process.once("SIGTERM", stop);
-  server.once("close", () => process.off("SIGTERM", stop));
+  server.once("close", () => {
+    leavePlatform?.();
+    process.off("SIGTERM", stop);
+  });
   const { port } = server.address() as AddressInfo;
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
   console.log(`Serving ${origin}/ with the MCP endpoint at ${origin}/mcp`);
@@ -92,8 +97,8 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
       return;
     }
-    const { token, authenticated, authInfo } = admitted;
-    const request: Answering = { token, authenticated, ended: false };
+    const { token, authenticated, authInfo, expiresAt } = admitted;
+    const request: Answering = { token, authenticated, ended: false, expiresAt };
     const active = propagation.extract(context.active(), req.headers, headerGetter);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     const gone = new AbortController();
@@ -193,19 +198,21 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo } | undefined {
+function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
   const contexts = req.headersDistinct["x-holon-context"] ?? [];
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
   if (contexts.length > 1 || callers.length > 1) return undefined;
   const token = contexts[0] ?? "";
-  const principal = contexts.length ? principalOf(token) : null;
+  const parsed = contexts.length ? contextOf(token) : { principal: null, expiresAt: undefined };
   const found = callers.length ? callerForm.exec(callers[0]!) : null;
-  if (principal === undefined || (callers.length && !found)) return undefined;
+  if (parsed === undefined || (callers.length && !found)) return undefined;
+  const { principal, expiresAt } = parsed;
   const caller = found ? { app: found[2]!, session: found[1]! } : undefined;
-  if (!principal && !caller) return { token, authenticated: false };
+  if (!principal && !caller) return { token, authenticated: false, expiresAt };
   return {
     token,
     authenticated: principal !== null,
+    expiresAt,
     authInfo: {
       token: "",
       clientId: principal ? (principal.client_id ?? "") : `${caller!.session}/${caller!.app}`,
@@ -221,7 +228,7 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
   };
 }
 
-function principalOf(token: string) {
+function contextOf(token: string) {
   const payload = contextForm.exec(token)?.[1];
   let claims: unknown;
   try {
@@ -230,13 +237,14 @@ function principalOf(token: string) {
     return undefined;
   }
   if (!isObject(claims)) return undefined;
+  const expiresAt = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : undefined;
   const principal = claims.principal ?? null;
-  if (principal === null) return null;
+  if (principal === null) return { principal: null, expiresAt };
   if (!isObject(principal) || !isString(principal.iss) || !principal.iss || !isString(principal.sub) || !principal.sub) return undefined;
   const { iss, sub, client_id, scope, claims: userClaims, act } = principal;
   if (client_id != null && !isString(client_id) || scope != null && !isString(scope)
     || userClaims != null && !isObject(userClaims) || act != null && !isObject(act)) return undefined;
-  return { iss, sub, client_id, scope, claims: userClaims, act };
+  return { principal: { iss, sub, client_id, scope, claims: userClaims, act }, expiresAt };
 }
 
 /**

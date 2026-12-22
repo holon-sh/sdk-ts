@@ -112,7 +112,7 @@ If the connection drops, the client reconnects and picks up where it left off.
 
 ## Acting on behalf of a user or the app
 
-Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically. To call another app on behalf of a specific user (RFC 8693) or as the application itself—including from background work after a request ends—narrow the client view:
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (the forwarded caller context expires after 5 minutes). For background work outside a request, work that outlives the request, or long-running calls beyond that 5-minute window, narrow the client view explicitly with `actAs(...)` or `asApp()`:
 
 ```ts
 await apps.agent.actAs(subject).tools.run({ prompt });
