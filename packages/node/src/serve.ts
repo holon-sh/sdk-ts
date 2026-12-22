@@ -31,7 +31,9 @@ export async function load(entry: string): Promise<App> {
   const app: Partial<App> = await import(pathToFileURL(resolve(entry)).href);
   if (typeof app.default?.fetch !== "function") throw new Error(`${entry} must default-export an MCP handler, such as createMcpHandler's`);
   if (app.frontend !== undefined && !(app.frontend instanceof URL && app.frontend.protocol === "file:")) throw new Error(`${entry} must export frontend as a file URL`);
-  return { default: app.default, frontend: app.frontend };
+  // An app defined with defineApp carries its page's directory itself.
+  const own = (app.default as { frontend?: unknown }).frontend;
+  return { default: app.default, frontend: app.frontend ?? (own instanceof URL && own.protocol === "file:" ? own : undefined) };
 }
 
 /**
@@ -81,6 +83,21 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
   console.log(`Serving ${origin}/ with the MCP endpoint at ${origin}/mcp`);
   return server;
+}
+
+/**
+ * Answers a Node server's requests with an app, as `serve` does: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the
+ * page's files everywhere else. With `platform`, the caller is read from the headers Holon sets, so only Holon may be
+ * in front.
+ */
+export function handle(app: App, options: { platform?: boolean } = {}): (req: IncomingMessage, res: ServerResponse) => void {
+  const directory = app.frontend && new URL(app.frontend.href.replace(/\/?$/, "/"));
+  const answering = new Map<ServerResponse, Answering>();
+  return (req, res) => void respond(app.default, options.platform === true, directory, req, res, answering).catch((error: unknown) => {
+    console.error(error);
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
 }
 
 async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse, answering: Map<ServerResponse, Answering>) {

@@ -42,6 +42,14 @@
     "./page": {
       "types": "./dist/page.d.ts",
       "import": "./dist/page.js"
+    },
+    "./app": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "typesVersions": {
@@ -51,7 +59,9 @@
       "ext/events": ["./dist/ext/events.d.ts"],
       "ext/files": ["./dist/ext/files.d.ts"],
       "serve": ["./dist/serve.d.ts"],
-      "page": ["./dist/page.d.ts"]
+      "page": ["./dist/page.d.ts"],
+      "app": ["./dist/app.d.ts"],
+      "testing": ["./dist/testing.d.ts"]
     }
   },
   "imports": {
@@ -85,10 +95,5 @@
   },
   "peerDependencies": {
     "@modelcontextprotocol/server": "^2.5.0"
-  },
-  "peerDependenciesMeta": {
-    "@modelcontextprotocol/server": {
-      "optional": true
-    }
   }
 }
