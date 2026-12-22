@@ -16,20 +16,22 @@ export async function sha256(blob: Blob): Promise<string> {
   return hash.digest("base64url");
 }
 
+const dispatch = (fetch: typeof undici.fetch, agent: undici.Agent, input: string | URL | Request, init: RequestInit): Promise<Response> =>
+  fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
+
 let loaded: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent; global: (address: string) => boolean }> | undefined;
 
 export async function fetchGlobal(url: string, init: RequestInit): Promise<Response> {
   const { fetch, agent, global } = await (loaded ??= load());
   const host = new URL(url).hostname.replace(/^\[(.*)\]$/, "$1");
   if (isIP(host) && !global(host)) throw new TypeError("fetch failed", { cause: new Error("the address is not globally reachable") });
-  return fetch(url, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
+  return dispatch(fetch, agent, url, init);
 }
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
-    const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent() })));
     if (init.credentials !== "omit") {
       if (identity?.kind === "user") {
         const headers = new Headers(init.headers);
@@ -38,20 +40,18 @@ export function peerFetch(identity?: IdentityOverride): typeof fetch {
         init = { ...init, headers };
       } else if (identity?.kind !== "app") {
         const request = holder.getStore();
-        if (request) {
-          if (request.ended) {
-            if (request.token && request.authenticated) {
-              throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-            }
-          } else if (request.token) {
-            const headers = new Headers(init.headers);
-            headers.set("x-holon-context", request.token);
-            init = { ...init, headers };
-          }
+        if (request?.ended && request.authenticated) {
+          throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+        }
+        if (request && !request.ended && request.token) {
+          const headers = new Headers(init.headers);
+          headers.set("x-holon-context", request.token);
+          init = { ...init, headers };
         }
       }
     }
-    return fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
+    const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent() })));
+    return dispatch(fetch, agent, input, init);
   };
 }
 
