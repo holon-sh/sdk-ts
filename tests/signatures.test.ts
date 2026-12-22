@@ -51,7 +51,7 @@ const list = read(async (_: Record<string, never>, ctx: Context): Promise<{ orde
 /** Says what is open, when anything is. */
 const status = (): string | undefined => undefined;
 /** Clears the orders. */
-const clear = destructive(async (): Promise<void> => {}, { confirm: false });
+const clear = destructive(async (_: Record<string, never>, ctx: Context): Promise<void> => {}, { confirm: () => "Clear every order?", authorize: (_, { principal }) => principal !== null });
 export default defineApp(${info}, { greet, list, status, clear, find, /** Written in place. */ here: (input: { n: 1 | 2 }): { ok: true } => ({ ok: true }) });
 `),
     "orders.ts": `/** Find orders. */
@@ -78,7 +78,7 @@ export const find = (input: {
     list: { description: "List orders.", inputSchema: object({}), outputSchema: object({ orders: { type: "array", items: order } }) },
     // Text is marked, so that a function typed as returning nothing sends nothing.
     status: { description: "Says what is open, when anything is.", text: true },
-    clear: { description: "Clears the orders." },
+    clear: { description: "Clears the orders.", inputSchema: object({}) },
     find: {
       description: "Find orders.", text: true,
       // A member that may be undefined may be left out, since JSON cannot say undefined.
@@ -119,6 +119,8 @@ test("nothing a function did not say is said for it", t => {
   // A result is what the function says it returns, not what its body happens to: a row's columns stay the row's.
   assert.match(refusal(t, `const db = { find: (id: string) => ({ id, passwordHash: "x" }) };\n/** Find. */\nconst f = read(({ id }: { id: string }) => db.find(id));\nexport default defineApp(${info}, { f });\n`), /f result: write the type it returns/);
   assert.match(refusal(t, `/** F. */\nconst f = (): { id: string } | undefined => undefined;\nexport default defineApp(${info}, { f });\n`), /f result: may be nothing/);
+  // Whatever the function asks first: a function with a check is read as it was written, like any other.
+  assert.match(refusal(t, `/** Remove. */\nconst f = destructive(({ id }: { id: string }) => ({ id, row: 1 }), { confirm: () => "Sure?" });\nexport default defineApp(${info}, { f });\n`), /f result: write the type it returns/);
   // A constraint that cannot be kept is refused, not dropped.
   const constraints = refusal(t, `/** F. */\nconst f = (input: { /** N. @minimum one */ n: number; /** M. @integer */ m: number | null; /** D. @default 5 */ d?: number; /** P. @pattern ( */ p: string; /** S. @minimum 1 */ s: string }): string => "";\nexport default defineApp(${info}, { f });\n`);
   for (const line of [/f input\.n: @minimum takes a number, not "one"/, /f input\.m: @integer applies to a number/, /f input\.d: @default is not supported/, /f input\.p: @pattern "\(" is not a regular expression/, /f input\.s: @minimum applies to a number, and this is string/]) assert.match(constraints, line);

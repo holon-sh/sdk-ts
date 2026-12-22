@@ -8,7 +8,7 @@ import { trace } from "./telemetry.js";
 type Awaitable<T> = T | Promise<T>;
 
 /** An app's identity: what its MCP server reports of itself. A server.json has these members too. */
-export interface Manifest { name: string; version: string; title?: string; description?: string; websiteUrl?: string; icons?: Icon[] }
+export interface Manifest { name: string; version: string; description: string; title?: string; websiteUrl?: string; icons?: Icon[] }
 
 /**
  * What a function receives after its input. `principal` is who the call acts for, a person or a service, and `caller`
@@ -45,7 +45,7 @@ export interface Declared<F extends AppFunction> {
   /** Show the app's page with the function's result in MCP Apps hosts, to the model, the page or both. */
   page?: boolean | { visibility: ("model" | "app")[] };
   /** What a model reads beside a structured result, made from a copy of it. Without it, the result as JSON. */
-  content?: (output: Output<F>) => string | ContentBlock[];
+  content?: (output: Output<F>) => Awaitable<string | ContentBlock[]>;
   /** The rest of what `registerTool` takes that is the app's to say, as the MCP SDK defines it. */
   mcp?: { icons?: Icon[]; _meta?: Record<string, unknown> };
 }
@@ -63,6 +63,12 @@ export interface Changing<F extends AppFunction> extends Declared<F> {
 /** A function that may remove or overwrite says whether it asks first. */
 export interface Destroying<F extends AppFunction> extends Changing<F> { confirm: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false }
 
+/**
+ * A function with `authorize` or `confirm`. It runs only when the app is called: calling it from code would skip both,
+ * so its type refuses the call, with this sentence as the reason.
+ */
+export type Guarded<F> = F extends (...args: infer P) => infer R ? (this: "A function with authorize or confirm runs only when the app is called", ...args: P) => R : never;
+
 type Options = Changing<AppFunction>;
 type Effect = "read" | "write" | "destructive";
 const declared = new WeakMap<AppFunction, { effect: Effect; fn: AppFunction; options: Options }>();
@@ -76,6 +82,8 @@ function declare<F extends AppFunction>(effect: Effect, fn: F, options: Options 
   if (declared.has(fn)) throw new TypeError(`A function is declared once: this one is already declared ${declared.get(fn)!.effect}`);
   // Only an object's own members are kept, so one that inherits its checks would lose them unnoticed.
   if (!plain(options)) throw new TypeError(`${effect} takes its options as a plain object`);
+  // What is checked below is what is kept: the object's own members, as they are now.
+  options = { ...options };
   const unknown = unknownKey(options, effect === "read" ? allowed : [...allowed, "idempotent", "confirm"]);
   if (unknown) throw new TypeError(`A ${effect} function does not take ${unknown}`);
   // A check that is named and missing is a mistake, not a function without one.
@@ -88,10 +96,10 @@ function declare<F extends AppFunction>(effect: Effect, fn: F, options: Options 
   const guarded = Boolean(options.authorize || options.confirm);
   // The function is still one, and calling it runs it, unless that would go around what it asks first.
   const made = ((input: never, ctx: Context) => {
-    if (guarded) throw new TypeError("A function with authorize or confirm runs only when the app is called, as testApp calls it: calling it here would skip both. Give its work a function of its own, and call that");
+    if (guarded) throw new TypeError("A function with authorize or confirm runs only when the app is called, as testApp calls it: calling it here would skip both. Code that needs the same work must make the same checks");
     return fn(input, ctx);
   }) as F;
-  declared.set(made, { effect, fn, options: Object.freeze({ ...options }) });
+  declared.set(made, { effect, fn, options: Object.freeze(options) });
   return made;
 }
 
@@ -104,11 +112,17 @@ function declare<F extends AppFunction>(effect: Effect, fn: F, options: Options 
  * const greet = read(({ name }: { name: string }) => ({ result: `Hello, ${name}!` }));
  * ```
  */
-export function read<F extends AppFunction>(fn: F, options?: Declared<F>): F { return declare("read", fn, options as Options); }
+export function read<F extends AppFunction>(fn: F, options?: Declared<F> & { authorize?: never }): F;
+export function read<F extends AppFunction>(fn: F, options: Declared<F>): Guarded<F>;
+export function read(fn: AppFunction, options?: object): unknown { return declare("read", fn, options as Options); }
 /** Declares that a function adds or updates, and removes nothing. */
-export function write<F extends AppFunction>(fn: F, options?: Changing<F>): F { return declare("write", fn, options as Options); }
+export function write<F extends AppFunction>(fn: F, options?: Changing<F> & { authorize?: never; confirm?: false }): F;
+export function write<F extends AppFunction>(fn: F, options: Changing<F>): Guarded<F>;
+export function write(fn: AppFunction, options?: object): unknown { return declare("write", fn, options as Options); }
 /** Declares that a function may remove or overwrite. */
-export function destructive<F extends AppFunction>(fn: F, options: Destroying<F>): F { return declare("destructive", fn, options as Options); }
+export function destructive<F extends AppFunction>(fn: F, options: Destroying<F> & { authorize?: never; confirm: false }): F;
+export function destructive<F extends AppFunction>(fn: F, options: Destroying<F>): Guarded<F>;
+export function destructive(fn: AppFunction, options: object): unknown { return declare("destructive", fn, options as Options); }
 
 /**
  * A failure the caller should read: its message becomes the function's error result, and `data` its structured content,
@@ -152,18 +166,20 @@ export interface AddOptions {
 }
 
 function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer, functions: Readonly<Record<string, AppFunction>>, options: AddOptions = {}): void {
-  const { confirmWithin } = options;
-  if (confirmWithin !== undefined && !(Number.isInteger(confirmWithin) && confirmWithin > 0)) throw new TypeError("confirmWithin is a whole number of seconds, at least 1");
-  const confirmation = sealer(confirmWithin);
+  const unknown = plain(options) ? unknownKey(options, ["page", "request", "confirmWithin"]) : "options that are not a plain object";
+  if (unknown) throw new TypeError(`addFunctions does not take ${unknown}`);
+  const { confirmWithin = 600 } = options;
+  if (!(Number.isInteger(confirmWithin) && confirmWithin > 0)) throw new TypeError("confirmWithin is a whole number of seconds, at least 1");
+  const confirmation = sealer();
   // A confirm's sealed question goes to the function it was asked for and to nothing else, before any check of the
   // app's own: that check sees only the app's own state, and no other tool sees a state it did not make.
   server.server.use("tools/call", (request, ctx, next) => {
     const state = ctx.mcpReq.requestState<unknown>();
-    const asked = (request.params as { name?: unknown } | undefined)?.name;
-    if (typeof state !== "string" || !state.startsWith(SEAL) || typeof asked !== "string" || !Object.hasOwn(functions, asked) || !declared.get(functions[asked]!)?.options.confirm) return next(request, ctx);
-    const mcpReq = { ...ctx.mcpReq, requestState: () => undefined } as typeof ctx.mcpReq;
-    seals.set(mcpReq, state);
-    return next(request, { ...ctx, mcpReq });
+    const called = (request.params as { name?: unknown } | undefined)?.name;
+    if (typeof called !== "string" || !Object.hasOwn(functions, called) || !declared.get(functions[called]!)?.options.confirm) return next(request, ctx);
+    const sealed = typeof state === "string" && state.startsWith(SEAL) ? state : undefined;
+    // It rides on the request itself, under a key of this module's own, so a copy of the request carries it too.
+    return next(request, { ...ctx, mcpReq: { ...ctx.mcpReq, ...(sealed && { requestState: () => undefined }), [asking]: { sealed } } as typeof ctx.mcpReq });
   });
   for (const [name, fn] of Object.entries(functions)) {
     if (!named.test(name)) throw new TypeError(`Function name ${JSON.stringify(name)} must be 1 to 128 of the characters A-Z, a-z, 0-9, _, - and .`);
@@ -174,6 +190,7 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
     const { effect, fn: run = fn, options: stated = {} as Options } = declared.get(fn) ?? {};
     if (stated.page && !options.page) throw new TypeError(`${name} shows the app's page, but the app defines none: give defineApp its page`);
     const output = signature.outputSchema && fromJsonSchema(signature.outputSchema as never, validator);
+    if (stated.content && !output) throw new TypeError(`${name} returns ${signature.text ? "text, which is sent as it is" : "nothing"}: content is for a function that returns an object`);
 
     const call = async (input: unknown, raw: ServerContext): Promise<unknown> => {
       try {
@@ -181,7 +198,8 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
         if (stated.authorize) {
           let allowed: unknown = false;
           try {
-            allowed = await stated.authorize(input as never, ctx);
+            // Each check is given its own copy of the arguments: what one is asked about is what the function gets.
+            allowed = await stated.authorize(structuredClone(input) as never, ctx);
           } catch (error) {
             if (error instanceof ToolError) throw error;
             // A check that fails says no more than one that refuses, or its failing would tell which records exist.
@@ -190,10 +208,14 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
           if (allowed !== true) return failure(`${name} is not allowed for this caller.`);
         }
         if (stated.confirm) {
-          if (options.request?.era === "legacy" && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-          const settled = await confirmation.settle(name, input, await stated.confirm(input as never, ctx), raw);
+          // A connection from before 2026-07-28 is asked in the course of the call, and keeps no state between rounds.
+          const legacy = !((server.server.getNegotiatedProtocolVersion() ?? "") >= "2026-07-28");
+          if (legacy && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
+          const settled = await confirmation.settle(name, input, await stated.confirm(structuredClone(input) as never, ctx), raw, { legacy, within: confirmWithin });
           if (settled !== true) return settled;
         }
+        // A caller who has left is not there to have asked for it.
+        ctx.signal.throwIfAborted();
         const value = await run(input as never, ctx);
         if (!output) {
           // A function typed as returning nothing sends nothing, whatever a value typed any brought back.
@@ -204,14 +226,17 @@ function addFunctions(signatures: Signatures, sealer: Sealer, server: McpServer,
         if (value === undefined) throw new Error(`${name} returned nothing, and its signature says it returns an object`);
         // What is sent is the value as JSON carries it, whatever its toJSON or getters make of it, and of that only
         // what the function's type declares: a row with more columns than its type sends the ones the type names.
-        const sent = await declaredOnly(JSON.parse(JSON.stringify(value)), signature.outputSchema!);
-        const checked = await output["~standard"].validate(sent);
+        let sent: unknown = JSON.parse(JSON.stringify(value));
+        let checked = await output["~standard"].validate(sent);
+        if (checked.issues) checked = await output["~standard"].validate((sent = declaredOnly(sent, signature.outputSchema!)));
         if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
         if (!stated.content) return { structuredContent: sent };
-        const result = { structuredContent: sent, content: JSON.parse(JSON.stringify(blocks(stated.content(structuredClone(sent) as never)))) as unknown };
+        const result = { structuredContent: sent, content: JSON.parse(JSON.stringify(blocks(await stated.content(structuredClone(sent) as never)))) as unknown };
         if (!isCallToolResult(result)) throw new Error(`${name}'s content returned something other than text or content blocks`);
         return result;
       } catch (error) {
+        // A call its caller gave up on did not fail: there is nobody to tell, and nothing to look for in the logs.
+        if (raw.mcpReq.signal.aborted) return failure(`${name} was cancelled.`);
         return failed(name, error);
       }
     };
@@ -279,11 +304,8 @@ export function bind(source: Signatures | (() => Signatures)): { defineApp: Defi
   let read: Signatures | undefined;
   const signatures = () => (read ??= typeof source === "function" ? source() : source);
   // One key seals every question these functions ask, whichever server and request asks it.
-  let sealing: { confirmations: Confirmations; ttlSeconds: number } | undefined;
-  const sealer: Sealer = (ttlSeconds = 600) => {
-    if (sealing && sealing.ttlSeconds !== ttlSeconds) throw new TypeError("confirmWithin differs from the one this app's functions were first added with");
-    return (sealing ??= { confirmations: confirmations(ttlSeconds), ttlSeconds }).confirmations;
-  };
+  let sealing: Confirmations | undefined;
+  const sealer: Sealer = () => (sealing ??= confirmations());
   const add: AddFunctions = (server, functions, options) => addFunctions(signatures(), sealer, server, functions, options);
   const defineApp: DefineApp = (manifest, given, definition = {}) => {
     if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
@@ -299,6 +321,8 @@ export function bind(source: Signatures | (() => Signatures)): { defineApp: Defi
     const options: McpServerOptions = { ...definition.server, extensions: [...(page ? [page] : []), ...(definition.extensions ?? [])] };
     const createServer = (request?: McpRequestContext) => {
       const server = new McpServer(info, options);
+      // What the server refuses before any function runs, such as a request state its own check turns down, is logged too.
+      server.server.onerror ??= error => report("The app's MCP server reported an error", error);
       add(server, functions, { page, request, confirmWithin: definition.confirmWithin });
       const set: unknown = definition.setup?.(server, { request, page });
       if (set && typeof (set as { then?: unknown }).then === "function") throw new TypeError("setup registers what it adds before it returns: it cannot be async");
@@ -307,7 +331,7 @@ export function bind(source: Signatures | (() => Signatures)): { defineApp: Defi
     // A definition the MCP SDK refuses fails here, where the app is defined, and not in its first request.
     void createServer().close();
     // What goes wrong outside a function, such as a setup that throws for one request, is logged like what fails inside one.
-    const handler = createMcpHandler(createServer, { onerror: error => report("The app's MCP handler reported an error", error), ...definition.handler });
+    const handler = createMcpHandler(createServer, { ...definition.handler, onerror: definition.handler?.onerror ?? (error => report("The app's MCP handler reported an error", error)) });
     // The context Holon signed for a request stays with the platform's own calls: nothing an app registers is handed it.
     const fetch: McpHttpHandler["fetch"] = (request, given) => handler.fetch(request, given?.authInfo ? { ...given, authInfo: { ...given.authInfo, token: "" } } : given);
     return Object.freeze({ ...handler, fetch, ...(dist && { frontend: new URL("web/", dist) }), createServer });
@@ -316,28 +340,32 @@ export function bind(source: Signatures | (() => Signatures)): { defineApp: Defi
 }
 
 type Schema = { type?: string; properties?: Record<string, Schema>; additionalProperties?: Schema | boolean; items?: Schema; anyOf?: Schema[] };
-const alternatives = new WeakMap<Schema, ReturnType<typeof fromJsonSchema>>();
+const alternatives = new WeakMap<Schema, ReturnType<typeof validator.getValidator>>();
+const typed = (value: unknown) => (value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
 
-// A value reduced to what a schema read from a type declares. TypeScript lets a value with more members stand for
-// a type with fewer; what is sent is the type's.
-async function declaredOnly(value: unknown, schema: Schema): Promise<unknown> {
+// A value reduced to what a schema read from a type declares, for a value the schema does not accept as it is:
+// TypeScript lets a value with more members stand for a type with fewer, and what is sent is the type's.
+function declaredOnly(value: unknown, schema: Schema): unknown {
   if (schema.anyOf) {
-    for (const alternative of schema.anyOf) {
-      const reduced = await declaredOnly(value, alternative);
-      let checker = alternatives.get(alternative);
-      if (!checker) alternatives.set(alternative, (checker = fromJsonSchema(alternative as never, validator)));
-      if (!(await checker["~standard"].validate(reduced)).issues) return reduced;
+    const fitting = schema.anyOf.filter(alternative => !alternative.type || alternative.type === typed(value) || (alternative.type === "integer" && typeof value === "number"));
+    // Of the alternatives it fits, the one that keeps the most of it: another would leave out what the type declares.
+    let most = value, size = -1;
+    for (const alternative of fitting) {
+      const reduced = declaredOnly(value, alternative), length = JSON.stringify(reduced).length;
+      let check = alternatives.get(alternative);
+      if (!check) alternatives.set(alternative, (check = validator.getValidator(alternative as never)));
+      if (length > size && check(reduced).valid) [most, size] = [reduced, length];
     }
-    return value;
+    return most;
   }
-  if (schema.type === "array" && Array.isArray(value) && schema.items) return Promise.all(value.map(item => declaredOnly(item, schema.items!)));
+  if (schema.type === "array" && Array.isArray(value) && schema.items) return value.map(item => declaredOnly(item, schema.items!));
   if (schema.type !== "object" || !plain(value)) return value;
-  const kept: Record<string, unknown> = {};
+  const kept: [string, unknown][] = [];
   for (const [key, member] of Object.entries(value)) {
     const declares = schema.properties && Object.hasOwn(schema.properties, key) ? schema.properties[key] : schema.additionalProperties;
-    if (declares) kept[key] = declares === true ? member : await declaredOnly(member, declares);
+    if (declares) kept.push([key, declares === true ? member : declaredOnly(member, declares)]);
   }
-  return kept;
+  return Object.fromEntries(kept);
 }
 
 type Failure = CallToolResult & { content: [{ type: "text"; text: string }] };
@@ -347,11 +375,16 @@ const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value
 function context(raw: ServerContext): Context {
   const { principal: admitted, caller, origin } = getContext(raw.http);
   // A principal names who it is; one that does not is nobody.
-  const principal = admitted?.issuer && admitted.subject ? admitted : null;
+  const principal = admitted?.issuer && admitted.subject ? frozen(structuredClone(admitted)) : null;
   const authInfo = raw.http?.authInfo;
   // The context Holon signed for this request stays with the platform's own calls: a tool has no use for it.
   const mcp = authInfo ? { ...raw, http: { ...raw.http, authInfo: { ...authInfo, token: "" } } } : raw;
-  return Object.freeze(Object.defineProperty({ principal, caller, origin, signal: raw.mcpReq.signal } as Context, "mcp", { value: mcp, enumerable: false }));
+  return Object.freeze(Object.defineProperty({ principal, caller: caller && frozen({ ...caller }), origin, signal: raw.mcpReq.signal } as Context, "mcp", { value: mcp, enumerable: false }));
+}
+// Who is calling is the same for every check and for the function: none of them can change it for the next.
+function frozen<T>(value: T): T {
+  if (typeof value === "object" && value !== null) for (const member of Object.values(Object.freeze(value))) frozen(member);
+  return value;
 }
 
 // What a function's failure tells its caller: a ToolError's own words, and of anything else only that it failed.
@@ -389,6 +422,7 @@ function report(what: string, cause: unknown) {
 function entry(what: string, cause: unknown): string {
   const traceId = trace.getActiveSpan()?.spanContext().traceId;
   const lines = [oneLine(what) + (traceId && /[^0]/.test(traceId) ? ` trace=${traceId}` : "")];
+  if (cause === undefined) lines.push("  undefined");
   for (let error = cause, depth = 0; error !== undefined && depth < 5; depth++) {
     if (!(error instanceof Error)) {
       lines.push(`  ${oneLine(typeof error === "string" ? error : Object.prototype.toString.call(error))}`);
@@ -398,7 +432,8 @@ function entry(what: string, cause: unknown): string {
     lines.push(`  ${depth ? "caused by " : ""}${oneLine(`${error.name}: ${message}`)}`);
     // A stack repeats the message, whose text may be its caller's: the frames are what follows it.
     const stack = String(error.stack ?? ""), at = message ? stack.indexOf(message) : -1;
-    const frames = (at < 0 ? stack : stack.slice(at + message.length)).split("\n").filter(frame => /^\s+at /.test(frame));
+    // A message changed since the stack was read is not in it, and nothing then tells the message's own lines from frames.
+    const frames = at < 0 && message ? [stack] : stack.slice(Math.max(at, 0) + (at < 0 ? 0 : message.length)).split("\n").filter(frame => /^\s+at /.test(frame));
     for (const frame of frames.slice(0, 40)) lines.push(`    ${oneLine(frame.trim())}`);
     error = error.cause;
   }
@@ -408,51 +443,55 @@ function entry(what: string, cause: unknown): string {
 const oneLine = (text: string) => text.slice(0, 4096).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 const SEAL = "holon-confirm.";
-interface Asked { tool: string; sent: string; question: string }
+// Where a call's rounds of asking are kept on its request: the sealed state it carried, or what it was asked in passing.
+const asking = Symbol("asking");
+interface Asked { tool: string; sent: string; question: string; until: number }
+interface Rounds { sealed?: string; asked?: Asked }
 interface Confirmations {
   /** True once the caller has accepted this question about these arguments; otherwise the result to return instead of running. */
-  settle(tool: string, sent: unknown, question: string, raw: ServerContext): Promise<true | CallToolResult | InputRequiredResult>;
+  settle(tool: string, sent: unknown, question: string, raw: ServerContext, how: { legacy: boolean; within: number }): Promise<true | CallToolResult | InputRequiredResult>;
 }
-type Sealer = (ttlSeconds?: number) => Confirmations;
-// The sealed state a call carried for a function's confirm, by the request it was taken from.
-const seals = new WeakMap<object, string>();
+type Sealer = () => Confirmations;
 
 /**
  * A function's confirm, over MCP's input_required results. The question a caller accepts is sealed into the request state
- * with the tool, the arguments as sent and the caller it was asked of, so an answer counts only for that. A client
- * cannot answer a question it was never asked, or carry an answer over to other arguments or another caller.
+ * with the tool, the arguments as sent, the caller it was asked of and when it stops counting, so an answer counts only
+ * for that. A client cannot answer a question it was never asked, or carry an answer over to other arguments or another
+ * caller.
  *
  * https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr
  */
-function confirmations(ttlSeconds: number): Confirmations {
+function confirmations(): Confirmations {
   let codec: RequestStateCodec<Asked> | undefined;
   // One process serves every round of a question it asked. The key is made when the first is asked, not when the app is defined.
   const sealed = () => (codec ??= createRequestStateCodec<Asked>({
     key: crypto.getRandomValues(new Uint8Array(32)),
-    ttlSeconds,
+    // Each question says when it stops counting; no answer outlives a day.
+    ttlSeconds: 86400,
     bind: ctx => {
       const { principal, caller } = getContext(ctx.http);
       return canonical([principal?.issuer ?? null, principal?.subject ?? null, principal?.clientId ?? null, principal?.actor ?? null, caller?.app ?? null]);
     },
   }));
   const digest = async (value: unknown) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(value)))).toString("base64url");
-  const made: Confirmations = {
-    async settle(tool, sent, question, raw) {
+  return {
+    async settle(tool, sent, question, raw, { legacy, within }) {
       if (typeof question !== "string" || !question.trim()) throw new Error(`${tool}'s confirm returned no question`);
-      const asking: Asked = { tool, sent: await digest(sent ?? {}), question: await digest(question) };
-      const state = seals.get(raw.mcpReq) ?? raw.mcpReq.requestState<unknown>();
-      const asked = typeof state === "string" && state.startsWith(SEAL) ? await sealed().verify(state.slice(SEAL.length), raw).catch(() => undefined) : undefined;
+      const rounds = (raw.mcpReq as { [asking]?: Rounds })[asking] ?? {};
+      const now = Date.now() / 1000;
+      const this_: Asked = { tool, sent: await digest(sent ?? {}), question: await digest(question), until: now + within };
+      const asked = legacy ? rounds.asked : rounds.sealed ? await sealed().verify(rounds.sealed.slice(SEAL.length), raw).catch(() => undefined) : undefined;
       const answer = inputResponse(raw.mcpReq.inputResponses, "confirm");
-      if (asked?.tool === asking.tool && asked.sent === asking.sent && asked.question === asking.question && answer.kind === "elicit") {
+      if (asked && asked.until >= now && asked.tool === this_.tool && asked.sent === this_.sent && asked.question === this_.question && answer.kind === "elicit") {
         return answer.action === "accept" ? true : failure(`${tool} was not confirmed, so it did nothing.`);
       }
+      if (legacy) rounds.asked = this_;
       return inputRequired({
         inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties: {} } }) },
-        requestState: SEAL + (await sealed().mint(asking, raw)),
+        ...(!legacy && { requestState: SEAL + (await sealed().mint(this_, raw)) }),
       });
     },
   };
-  return made;
 }
 
 // JSON with its members in order, and each number JSON cannot hold under its own name, so two values with one text are one value.

@@ -95,7 +95,11 @@ test("a function says what it does, or says nothing", async t => {
   assert.throws(() => destructive(run, new (class { confirm() { return "Sure?"; } })()), /options as a plain object/);
   // A function that asks first cannot be called around its asking, by a test or by another function.
   const guarded = destructive(run, { confirm: () => "Sure?" });
+  // @ts-expect-error its type refuses the call, and says why
   assert.throws(() => guarded(), /runs only when the app is called/);
+  // What is checked is what is kept, however the options were made.
+  const hidden = Object.defineProperties({}, { authorize: { value: () => false }, confirm: { value: () => "Sure?" } }) as { confirm: false };
+  assert.throws(() => destructive(run, hidden), /says whether it asks first/);
   assert.equal(write(run)(), "done");
   // @ts-expect-error which scopes a function needs is the installation's to say
   assert.throws(() => read(run, { mcp: { scopeChallenge: () => ({ scopes: ["orders:read"] }) } }), /mcp takes icons and _meta/);
@@ -145,7 +149,7 @@ test("a caller reads the failures meant for it, and no others", async t => {
     // What content makes of the result reaches the caller only as text or content blocks, and cannot change the result.
     shown: read(({ id }: { id: string }): { id: string; total: number } => ({ id, total: 5 }), {
       content: output => {
-        if (output.id === "promise") return Promise.resolve("later") as unknown as string;
+        if (output.id === "junk") return { text: "not content" } as unknown as string;
         if (output.id === "grow") Object.assign(output, { passwordHash: "x" });
         return `Order ${output.id}`;
       },
@@ -178,7 +182,7 @@ test("a caller reads the failures meant for it, and no others", async t => {
   for (const id of ["broken", "protocol", "wrong", "bigint", "hostile", "revoked", "long"]) {
     await assert.rejects(app.functions.find({ id }), (error: ToolCallError) => (assert.match(error.text!, told, id), true));
   }
-  await assert.rejects(app.functions.shown({ id: "promise" }), (error: ToolCallError) => (assert.match(error.text!, /^shown failed\. The app's logs have the cause/), true));
+  await assert.rejects(app.functions.shown({ id: "junk" }), (error: ToolCallError) => (assert.match(error.text!, /^shown failed\. The app's logs have the cause/), true));
   assert.deepEqual(await app.callTool({ name: "shown", arguments: { id: "grow" } }).then(result => [result.structuredContent, (result as { content: unknown }).content]), [{ id: "grow", total: 5 }, [{ type: "text", text: "Order grow" }]]);
   assert.equal(await app.functions.quiet({ id: "a1" }), undefined);
   // A caller's own mistake is the caller's to read.
@@ -197,6 +201,34 @@ test("a caller reads the failures meant for it, and no others", async t => {
   const reader = bindApps({ name: "test", version: "0" }, { app: { tools: [], resources: [{ name: "ui://page" }] } }, { app: { endpoint: "http://app.test/mcp", fetch: ((input, init) => unbuilt.fetch(new Request(input, init))) as typeof fetch } }).app;
   t.after(() => reader.close());
   await assert.rejects(reader.resources["ui://page"]!.read(), (error: Error) => (assert.match(error.message, /The app's page has not been built\./), assert.doesNotMatch(error.message, /dist|ENOENT/), true));
+});
+
+test("a result is what its type declares: no more, and no less", async t => {
+  const account = object({ id: text, balance: { type: "number" } }), frozen = object({ id: text, balance: { type: "number" }, frozenBecause: text });
+  const outcome = { anyOf: [object({ ok: { const: true } }), object({ ok: { const: false }, reason: text })] };
+  const { defineApp } = bind({
+    account: { description: "Finds an account.", inputSchema: object(id), outputSchema: object({ account: { anyOf: [account, frozen] }, by: { type: "object", properties: {}, additionalProperties: { type: "number" } } }) },
+    pay: { description: "Pays.", inputSchema: object(id), outputSchema: object({ outcome }) },
+    shown: { description: "Shows.", outputSchema: object({ id: text }) },
+  });
+  const app = await testApp(defineApp(manifest, {
+    // A value that fits a later alternative is sent as that alternative, and one with more than any declares loses only the more.
+    account: read(({ id }: { id: string }): { account: { id: string; balance: number; frozenBecause?: string }; by: Record<string, number> } => ({
+      account: { id, balance: 5, ...(id !== "open" && { frozenBecause: "court order" }), ...(id === "more" && { passwordHash: "x" }) },
+      by: { __proto__: 1, eve: 2 } as Record<string, number>,
+    })),
+    pay: write(({ id }: { id: string }): { outcome: { ok: true } | { ok: false; reason: string } } => ({ outcome: id === "declined" ? { ok: false, reason: "card declined" } : { ok: true } })),
+    // What a model reads beside a result may take its time.
+    shown: read((): { id: string } => ({ id: "a1" }), { content: async output => `Order ${output.id}` }),
+  }));
+  t.after(() => app.close());
+  assert.deepEqual((await app.functions.account({ id: "open" })).account, { id: "open", balance: 5 });
+  assert.deepEqual((await app.functions.account({ id: "frozen" })).account, { id: "frozen", balance: 5, frozenBecause: "court order" });
+  assert.deepEqual((await app.functions.account({ id: "more" })).account, { id: "more", balance: 5, frozenBecause: "court order" });
+  assert.deepEqual(await app.functions.pay({ id: "declined" }), { outcome: { ok: false, reason: "card declined" } });
+  assert.deepEqual((await app.callTool({ name: "shown", arguments: {} }) as { content: unknown }).content, [{ type: "text", text: "Order a1" }]);
+  // content is for a result with members to speak of.
+  assert.throws(() => bind({ look: { description: "Looks.", text: true } }).defineApp(manifest, { look: read(() => "seen", { content: () => "seen" }) }), /look returns text, which is sent as it is: content is for a function that returns an object/);
 });
 
 test("a function is told who Holon admitted, and decides only what the app alone knows", async t => {
@@ -281,11 +313,22 @@ test("confirm runs a function only for what its caller was asked", async t => {
   // The answer to the question that was asked does.
   const done = await app.callTool({ name: "remove", arguments: { id: "a4" }, inputResponses: answer, requestState });
   assert.deepEqual([done.resultType, removed], ["complete", ["a1", "a4"]]);
-  // The same functions keep the time they were first given to answer.
-  const functions = { blank: write(() => "ran", { confirm: () => "Sure?" }) };
-  const { addFunctions } = bind({ blank: { description: "Asks.", text: true } });
-  addFunctions(new McpServer(manifest), functions, { confirmWithin: 60 });
-  assert.throws(() => addFunctions(new McpServer(manifest), functions, { confirmWithin: 1 }), /confirmWithin differs/);
+  // Each check is given its own copy of the arguments, and who is calling cannot be changed for the next.
+  const seen: unknown[] = [];
+  const mutated = bind({ remove: { description: "Removes.", inputSchema: object(id), text: true } }).defineApp(manifest, {
+    remove: destructive(({ id }: { id: string }, { principal }: Context) => (seen.push([id, principal?.subject]), "removed"), {
+      authorize: (input, { principal }) => {
+        input.id = "other";
+        try { (principal as { subject: string }).subject = "eve"; } catch { /* frozen */ }
+        return true;
+      },
+      confirm: input => ((input.id = "another"), "Remove it?"),
+    }),
+  });
+  const mine = await testApp(mutated, { principal: { subject: "ada" } });
+  t.after(() => mine.close());
+  await mine.functions.remove({ id: "mine" }, { elicit: accept });
+  assert.deepEqual(seen, [["mine", "ada"]]);
 });
 
 test("the MCP SDK's own tools keep working beside an app's functions", async t => {
@@ -317,6 +360,12 @@ test("the MCP SDK's own tools keep working beside an app's functions", async t =
   // The app's own check sees its own state, and not the sealed question of a confirm.
   assert.equal(await client.functions.remove({}, { elicit: accept }), "removed");
   assert.deepEqual(verified, ["step-2"]);
+  // A middleware of the app's own that passes a copy of the request on does not lose a confirm's question.
+  const copying = await testApp(defineApp(manifest, { remove: destructive(() => "removed", { confirm: () => "Remove it?" }) }, {
+    setup: server => void server.server.use("tools/call", (request, ctx, next) => next(request, { ...ctx, mcpReq: { ...ctx.mcpReq } })),
+  }));
+  t.after(() => copying.close());
+  assert.equal(await copying.functions.remove({}, { elicit: accept }), "removed");
   // And it sees every state sent to its own tools, whatever the state calls itself: a confirm's prefix opens nothing.
   await assert.rejects(client.callTool({ name: "purge" as never, arguments: { id: "a3" } as never, inputResponses: yes, requestState: "holon-confirm.forged" }), /requestState/);
   const { requestState: sealed } = (await client.callTool({ name: "remove", arguments: {} })) as { requestState: string };

@@ -294,7 +294,11 @@ export function derive(root: string): Derived | undefined {
             continue;
           }
         }
-        const type = checker.getTypeAtLocation(value);
+        // A function declared with read, write or destructive is read as it was written, inside the declaration: the
+        // declaration's own type says how it may be called, not what its author wrote.
+        const site = unwrapped(inline ? value : declaration && ast.isVariableDeclaration(declaration) ? declaration.initializer : undefined);
+        const written = site && ast.isCallExpression(site) && ast.isIdentifier(site.expression) && /^(?:read|write|destructive)$/.test(site.expression.text) ? unwrapped(site.arguments[0]) : undefined;
+        const type = checker.getTypeAtLocation(written ?? value);
         const calls: Any[] = checker.getSignaturesOfType(type, SignatureKind.Call);
         if (calls.length !== 1) {
           refused.push(`${name}: ${calls.length ? "a function with overloads has no one signature" : "is not a function"}`);
