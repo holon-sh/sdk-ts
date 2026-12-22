@@ -68,6 +68,8 @@ const allowed = ["title", "authorize", "page", "content", "mcp"];
 
 function declare<F extends AppFunction>(effect: "read" | "write" | "destructive", fn: F, options: Options = {}): F {
   if (typeof fn !== "function") throw new TypeError(`${effect} takes the function it declares`);
+  // A second declaration would replace the first, and with it what the first asks before the function runs.
+  if (declared.has(fn)) throw new TypeError(`A function is declared once: this one is already declared ${declared.get(fn)!.effect}`);
   const unknown = Object.keys(options).find(key => !(effect === "read" ? allowed : [...allowed, "idempotent", "confirm"]).includes(key));
   if (unknown) throw new TypeError(`A ${effect} function does not take ${unknown}`);
   if (effect === "destructive" && options.confirm !== false && typeof options.confirm !== "function") throw new TypeError("A destructive function says whether it asks first: give confirm a question, or false");
@@ -156,9 +158,12 @@ function addFunctions(signatures: Signatures, server: McpServer, functions: Read
           if (value !== undefined && typeof value !== "string") throw new Error(`${name} returned a value its signature does not describe: it returns text or nothing`);
           return { content: value === undefined ? [] : blocks(value) };
         }
-        const checked = await output["~standard"].validate(value);
+        if (value === undefined) throw new Error(`${name} returned nothing, and its signature says it returns an object`);
+        // What is checked is what is sent: the value as JSON carries it, whatever its toJSON or getters make of it.
+        const sent: unknown = JSON.parse(JSON.stringify(value));
+        const checked = await output["~standard"].validate(sent);
         if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
-        return { structuredContent: value, ...(stated.content && { content: blocks(stated.content(value as never)) }) };
+        return { structuredContent: sent, ...(stated.content && { content: blocks(stated.content(sent as never)) }) };
       } catch (error) {
         // The two errors the MCP SDK answers itself, with what a client acts on.
         if (error instanceof ProtocolError && (error.code === ProtocolErrorCode.UrlElicitationRequired || error.code === ProtocolErrorCode.MissingRequiredClientCapability)) throw error;

@@ -86,6 +86,8 @@ test("a function says what it does, or says nothing", async t => {
   assert.throws(() => read(run, { idempotent: true }), /read function does not take idempotent/);
   // @ts-expect-error a destructive function says whether it asks first
   assert.throws(() => destructive(run), /says whether it asks first/);
+  // A function is declared once: a second declaration would drop what the first asks before the function runs.
+  assert.throws(() => read(destructive(run, { confirm: () => "Sure?" })), /declared once: this one is already declared destructive/);
   // @ts-expect-error who may reach a function is the installation's to say, not the function's
   assert.throws(() => read(run, { signedIn: true }), /does not take signedIn/);
   // @ts-expect-error and so is what it may reach
@@ -120,6 +122,8 @@ test("a caller reads the failures meant for it, and no others", async t => {
       if (id === "wrong") return { ...row, total: "five" as unknown as number };
       // The compiler lets a value with more members through; the signature does not.
       if (id === "more") return Object.assign({ passwordHash: "x" }, row);
+      // Nor does it see what a value turns into as JSON.
+      if (id === "json") return Object.assign(Object.create({ toJSON: () => ({ ...row, passwordHash: "x" }) }), row);
       return row;
     }),
   }, { page: dist }));
@@ -130,13 +134,13 @@ test("a caller reads the failures meant for it, and no others", async t => {
     return true;
   });
   const told = /^find failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/;
-  for (const id of ["broken", "protocol", "wrong", "more"]) {
+  for (const id of ["broken", "protocol", "wrong", "more", "json"]) {
     await assert.rejects(app.functions.find({ id }), (error: ToolCallError) => (assert.match(error.text!, told, id), true));
   }
   // A caller's own mistake is the caller's to read.
   await assert.rejects(app.functions.find({ id: 7 as unknown as string }), /Input validation error/);
   // The cause is in the log, under the reference the caller was given, as one entry no message can forge another in.
-  assert.equal(logged.length, 4);
+  assert.equal(logged.length, 5);
   assert.match(logged[0]!, /^find failed \([0-9a-f-]{36}\)\n  Error: connect ECONNREFUSED 10\.0\.3\.7:5432\\u000aorders failed \(forged\)\n    at /);
   assert.match(logged[2]!, /returned a value its signature does not describe/);
   assert.ok(logged.every(entry => !/sk-live-123/.test(entry)));
