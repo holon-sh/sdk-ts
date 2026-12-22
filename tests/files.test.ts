@@ -220,14 +220,19 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
 
-test("discovery auth challenges (1001/1002) are deferred so file calls reach tools/call URL elicitation and inline bytes after approval", { timeout: 10000 }, async t => {
-  const elicited: string[] = [];
+test("discovery auth challenges (1001/1002) defer to tools/call elicitation, preserve bound continuations, and honor cancellation and timeout", { timeout: 10000 }, async t => {
   let authorized = false;
-  let receivedData: string | undefined;
+  let requestState: string | undefined;
+  let stallAfterElicit = false;
+  let deferredDiscoverHit = false;
+  const elicited: string[] = [];
+  let firstArgs: string | undefined;
+  let retryArgs: Record<string, { data?: string }> | undefined;
   const server = createServer(async (req, res) => {
-    const body = JSON.parse((await readBody(req)).toString()) as { id: number; method: string; params?: { arguments?: { file?: { data?: string } }; inputResponses?: Record<string, unknown> } };
+    const body = JSON.parse((await readBody(req)).toString()) as { id: number; method: string; params?: { arguments?: Record<string, { data?: string }>; inputResponses?: Record<string, unknown> } };
     res.setHeader("content-type", "application/json");
     if (body.method === "server/discover") {
+      if (stallAfterElicit) { deferredDiscoverHit = true; return; }
       if (!authorized) {
         res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1002, message: "Let caller act as you" } }));
         return;
@@ -240,6 +245,7 @@ test("discovery auth challenges (1001/1002) are deferred so file calls reach too
       return;
     }
     if (body.method === "tools/call" && !body.params?.inputResponses) {
+      firstArgs = JSON.stringify(body.params?.arguments);
       res.writeHead(200).end(JSON.stringify({
         jsonrpc: "2.0",
         id: body.id,
@@ -251,29 +257,58 @@ test("discovery auth challenges (1001/1002) are deferred so file calls reach too
               params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" },
             },
           },
-          requestState: "allow-state",
+          ...(requestState !== undefined && { requestState }),
         },
       }));
       return;
     }
-    receivedData = body.params?.arguments?.file?.data;
+    retryArgs = body.params?.arguments;
     res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } }));
   });
   const endpoint = await listen(t, server);
   environment(t, { FILES_MCP_URL: endpoint });
-
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
-  const result = await client.tools.save(
+
+  // Stateless auth prompt (no requestState): deferred discovery encodes inline bytes after approval.
+  const ok = await client.tools.save(
     { file: new Blob(["hello"], { type: "text/plain" }) },
-    {
-      elicit: params => {
-        if (params.mode === "url") elicited.push(params.url);
-        authorized = true;
-        return { action: "accept" };
-      },
-    },
+    { elicit: params => { if (params.mode === "url") elicited.push(params.url); authorized = true; return { action: "accept" }; } },
   ) as CompleteResult<unknown>;
-  assert.equal(textOf(result), "done");
+  assert.equal(textOf(ok), "done");
   assert.deepEqual(elicited, ["https://console.example/delegations"]);
-  assert.equal(receivedData, Buffer.from("hello").toString("base64"));
+  assert.equal(retryArgs?.file?.data, Buffer.from("hello").toString("base64"));
+
+  // Stateful continuation (requestState present): arguments remain unchanged.
+  authorized = false;
+  requestState = "bound-state";
+  await client.tools.save(
+    { file: new Blob(["hello"], { type: "text/plain" }) },
+    { elicit: () => { authorized = true; return { action: "accept" }; } },
+  );
+  assert.equal(JSON.stringify(retryArgs), firstArgs);
+
+  // Abort during elicitation rejects without starting deferred discovery.
+  authorized = false;
+  requestState = undefined;
+  const controller = new AbortController();
+  await assert.rejects(
+    client.tools.save(
+      { file: new Blob(["hello"], { type: "text/plain" }) },
+      { signal: controller.signal, elicit: () => { stallAfterElicit = true; controller.abort(new Error("cancelled")); return { action: "cancel" }; } },
+    ),
+    /cancelled/,
+  );
+  assert.equal(deferredDiscoverHit, false);
+
+  // Stalled deferred discovery honors the caller's timeout.
+  authorized = false;
+  stallAfterElicit = false;
+  await assert.rejects(
+    client.tools.save(
+      { file: new Blob(["hello"], { type: "text/plain" }) },
+      { timeout: 150, elicit: () => { stallAfterElicit = true; return { action: "accept" }; } },
+    ),
+    /timed out/i,
+  );
+  assert.equal(deferredDiscoverHit, true);
 });
