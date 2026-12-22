@@ -13,7 +13,7 @@ export interface Connection {
   resolved: EndpointBinding;
   authorization?: string;
   ready: Promise<void>;
-  capabilities(): Promise<ServerCapabilities | undefined>;
+  capabilities(signal?: AbortSignal): Promise<ServerCapabilities | undefined>;
   close(): Promise<void>;
 }
 
@@ -136,7 +136,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     await transport.close();
     throw error;
   });
-  const capabilities = prior ? async () => (await client.discover()).capabilities : async () => client.getServerCapabilities();
+  const capabilities = prior ? async (signal?: AbortSignal) => (await client.discover({ signal })).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
     resolved,

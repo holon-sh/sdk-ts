@@ -522,4 +522,34 @@ test("environment-bound event subscriptions and resource watches stop when their
 
   assert.deepEqual(implicitIds, ["during"]);
   assert.ok(explicitIds.includes("after"));
+
+  // Disconnecting while watch capability discovery is in flight settles immediately.
+  let discoverSeen!: () => void;
+  const discoverArrived = new Promise<void>(resolve => (discoverSeen = resolve));
+  let releaseDiscover!: () => void;
+  const discoverDone = new Promise<void>(resolve => (releaseDiscover = resolve));
+  t.after(() => releaseDiscover());
+  const slowDiscover = await start(t, {
+    default: {
+      fetch: async () => {
+        discoverSeen();
+        await discoverDone;
+        return new Response(null, { status: 204 });
+      },
+    },
+  });
+  environment(t, { PEER_MCP_URL: `${slowDiscover}/mcp` });
+  let stalledWatch!: Promise<void>;
+  const stallOrigin = await start(t, {
+    default: {
+      fetch: async () => {
+        stalledWatch = peers.peer.resources[uri].watch(() => {});
+        void stalledWatch.catch(() => {});
+        await discoverArrived;
+        return new Response(null, { status: 204 });
+      },
+    },
+  }, { HOLON_PLATFORM: "1" });
+  await globalThis.fetch(`${stallOrigin}/mcp`, { method: "POST", headers: { "x-holon-context": aliceToken }, body: "{}" });
+  await assert.rejects(stalledWatch, /after its request has ended/);
 });
