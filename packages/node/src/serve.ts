@@ -48,12 +48,10 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   // After the app's module has loaded, so an OpenTelemetry SDK it registered itself stays.
   const telemetry = await setupTelemetry();
-  // A directory's URL ends in `/`. Without it, a name would resolve beside the directory instead of in it.
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
-  const answering = new Map<ServerResponse, Answering>();
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
-    respond(handler, HOLON_PLATFORM === "1", directory, req, res, answering).catch((error: unknown) => {
+    respond(handler, HOLON_PLATFORM === "1", directory, req, res).catch((error: unknown) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
@@ -65,9 +63,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
     const closing = new Promise(resolve => server.close(resolve));
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
-    const closed = Array.from(answering, ([res, { end }]) => end && (end(), new Promise(resolve => res.once("close", resolve))));
-    await Promise.race([Promise.all(closed), deadline]);
-    await handler.close?.().catch((error: unknown) => console.error(error));
+    await Promise.race([handler.close?.().catch((error: unknown) => console.error(error)), deadline]);
     await closing;
     await telemetry.shutdown();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
@@ -81,7 +77,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   return server;
 }
 
-async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse, answering: Map<ServerResponse, Answering>) {
+async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   // A name is one segment: no slash, encoded or not, and only valid percent-escapes.
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
@@ -94,10 +90,8 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const { token, authenticated, authInfo } = admitted;
     const request: Answering = { token, authenticated, ended: false };
     const gone = new AbortController();
-    answering.set(res, request);
     res.on("close", () => {
       if (!res.writableEnded) gone.abort();
-      answering.delete(res);
     });
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))

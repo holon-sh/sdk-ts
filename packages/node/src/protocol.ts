@@ -114,7 +114,7 @@ export interface ToolClient<I, O, R, A, D> {
   /** Experimental MCP extensions. They follow drafts that are still changing, so what is here may change with them. */
   readonly ext: {
     /**
-     * MCP Events, the draft extension of the Triggers & Events Working Group. subscribe resolves once the server has
+     * MCP Events (SEP-3415, protocol revision 2026-07-28 and later). subscribe resolves once the server has
      * confirmed the subscription, then reconnects and resumes from its cursor by itself, and rejects when the server
      * offers no such event. A server that refuses or ends the subscription rejects it, or iterating it, with a
      * ProtocolError carrying the server's code and data. A contract types an event's arguments and data by its name,
