@@ -1,14 +1,54 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
 import type { TestContext } from "node:test";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
+
+const repository = dirname(import.meta.dirname);
+
+export function environment(t: TestContext, variables: Record<string, string>) {
+  const saved = process.env;
+  process.env = { ...saved, ...variables };
+  t.after(() => { process.env = saved; });
+}
+
+export async function readBody(stream: AsyncIterable<Buffer | string>): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  return Buffer.concat(chunks);
+}
+
+export function withHeaders(extra: Record<string, string>, initExtra?: RequestInit): typeof fetch {
+  return (input, init) => fetch(input, { ...init, ...initExtra, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
+}
+
+export async function connectClient(t: TestContext, endpoint: string, { name = "test", headers }: { name?: string; headers?: Record<string, string> } = {}): Promise<Client> {
+  const client = new Client({ name, version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint), headers ? { fetch: withHeaders(headers) } : undefined));
+  t.after(() => client.close());
+  return client;
+}
+
+export async function spawnServe(t: TestContext, entry: string, env: Record<string, string> = {}) {
+  const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
+  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), entry], {
+    env: { ...process.env, PORT: "0", ...env },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const origin = /http:\/\/[^/]+/.exec((await lines.next()).value)![0];
+  return { child, origin };
+}
 
 export function temporary(t: TestContext): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "holon-sdk-")));
