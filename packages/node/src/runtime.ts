@@ -1,11 +1,11 @@
 import { isInputRequiredResult, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Tool } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool } from "@modelcontextprotocol/client";
+import type { IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
-import { isCreateTaskResult, tasks } from "./ext/tasks.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, sleep, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
-import { ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import { RESERVED, ToolCallError } from "./protocol.js";
+import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
 export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
@@ -75,17 +75,16 @@ function defaultValidator(schema: object): Check {
 export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeHolonClient } & { readonly [A in O]: OwnClient<Arguments> } {
   const apps: Record<string, RuntimeHolonClient | OwnClient<Arguments>> = Object.create(null);
   for (const [name, contract] of Object.entries(requires)) {
-    const base = client(endpointLink(identity, name, () => environment(name)), contract);
+    const view = (override?: IdentityOverride) => client(endpointLink(identity, name, () => environment(name, override)), contract);
     apps[name] = Object.freeze({
-      ...base,
+      ...view(),
       actAs: (subject: string, options?: { actor?: string }) => {
         const trimmed = typeof subject === "string" ? subject.trim() : "";
         if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
         const rawActor = options?.actor?.trim();
-        const actor = rawActor && rawActor !== own ? rawActor : undefined;
-        return client(endpointLink(identity, name, () => environment(name, { kind: "user", subject: trimmed, actor })), contract);
+        return view({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined });
       },
-      asApp: () => client(endpointLink(identity, name, () => environment(name, { kind: "app" })), contract),
+      asApp: () => view({ kind: "app" }),
     });
   }
   if (own !== undefined) apps[own] = ownClient(own);
@@ -118,7 +117,15 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
     ...calls,
     resources: resources(link, contract, expect),
     ...(!link.hosted && {
-      ...tasks(link, startTask),
+      startTask,
+      getTask: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
+        const task = await connection.client.request({ method: "tasks/get", params: { taskId } }, unchecked<Task>(), patient(options));
+        return task.status === "completed" ? { ...task, result: await downloads(task.result, connection) } : task;
+      }, { tasks: true }),
+      updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) =>
+        link.connected(options, ({ client }) => client.request({ method: "tasks/update", params: { taskId, inputResponses } }, unchecked<Result>(), patient(options)), { tasks: true }),
+      cancelTask: (taskId: string, options?: CallOptions) =>
+        link.connected(options, ({ client }) => client.request({ method: "tasks/cancel", params: { taskId } }, unchecked<Result>(), patient(options)), { tasks: true }),
       listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
       ext: Object.freeze({ events: events(link, contract, expect) }),
       close: link.close,
@@ -126,7 +133,10 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
   });
 }
 
-const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
+const reserved = new Set<string>(RESERVED);
+
+const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
+  typeof value === "object" && value !== null && "resultType" in value && value.resultType === "task";
 
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
 
@@ -163,12 +173,9 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
           next = { ...retry, requestState };
           continue;
         }
-        if (isCreateTaskResult(result)) {
-          if (acceptTask) return result;
-          throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'task' for tools/call", { resultType: "task", method: "tools/call" });
-        }
-        if (isUploadRequiredResult(result)) {
-          throw new SdkError(SdkErrorCode.UnsupportedResultType, "Unsupported result type 'upload_required' for tools/call", { resultType: "upload_required", method: "tools/call" });
+        if (isCreateTaskResult(result) && acceptTask) return result;
+        if (isCreateTaskResult(result) || isUploadRequiredResult(result)) {
+          throw new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type '${result.resultType}' for tools/call`, { resultType: result.resultType, method: "tools/call" });
         }
         if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
         const inputResponses: InputResponses = {};
