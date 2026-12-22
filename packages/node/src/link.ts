@@ -209,6 +209,16 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
+export function scopedSignal(signal: AbortSignal | undefined, scopeSignal: AbortSignal | undefined): AbortSignal | undefined {
+  return signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+}
+
+export function throwIfScopeEnded(scopeSignal: AbortSignal | undefined, signal?: AbortSignal): void {
+  if (scopeSignal?.aborted && !signal?.aborted) {
+    throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+  }
+}
+
 export function patient(options?: CacheableRequestOptions): CacheableRequestOptions {
   return options?.timeout === undefined
     ? { ...options, timeout: 2 ** 31 - 1 }

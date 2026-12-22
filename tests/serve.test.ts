@@ -403,10 +403,14 @@ test("environment-bound event subscriptions and resource watches stop when their
   let implicitLoop!: Promise<void>;
   let explicitSub!: Awaited<ReturnType<typeof peers.peer.ext.events.subscribe>>;
   let watchPromise!: Promise<void>;
-  let firstWatch!: () => void;
-  const watchReady = new Promise<void>(resolve => (firstWatch = resolve));
+  const watchReady = Promise.withResolvers<void>();
+  const duringSeen = Promise.withResolvers<void>();
+  const discoverArrived = Promise.withResolvers<void>();
+  const discoverDone = Promise.withResolvers<void>();
+  t.after(() => discoverDone.resolve());
   const explicitStop = new AbortController();
   t.after(() => explicitStop.abort());
+  let stalledWatch!: Promise<void>;
 
   const appHandler = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
@@ -414,18 +418,39 @@ test("environment-bound event subscriptions and resource watches stop when their
       const implicitSub = await peers.peer.ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push" });
       explicitSub = await peers.peer.actAs("alice").ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push", signal: explicitStop.signal });
       implicitLoop = (async () => {
-        for await (const item of implicitSub) implicitIds.push(item.eventId);
+        for await (const item of implicitSub) {
+          implicitIds.push(item.eventId);
+          if (item.eventId === "during") duringSeen.resolve();
+        }
       })();
-      watchPromise = peers.peer.resources[uri].watch(() => { firstWatch(); });
+      watchPromise = peers.peer.resources[uri].watch(() => { watchReady.resolve(); });
       void watchPromise.catch(() => {});
-      await watchReady;
+      await watchReady.promise;
       await said.emit({ eventId: "during", data: { text: "during" } });
-      while (!implicitIds.includes("during")) await new Promise(resolve => setTimeout(resolve, 10));
+      await duringSeen.promise;
       return { content: [] };
     });
     return server;
   });
-  const origin = await start(t, { default: appHandler }, { HOLON_PLATFORM: "1" });
+  const origin = await start(t, {
+    default: {
+      fetch: async (req, opts) => {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === "/mcp/stall-peer") {
+          discoverArrived.resolve();
+          await discoverDone.promise;
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/mcp/stall-watch") {
+          stalledWatch = peers.peer.resources[uri].watch(() => {});
+          void stalledWatch.catch(() => {});
+          await discoverArrived.promise;
+          return new Response(null, { status: 204 });
+        }
+        return appHandler.fetch(req, opts);
+      },
+    },
+  }, { HOLON_PLATFORM: "1" });
   const aliceToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
 
   await call(origin, "start_streams", { "x-holon-context": aliceToken });
@@ -446,32 +471,7 @@ test("environment-bound event subscriptions and resource watches stop when their
   assert.ok(explicitIds.includes("after"));
 
   // Disconnecting while watch capability discovery is in flight settles immediately.
-  let discoverSeen!: () => void;
-  const discoverArrived = new Promise<void>(resolve => (discoverSeen = resolve));
-  let releaseDiscover!: () => void;
-  const discoverDone = new Promise<void>(resolve => (releaseDiscover = resolve));
-  t.after(() => releaseDiscover());
-  const slowDiscover = await start(t, {
-    default: {
-      fetch: async () => {
-        discoverSeen();
-        await discoverDone;
-        return new Response(null, { status: 204 });
-      },
-    },
-  });
-  environment(t, { PEER_MCP_URL: `${slowDiscover}/mcp` });
-  let stalledWatch!: Promise<void>;
-  const stallOrigin = await start(t, {
-    default: {
-      fetch: async () => {
-        stalledWatch = peers.peer.resources[uri].watch(() => {});
-        void stalledWatch.catch(() => {});
-        await discoverArrived;
-        return new Response(null, { status: 204 });
-      },
-    },
-  }, { HOLON_PLATFORM: "1" });
-  await globalThis.fetch(`${stallOrigin}/mcp`, { method: "POST", headers: { "x-holon-context": aliceToken }, body: "{}" });
+  environment(t, { PEER_MCP_URL: `${origin}/mcp/stall-peer` });
+  await globalThis.fetch(`${origin}/mcp/stall-watch`, { method: "POST", headers: { "x-holon-context": aliceToken }, body: "{}" });
   await assert.rejects(stalledWatch, /after its request has ended/);
 });

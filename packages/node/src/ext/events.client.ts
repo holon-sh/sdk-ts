@@ -1,5 +1,5 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
 import type { Contract, RuntimeClient } from "../runtime.js";
 
@@ -31,10 +31,8 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     signal?.throwIfAborted();
     const resolved = link.endpoint();
     const { scopeSignal } = resolved;
-    if (scopeSignal?.aborted) {
-      throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-    }
-    const stopSignal = signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+    throwIfScopeEnded(scopeSignal, signal);
+    const stopSignal = scopedSignal(signal, scopeSignal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, { extensions: [ext], discover: true });
     const pollBatches: Array<{ remaining: number; cursor: string | null }> = [];
@@ -76,9 +74,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
       );
     } catch (error) {
       await connection.close();
-      if (scopeSignal?.aborted && !signal?.aborted) {
-        throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-      }
+      throwIfScopeEnded(scopeSignal, signal);
       throw error;
     }
 

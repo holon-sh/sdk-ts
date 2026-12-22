@@ -3,7 +3,7 @@ import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, 
 import type { IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
-import { endpointLink, environment, hostedLink, patient, schemas, sleep, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
+import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { RESERVED, ToolCallError } from "./protocol.js";
 import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
@@ -220,10 +220,8 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
       const { scopeSignal } = resolved;
-      if (scopeSignal?.aborted && !signal?.aborted) {
-        throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-      }
-      const stopSignal = signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+      throwIfScopeEnded(scopeSignal, signal);
+      const stopSignal = scopedSignal(signal, scopeSignal);
       for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
         const current = link.connect(resolved);
         let failure: unknown;
@@ -247,9 +245,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
           await current.close();
         }
         if (signal?.aborted) return;
-        if (scopeSignal?.aborted) {
-          throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
-        }
+        throwIfScopeEnded(scopeSignal, signal);
         if (failure && !established) throw failure;
       }
     };
