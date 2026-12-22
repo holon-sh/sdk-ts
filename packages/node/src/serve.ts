@@ -77,7 +77,7 @@ const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
 };
 
 function closeUnread(req: IncomingMessage, res: ServerResponse) {
-  if (!req.complete) {
+  if (!req.complete && (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) > 0)) {
     res.setHeader("connection", "close");
     req.resume();
   }

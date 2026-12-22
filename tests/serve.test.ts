@@ -316,6 +316,16 @@ test("serve closes unread POST bodies cleanly and revokes caller identity before
   assert.equal(oversized.connection, "close");
   const followUp = await send("ok");
   assert.deepEqual([followUp.status, followUp.text], [200, "ok"]);
+  const missingResp = await new Promise<{ status: number | undefined; connection: string | undefined }>((resolve, reject) => {
+    const req = request(`${rejectOrigin}/missing`, { method: "GET", agent }, res => {
+      res.resume();
+      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(missingResp.status, 404);
+  assert.notEqual(missingResp.connection, "close");
 
   const peer = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
