@@ -1,5 +1,5 @@
-import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, Icon, InputRequiredResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ScopeChallengeHandler, ServerContext, ServerExtension, ToolAnnotations } from "@modelcontextprotocol/server";
+import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, Icon, InputRequiredResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ServerExtension, ToolAnnotations } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type Caller, type Principal } from "./context.js";
 import { createPage, type Page } from "./page.js";
@@ -38,15 +38,16 @@ export interface Declared<F extends AppFunction> {
   title?: string;
   /**
    * Whether this caller may use the function with this input, by what only the app knows, such as who owns a record.
-   * It is asked before `confirm` and the function. Who may reach the function at all is set on the installation.
+   * It is asked before `confirm` and the function, and only `true` allows. Who may reach the function at all, and with
+   * which scopes or from which apps, is set on the installation and changes without the code: it is not decided here.
    */
   authorize?: (input: Input<F>, ctx: Context) => Awaitable<boolean>;
   /** Show the app's page with the function's result in MCP Apps hosts, to the model, the page or both. */
   page?: boolean | { visibility: ("model" | "app")[] };
-  /** What a model reads beside a structured result. Without it, the result as JSON. */
+  /** What a model reads beside a structured result, made from a copy of it. Without it, the result as JSON. */
   content?: (output: Output<F>) => string | ContentBlock[];
-  /** The rest of what `registerTool` takes, as the MCP SDK defines it. */
-  mcp?: { icons?: Icon[]; scopeChallenge?: ScopeChallengeHandler; _meta?: Record<string, unknown> };
+  /** The rest of what `registerTool` takes that is the app's to say, as the MCP SDK defines it. */
+  mcp?: { icons?: Icon[]; _meta?: Record<string, unknown> };
 }
 /** What a function that changes something may add. */
 export interface Changing<F extends AppFunction> extends Declared<F> {
@@ -55,7 +56,7 @@ export interface Changing<F extends AppFunction> extends Declared<F> {
   /**
    * Ask the caller before running, with the question this returns. The function is called only for an accept of that
    * question about those arguments from that caller. An accept can be sent again until it expires, so a function that
-   * must not repeat keeps its own record.
+   * must not repeat keeps its own record. Callers admitted without an identity are one caller.
    */
   confirm?: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false;
 }
@@ -63,20 +64,34 @@ export interface Changing<F extends AppFunction> extends Declared<F> {
 export interface Destroying<F extends AppFunction> extends Changing<F> { confirm: ((input: Input<F>, ctx: Context) => Awaitable<string>) | false }
 
 type Options = Changing<AppFunction>;
-const declared = new WeakMap<AppFunction, { effect: "read" | "write" | "destructive"; options: Options }>();
+type Effect = "read" | "write" | "destructive";
+const declared = new WeakMap<AppFunction, { effect: Effect; fn: AppFunction; options: Options }>();
 const allowed = ["title", "authorize", "page", "content", "mcp"];
+const unknownKey = (given: object, known: readonly string[]) => Object.keys(given).find(key => !known.includes(key));
+const plain = (value: unknown): value is object => typeof value === "object" && value !== null && [Object.prototype, null].includes(Object.getPrototypeOf(value) as object | null);
 
-function declare<F extends AppFunction>(effect: "read" | "write" | "destructive", fn: F, options: Options = {}): F {
+function declare<F extends AppFunction>(effect: Effect, fn: F, options: Options = {}): F {
   if (typeof fn !== "function") throw new TypeError(`${effect} takes the function it declares`);
   // A second declaration would replace the first, and with it what the first asks before the function runs.
   if (declared.has(fn)) throw new TypeError(`A function is declared once: this one is already declared ${declared.get(fn)!.effect}`);
-  const unknown = Object.keys(options).find(key => !(effect === "read" ? allowed : [...allowed, "idempotent", "confirm"]).includes(key));
+  // Only an object's own members are kept, so one that inherits its checks would lose them unnoticed.
+  if (!plain(options)) throw new TypeError(`${effect} takes its options as a plain object`);
+  const unknown = unknownKey(options, effect === "read" ? allowed : [...allowed, "idempotent", "confirm"]);
   if (unknown) throw new TypeError(`A ${effect} function does not take ${unknown}`);
-  if (effect === "destructive" && options.confirm !== false && typeof options.confirm !== "function") throw new TypeError("A destructive function says whether it asks first: give confirm a question, or false");
+  // A check that is named and missing is a mistake, not a function without one.
+  for (const key of ["authorize", "confirm", "content"] as const) {
+    if (key in options && typeof options[key] !== "function" && !(key === "confirm" && options[key] === false)) throw new TypeError(`${key} is a function${key === "confirm" ? ", or false" : ""}`);
+  }
+  if (effect === "destructive" && !("confirm" in options)) throw new TypeError("A destructive function says whether it asks first: give confirm a question, or false");
+  if (options.mcp !== undefined && (!plain(options.mcp) || unknownKey(options.mcp, ["icons", "_meta"]))) throw new TypeError("mcp takes icons and _meta");
   if (options.mcp?._meta && "ui" in options.mcp._meta) throw new TypeError("page names a function's view: leave ui out of _meta");
-  // The function is still one: calling it runs it. What it declares is kept beside it.
-  const made = ((input: never, ctx: Context) => fn(input, ctx)) as F;
-  declared.set(made, { effect, options: Object.freeze({ ...options }) });
+  const guarded = Boolean(options.authorize || options.confirm);
+  // The function is still one, and calling it runs it, unless that would go around what it asks first.
+  const made = ((input: never, ctx: Context) => {
+    if (guarded) throw new TypeError("A function with authorize or confirm runs only when the app is called, as testApp calls it: calling it here would skip both. Give its work a function of its own, and call that");
+    return fn(input, ctx);
+  }) as F;
+  declared.set(made, { effect, fn, options: Object.freeze({ ...options }) });
   return made;
 }
 
@@ -96,9 +111,9 @@ export function write<F extends AppFunction>(fn: F, options?: Changing<F>): F { 
 export function destructive<F extends AppFunction>(fn: F, options: Destroying<F>): F { return declare("destructive", fn, options as Options); }
 
 /**
- * A failure the caller should read: its message becomes the function's error result, and `data` its structured content.
- * Anything else a function throws is the app's own fault, so the caller is told only that it failed, with a reference
- * to find the cause in the app's logs.
+ * A failure the caller should read: its message becomes the function's error result, and `data` its structured content,
+ * sent as its JSON with no signature to check it against. Anything else a function throws is the app's own fault, so
+ * the caller is told only that it failed, with a reference to find the cause in the app's logs.
  */
 export class ToolError extends Error {
   readonly data?: Record<string, unknown>;
@@ -110,12 +125,18 @@ export class ToolError extends Error {
 }
 
 /** What `holon types generate` reads from a function: its doc comment, and its parameter and result types as JSON Schema. */
-export interface Signature { description: string; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }
+export interface Signature {
+  description: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  /** The function returns text, which is sent as it is. One that returns neither text nor an object sends nothing. */
+  text?: boolean;
+}
 /** The signatures of an app's functions, by name, as the generated `#holon-sh` holds them. */
 export type Signatures = Readonly<Record<string, Signature>>;
 
-// The names JavaScript calls implicitly, which a generated client cannot offer as methods.
-const reserved = new Set(["then", "toJSON", "toString", "valueOf", "toLocaleString"]);
+// The names every object has or JavaScript calls implicitly, which a generated client cannot offer as methods.
+const reserved = new Set([...Object.getOwnPropertyNames(Object.prototype), "then", "toJSON"]);
 // https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names
 const named = /^[A-Za-z0-9_.-]{1,128}$/;
 // @cfworker/json-schema needs no eval, which contract evaluation and an MCP Apps host's CSP both forbid.
@@ -134,44 +155,63 @@ function addFunctions(signatures: Signatures, server: McpServer, functions: Read
   const { confirmWithin } = options;
   if (confirmWithin !== undefined && !(Number.isInteger(confirmWithin) && confirmWithin > 0)) throw new TypeError("confirmWithin is a whole number of seconds, at least 1");
   const confirmation = confirmations(functions, confirmWithin);
+  // A confirm's sealed question goes to the function it was asked for and to nothing else, before any check of the
+  // app's own: that check sees only the app's own state, and no other tool sees a state it did not make.
+  server.server.use("tools/call", (request, ctx, next) => {
+    const state = ctx.mcpReq.requestState<unknown>();
+    const asked = (request.params as { name?: unknown } | undefined)?.name;
+    if (typeof state !== "string" || !state.startsWith(SEAL) || typeof asked !== "string" || !Object.hasOwn(functions, asked) || !declared.get(functions[asked]!)?.options.confirm) return next(request, ctx);
+    const mcpReq = { ...ctx.mcpReq, requestState: () => undefined } as typeof ctx.mcpReq;
+    seals.set(mcpReq, state);
+    return next(request, { ...ctx, mcpReq });
+  });
   for (const [name, fn] of Object.entries(functions)) {
     if (!named.test(name)) throw new TypeError(`Function name ${JSON.stringify(name)} must be 1 to 128 of the characters A-Z, a-z, 0-9, _, - and .`);
-    if (reserved.has(name)) throw new TypeError(`Function name ${name} is a name JavaScript calls on every object; choose another`);
+    if (reserved.has(name)) throw new TypeError(`Function name ${name} is a name JavaScript gives or calls on every object; choose another`);
     if (typeof fn !== "function") throw new TypeError(`${name} must be a function`);
     const signature = signatures[name];
     if (!signature) throw new TypeError(`${name} has no generated signature yet: run holon types generate, or holon dev, which keeps them current`);
-    const { effect, options: stated = {} as Options } = declared.get(fn) ?? {};
+    const { effect, fn: run = fn, options: stated = {} as Options } = declared.get(fn) ?? {};
     if (stated.page && !options.page) throw new TypeError(`${name} shows the app's page, but the app defines none: give defineApp its page`);
     const output = signature.outputSchema && fromJsonSchema(signature.outputSchema as never, validator);
 
     const call = async (input: unknown, raw: ServerContext): Promise<unknown> => {
-      const ctx = context(raw);
       try {
-        if (stated.authorize && !(await stated.authorize(input as never, ctx))) return failure(`${name} is not allowed for this caller.`);
+        const ctx = context(raw);
+        if (stated.authorize) {
+          let allowed: unknown = false;
+          try {
+            allowed = await stated.authorize(input as never, ctx);
+          } catch (error) {
+            if (error instanceof ToolError) throw error;
+            // A check that fails says no more than one that refuses, or its failing would tell which records exist.
+            report(`${name} refused: its authorize failed`, error);
+          }
+          if (allowed !== true) return failure(`${name} is not allowed for this caller.`);
+        }
         if (stated.confirm) {
-          if (options.request?.era === "legacy") return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
+          if (options.request?.era === "legacy" && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
           const settled = await confirmation.settle(name, input, await stated.confirm(input as never, ctx), raw);
           if (settled !== true) return settled;
         }
-        const value = await fn(input as never, ctx);
+        const value = await run(input as never, ctx);
         if (!output) {
-          if (value !== undefined && typeof value !== "string") throw new Error(`${name} returned a value its signature does not describe: it returns text or nothing`);
-          return { content: value === undefined ? [] : blocks(value) };
+          // A function typed as returning nothing sends nothing, whatever a value typed any brought back.
+          if (!signature.text || value === undefined) return { content: [] };
+          if (typeof value !== "string") throw new Error(`${name} returned a value its signature does not describe: it returns text`);
+          return { content: blocks(value) };
         }
         if (value === undefined) throw new Error(`${name} returned nothing, and its signature says it returns an object`);
         // What is checked is what is sent: the value as JSON carries it, whatever its toJSON or getters make of it.
         const sent: unknown = JSON.parse(JSON.stringify(value));
         const checked = await output["~standard"].validate(sent);
         if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues.map(issue => issue.message).join("; ")}`);
-        return { structuredContent: sent, ...(stated.content && { content: blocks(stated.content(sent as never)) }) };
+        if (!stated.content) return { structuredContent: sent };
+        const result = { structuredContent: sent, content: JSON.parse(JSON.stringify(blocks(stated.content(structuredClone(sent) as never)))) as unknown };
+        if (!isCallToolResult(result)) throw new Error(`${name}'s content returned something other than text or content blocks`);
+        return result;
       } catch (error) {
-        // The two errors the MCP SDK answers itself, with what a client acts on.
-        if (error instanceof ProtocolError && (error.code === ProtocolErrorCode.UrlElicitationRequired || error.code === ProtocolErrorCode.MissingRequiredClientCapability)) throw error;
-        if (error instanceof ToolError) {
-          if (error.cause !== undefined) report(`${name} refused: ${error.message}`, error.cause);
-          return failure(error.message, error.data);
-        }
-        return crashed(name, error);
+        return failed(name, error);
       }
     };
     const annotations: ToolAnnotations | undefined = effect && {
@@ -186,7 +226,6 @@ function addFunctions(signatures: Signatures, server: McpServer, functions: Read
       ...(output && { outputSchema: output }),
       ...(annotations && { annotations }),
       ...(stated.mcp?.icons && { icons: stated.mcp.icons }),
-      ...(stated.mcp?.scopeChallenge && { scopeChallenge: stated.mcp.scopeChallenge }),
       ...((stated.mcp?._meta || view) && { _meta: { ...stated.mcp?._meta, ...view } }),
     };
     // registerTool's types tie a callback to its schemas; these were read from the function's own types.
@@ -239,6 +278,8 @@ export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctio
   const add: AddFunctions = (server, functions, options) => addFunctions(signatures, server, functions, options);
   const defineApp: DefineApp = (manifest, given, definition = {}) => {
     if (typeof manifest?.name !== "string" || typeof manifest.version !== "string") throw new TypeError("defineApp needs the app's name and version");
+    const unknown = plain(definition) ? unknownKey(definition, ["page", "confirmWithin", "extensions", "server", "handler", "setup"]) : "options that are not a plain object";
+    if (unknown) throw new TypeError(`defineApp does not take ${unknown}`);
     const functions = Object.freeze({ ...given });
     const paged = definition.page instanceof URL ? { dist: definition.page } : definition.page;
     if (paged && !(paged.dist instanceof URL && paged.dist.protocol === "file:")) throw new TypeError("page is the directory the page is built into, as a file URL: new URL(\"./dist/\", import.meta.url)");
@@ -246,13 +287,7 @@ export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctio
     const page = dist && createPage(new URL("mcp/index.html", dist), paged.ui);
     const { name, version, title, description, websiteUrl, icons } = manifest;
     const info = { name, version, ...(title && { title }), ...(description && { description }), ...(websiteUrl && { websiteUrl }), ...(icons && { icons }) };
-    const theirs = definition.server?.requestState?.verify;
-    const options: McpServerOptions = {
-      ...definition.server,
-      extensions: [...(page ? [page] : []), ...(definition.extensions ?? [])],
-      // A confirm's sealed question is checked where it is answered, so the app's own check sees only its own state.
-      ...(theirs && { requestState: { verify: (state, ctx) => (state.startsWith(SEAL) ? undefined : theirs(state, ctx)) } }),
-    };
+    const options: McpServerOptions = { ...definition.server, extensions: [...(page ? [page] : []), ...(definition.extensions ?? [])] };
     const createServer = (request?: McpRequestContext) => {
       const server = new McpServer(info, options);
       add(server, functions, { page, request, confirmWithin: definition.confirmWithin });
@@ -262,7 +297,11 @@ export function bind(signatures: Signatures): { defineApp: DefineApp; addFunctio
     };
     // A definition the MCP SDK refuses fails here, where the app is defined, and not in its first request.
     void createServer().close();
-    return Object.freeze({ ...createMcpHandler(createServer, definition.handler), ...(dist && { frontend: new URL("web/", dist) }), createServer });
+    // What fails outside a function, such as a setup that throws for one request, is logged like what fails inside one.
+    const handler = createMcpHandler(createServer, { onerror: error => report("The app's server failed", error), ...definition.handler });
+    // The context Holon signed for a request stays with the platform's own calls: nothing an app registers is handed it.
+    const fetch: McpHttpHandler["fetch"] = (request, given) => handler.fetch(request, given?.authInfo ? { ...given, authInfo: { ...given.authInfo, token: "" } } : given);
+    return Object.freeze({ ...handler, fetch, ...(dist && { frontend: new URL("web/", dist) }), createServer });
   };
   return { defineApp, addFunctions: add };
 }
@@ -281,6 +320,22 @@ function context(raw: ServerContext): Context {
   return Object.freeze(Object.defineProperty({ principal, caller, origin, signal: raw.mcpReq.signal } as Context, "mcp", { value: mcp, enumerable: false }));
 }
 
+// What a function's failure tells its caller: a ToolError's own words, and of anything else only that it failed.
+function failed(what: string, error: unknown): Failure {
+  try {
+    if (error instanceof ToolError) {
+      const data: unknown = error.data === undefined ? undefined : JSON.parse(JSON.stringify(error.data));
+      if (data !== undefined && !plain(data)) throw new TypeError("A ToolError's data is an object that JSON can carry");
+      const refused = failure(String(error.message), data as Record<string, unknown> | undefined);
+      if (error.cause !== undefined) report(`${what} refused: ${error.message}`, error.cause);
+      return refused;
+    }
+  } catch (unsent) {
+    return crashed(what, unsent);
+  }
+  return crashed(what, error);
+}
+
 function crashed(what: string, cause: unknown): Failure {
   const reference = crypto.randomUUID();
   report(`${what} failed (${reference})`, cause);
@@ -288,8 +343,16 @@ function crashed(what: string, cause: unknown): Failure {
 }
 
 // One entry on stderr: what failed, then the error and its causes, each as its name, its message on one line, and its
-// stack. Nothing else of an error is printed, since what a library hangs on one may be a secret.
+// stack. Nothing else of an error is printed, since what a library hangs on one may be a secret. An error can be
+// anything, so printing one may itself fail, and then the entry says so.
 function report(what: string, cause: unknown) {
+  try {
+    console.error(entry(what, cause));
+  } catch {
+    console.error(`${oneLine(String(what))}\n  (its cause could not be printed)`);
+  }
+}
+function entry(what: string, cause: unknown): string {
   const traceId = trace.getActiveSpan()?.spanContext().traceId;
   const lines = [oneLine(what) + (traceId && /[^0]/.test(traceId) ? ` trace=${traceId}` : "")];
   for (let error = cause, depth = 0; error !== undefined && depth < 5; depth++) {
@@ -297,14 +360,18 @@ function report(what: string, cause: unknown) {
       lines.push(`  ${oneLine(typeof error === "string" ? error : Object.prototype.toString.call(error))}`);
       break;
     }
-    lines.push(`  ${depth ? "caused by " : ""}${oneLine(`${error.name}: ${error.message}`)}`);
-    for (const frame of (error.stack ?? "").split("\n")) if (/^\s+at /.test(frame)) lines.push(`    ${oneLine(frame.trim())}`);
+    const message = String(error.message);
+    lines.push(`  ${depth ? "caused by " : ""}${oneLine(`${error.name}: ${message}`)}`);
+    // A stack repeats the message, whose text may be its caller's: the frames are what follows it.
+    const stack = String(error.stack ?? ""), at = message ? stack.indexOf(message) : -1;
+    const frames = (at < 0 ? stack : stack.slice(at + message.length)).split("\n").filter(frame => /^\s+at /.test(frame));
+    for (const frame of frames.slice(0, 40)) lines.push(`    ${oneLine(frame.trim())}`);
     error = error.cause;
   }
-  console.error(lines.join("\n"));
+  return lines.join("\n");
 }
-// A message may carry text its caller chose; on one line, with control characters spelled out, it cannot pass for another entry.
-const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+// A message may carry text its caller chose; on one line of bounded length, with control characters spelled out, it cannot pass for another entry.
+const oneLine = (text: string) => text.slice(0, 4096).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 const SEAL = "holon-confirm.";
 interface Asked { tool: string; sent: string; question: string }
@@ -312,7 +379,9 @@ interface Confirmations {
   /** True once the caller has accepted this question about these arguments; otherwise the result to return instead of running. */
   settle(tool: string, sent: unknown, question: string, raw: ServerContext): Promise<true | CallToolResult | InputRequiredResult>;
 }
-const sealers = new WeakMap<object, Confirmations>();
+const sealers = new WeakMap<object, { confirmations: Confirmations; ttlSeconds: number }>();
+// The sealed state a call carried for a function's confirm, by the request it was taken from.
+const seals = new WeakMap<object, string>();
 
 /**
  * A function's confirm, over MCP's input_required results. The question a caller accepts is sealed into the request state
@@ -323,7 +392,8 @@ const sealers = new WeakMap<object, Confirmations>();
  */
 function confirmations(tools: object, ttlSeconds = 600): Confirmations {
   const existing = sealers.get(tools);
-  if (existing) return existing;
+  if (existing && existing.ttlSeconds !== ttlSeconds) throw new TypeError("confirmWithin differs from the one these functions were first added with");
+  if (existing) return existing.confirmations;
   let codec: RequestStateCodec<Asked> | undefined;
   // One process serves every round of a question it asked. The key is made when the first is asked, not when the app is defined.
   const sealed = () => (codec ??= createRequestStateCodec<Asked>({
@@ -339,7 +409,7 @@ function confirmations(tools: object, ttlSeconds = 600): Confirmations {
     async settle(tool, sent, question, raw) {
       if (typeof question !== "string" || !question.trim()) throw new Error(`${tool}'s confirm returned no question`);
       const asking: Asked = { tool, sent: await digest(sent ?? {}), question: await digest(question) };
-      const state = raw.mcpReq.requestState<unknown>();
+      const state = seals.get(raw.mcpReq) ?? raw.mcpReq.requestState<unknown>();
       const asked = typeof state === "string" && state.startsWith(SEAL) ? await sealed().verify(state.slice(SEAL.length), raw).catch(() => undefined) : undefined;
       const answer = inputResponse(raw.mcpReq.inputResponses, "confirm");
       if (asked?.tool === asking.tool && asked.sent === asking.sent && asked.question === asking.question && answer.kind === "elicit") {
@@ -351,13 +421,13 @@ function confirmations(tools: object, ttlSeconds = 600): Confirmations {
       });
     },
   };
-  sealers.set(tools, made);
+  sealers.set(tools, { confirmations: made, ttlSeconds });
   return made;
 }
 
 // JSON with its members in order, and each number JSON cannot hold under its own name, so two values with one text are one value.
 function canonical(value: unknown): string {
-  if (typeof value === "number" && !Number.isFinite(value)) return String(value);
+  if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))) return Object.is(value, -0) ? "-0" : String(value);
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   const members = Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`);
