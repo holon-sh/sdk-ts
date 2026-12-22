@@ -10,12 +10,14 @@ const modules = join(import.meta.dirname, "../node_modules");
 const head = 'import { defineApp } from "#holon-sh";\nimport { destructive, read, type Context } from "holon-sh/app";\nvoid [destructive, read, {} as Context];\n';
 const info = '{ name: "com.example/orders", version: "0.1.0" }';
 
-// An app's directory, with the SDK and a TypeScript that can read types as the app's own dependencies.
-function app(t: test.TestContext, files: Record<string, string>, typescript: string | false = "typescript-7.1"): string {
+// An app's directory, with the SDK and TypeScript as the app's own dependencies: this repository's, an older one that
+// cannot read types this way, or none.
+function app(t: test.TestContext, files: Record<string, string>, typescript: "current" | "older" | "none" = "current"): string {
   const root = temporary(t);
   mkdirSync(join(root, "node_modules"));
   for (const name of ["holon-sh", "@modelcontextprotocol"]) symlinkSync(join(modules, name), join(root, "node_modules", name));
-  if (typescript) symlinkSync(join(modules, typescript), join(root, "node_modules/typescript"));
+  if (typescript === "current") symlinkSync(join(modules, "typescript"), join(root, "node_modules/typescript"));
+  if (typescript === "older") files = { ...files, "node_modules/typescript/package.json": '{ "name": "typescript", "version": "7.0.2", "exports": { "./package.json": "./package.json" } }' };
   const written = {
     "package.json": '{ "type": "module", "imports": { "#holon-sh": "./generated/holon-sh/index.mjs" } }',
     "tsconfig.json": '{ "compilerOptions": { "strict": true, "module": "nodenext", "target": "es2024", "noEmit": true, "allowImportingTsExtensions": true, "skipLibCheck": true }, "include": ["**/*.ts"] }',
@@ -92,12 +94,12 @@ test("an app that defines none this way is left alone", t => {
   // A raw MCP SDK app, with or without TypeScript, a comment that mentions the import included.
   const raw = { "server.ts": '// TODO: move to import { defineApp } from "#holon-sh" once it is stable\nimport { McpServer } from "@modelcontextprotocol/server";\nexport default new McpServer({ name: "raw", version: "1" });\n' };
   assert.equal(derive(app(t, raw)), undefined);
-  assert.equal(derive(app(t, raw, false)), undefined);
-  assert.equal(derive(app(t, raw, "typescript")), undefined);
+  assert.equal(derive(app(t, raw, "none")), undefined);
+  assert.equal(derive(app(t, raw, "older")), undefined);
   // An app that does needs a TypeScript that can read it, and is told which it has.
   const functions = server(`/** F. */\nconst f = (): string => "";\nexport default defineApp(${info}, { f });\n`);
-  assert.throws(() => derive(app(t, functions, false)), (error: Error) => error instanceof MissingTypeScript && /needs TypeScript 7\.1 or later/.test(error.message));
-  assert.throws(() => derive(app(t, functions, "typescript")), /needs TypeScript 7\.1 or later among the app's dependencies, and it has 7\.0/);
+  assert.throws(() => derive(app(t, functions, "none")), (error: Error) => error instanceof MissingTypeScript && /needs TypeScript 7\.1 or later/.test(error.message));
+  assert.throws(() => derive(app(t, functions, "older")), /needs TypeScript 7\.1 or later among the app's dependencies, and it has 7\.0\.2/);
 });
 
 test("nothing a function did not say is said for it", t => {
@@ -174,7 +176,7 @@ test("an app runs with the signatures its source has now", t => {
   // Once the source changes they are read again, and an app that cannot read them says what to do.
   writeFileSync(join(root, "server.ts"), body("; loud?: boolean")["server.ts"]);
   assert.throws(() => current(at, kept), /source has changed since its functions were last read, and it has no TypeScript 7\.1 to read them again: run holon types generate/);
-  symlinkSync(join(modules, "typescript-7.1"), join(root, "node_modules/typescript"));
+  symlinkSync(join(modules, "typescript"), join(root, "node_modules/typescript"));
   assert.deepEqual(names(current(at, kept)), ["name", "loud"]);
   // An app that was sent no signatures, as holon dev sends none, reads its own.
   assert.deepEqual(names(current(at, null)), ["name", "loud"]);

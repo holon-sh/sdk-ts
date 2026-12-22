@@ -99,6 +99,12 @@
     "undici": "^8.14.1"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/server": "^2.5.0"
+    "@modelcontextprotocol/server": "^2.5.0",
+    "typescript": ">=7.1.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
   }
 }
