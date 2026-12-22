@@ -216,8 +216,8 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
       let liveSchema: unknown = tool?.definition.inputSchema;
-      const { arguments: args, files } = await prepare(request.arguments, {
-        label, connection,
+      let { arguments: args, files, finish } = await prepare(request.arguments, {
+        label, connection, options,
         schema: async ({ client }) => liveSchema ??= (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
       let next: typeof request = files.size ? { ...request, arguments: args } : request;
@@ -277,6 +277,8 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
           if (question.method !== "elicitation/create") return result;
           inputResponses[key] = await elicit(question.params);
         }
+        options.signal?.throwIfAborted();
+        if (finish && !uploaded && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
     }, acceptTask ? { tasks: true } : undefined);
