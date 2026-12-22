@@ -102,8 +102,8 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
   const caller = { app: "reporter", session: "session" };
   const sent = { "x-holon-context": signedIn, "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
-    [inside, sent, { token: signedIn, clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
-    [inside, { ...sent, "x-holon-context": signedOut }, { token: signedOut, clientId: "", scopes: [], extra: { caller } }],
+    [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
+    [inside, { ...sent, "x-holon-context": signedOut }, { token: "", clientId: "", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
@@ -112,8 +112,10 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name.startsWith("x-holon-")), []);
   }
 
-  const large = context({ principal: { ...principal, sub: "s".repeat(12288) } });
-  assert.equal((await call(inside, "inspect", { "x-holon-context": large })).authInfo.token, large);
+  const largeSub = "s".repeat(12288);
+  const large = context({ principal: { ...principal, sub: largeSub } });
+  const observedLarge = await call(inside, "inspect", { "x-holon-context": large });
+  assert.deepEqual([observedLarge.authInfo.token, observedLarge.authInfo.extra.sub], ["", largeSub]);
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
