@@ -1,4 +1,4 @@
-import { context, propagation, type TextMapSetter } from "@opentelemetry/api";
+import { context, propagation } from "@opentelemetry/api";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
@@ -44,7 +44,7 @@ const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete
 
 type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery; scopeSignal?: AbortSignal };
 
-export const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
+const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
 export function environment(name: string, identity?: IdentityOverride): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
@@ -70,9 +70,7 @@ class Transport extends StreamableHTTPClientTransport {
       get: () => handler,
       set: (value: Receive) => {
         handler = value && (message => {
-          if ("id" in message && !("method" in message) && (typeof message.id === "string" || typeof message.id === "number")) {
-            this.#pending.delete(message.id);
-          }
+          if (!("method" in message) && message.id !== undefined) this.#pending.delete(message.id);
           value(message);
         });
       },
@@ -80,22 +78,20 @@ class Transport extends StreamableHTTPClientTransport {
   }
 
   override send(...[message, options]: Sent): Promise<void> {
-    const req = !Array.isArray(message) && "method" in message && "id" in message
-      && (typeof message.id === "string" || typeof message.id === "number")
-      && !STREAMING_METHODS.has(message.method)
-      ? message
-      : undefined;
-    if (!req) return super.send(message, options);
-    const { id } = req;
+    if (!("id" in message) || !("method" in message) || STREAMING_METHODS.has(message.method)) return super.send(message, options);
+    const { id } = message;
     this.#pending.add(id);
     const onAbort = () => { this.#pending.delete(id); };
+    const settle = () => {
+      options?.requestSignal?.removeEventListener("abort", onAbort);
+      return this.#pending.delete(id);
+    };
     options?.requestSignal?.addEventListener("abort", onAbort, { once: true });
     return super.send(message, {
       ...options,
       onRequestStreamEnd: () => {
-        options?.requestSignal?.removeEventListener("abort", onAbort);
         options?.onRequestStreamEnd?.();
-        if (this.#pending.delete(id)) {
+        if (settle()) {
           this.onmessage?.({
             jsonrpc: "2.0",
             id,
@@ -104,8 +100,7 @@ class Transport extends StreamableHTTPClientTransport {
         }
       },
     }).catch(error => {
-      options?.requestSignal?.removeEventListener("abort", onAbort);
-      this.#pending.delete(id);
+      settle();
       throw error;
     });
   }
@@ -117,10 +112,6 @@ class Transport extends StreamableHTTPClientTransport {
 }
 
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
-
-const headerSetter: TextMapSetter<Headers> = {
-  set(carrier, key, value) { carrier.set(key, value); },
-};
 
 function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
   const extensions: ClientExtension[] = [filesExtension, ...(options?.extensions ?? [])];
@@ -134,7 +125,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     fetch: (input, init) => {
       const headers = new Headers(init?.headers);
       if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
-      propagation.inject(context.active(), headers, headerSetter);
+      propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
       return (resolved.fetch ?? fetch)(input, { ...init, headers });
     },
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
@@ -165,22 +156,16 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
-  let kept: Connection | undefined;
-  let keptTasks: Connection | undefined;
+  const kept: Partial<Record<"default" | "tasks", Connection>> = {};
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
     const scoped = resolved.scoped === true;
-    const tasks = mode?.tasks === true;
-    const connectOpts = tasks ? { extensions: [new TasksClientExtension()] } : undefined;
-    let active: Connection;
-    if (scoped) {
-      active = connect(identity, resolved, undefined, connectOpts);
-    } else if (tasks) {
-      active = keptTasks ??= connect(identity, resolved, closed => { if (keptTasks === closed) keptTasks = undefined; }, connectOpts);
-    } else {
-      active = kept ??= connect(identity, resolved, closed => { if (kept === closed) kept = undefined; });
-    }
+    const connectOpts = mode?.tasks ? { extensions: [new TasksClientExtension()] } : undefined;
+    const slot = mode?.tasks ? "tasks" : "default";
+    const active = scoped
+      ? connect(identity, resolved, undefined, connectOpts)
+      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, connectOpts));
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
@@ -195,9 +180,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     connected,
     endpoint,
     connect: (resolved, options) => connect(identity, resolved, undefined, options),
-    close: async () => {
-      await Promise.all([kept?.close(), keptTasks?.close()]);
-    },
+    close: async () => { await Promise.all(Object.values(kept).map(connection => connection?.close())); },
   };
 }
 
@@ -215,6 +198,10 @@ export function sleep(milliseconds: number, signal?: AbortSignal): Promise<void>
 
 export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
   return new Promise((resolve, reject) => {
     const aborted = () => reject(signal.reason);
     signal.addEventListener("abort", aborted, { once: true });
