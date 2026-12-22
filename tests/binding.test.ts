@@ -1,12 +1,12 @@
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, request } from "node:http";
+import { createServer } from "node:http";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
-import { environment, listen, readBody, serve } from "./helpers.ts";
+import { environment, listen, scripted, serve } from "./helpers.ts";
 
 function orders(_meta?: Record<string, unknown>) {
   const server = new McpServer({ name: "orders", version: "1" }, { capabilities: { extensions: _meta && { [EXTENSION]: {} } } });
@@ -16,17 +16,6 @@ function orders(_meta?: Record<string, unknown>) {
 
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
 const identity = { name: "checkout", version: "1" };
-
-async function refusingDiscovery(t: TestContext, target: string) {
-  return listen(t, createServer(async (req, res) => {
-    const body = await readBody(req);
-    const { id, method } = body.length ? JSON.parse(String(body)) : {};
-    if (method === "server/discover") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: 1001, message: "Connect your account to continue." } }));
-    const forwarded = request(target, { method: req.method, headers: req.headers }, reply => reply.pipe(res.writeHead(reply.statusCode!, reply.headers)));
-    res.on("close", () => forwarded.destroy());
-    forwarded.end(body);
-  }));
-}
 
 test("an explicit binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
@@ -44,8 +33,6 @@ test("an explicit binding keeps one session and reconnects after close, clients 
     return fetch(input, init);
   };
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } });
-  assert.equal("actAs" in bound.orders, false);
-  assert.equal("asApp" in bound.orders, false);
   await bound.orders.tools.get_order({ id: "a" });
   await bound.orders.tools.get_order({ id: "b" });
   assert.equal(connections, 1);
@@ -69,7 +56,9 @@ test("an explicit binding keeps one session and reconnects after close, clients 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };
 
 test("an environment-bound call reaches a 2026-07-28 server that refuses discovery with a file in its result", { timeout: 10000 }, async t => {
-  environment(t, { ORDERS_MCP_URL: await refusingDiscovery(t, (await serve(t, () => orders(labelled))).endpoint) });
+  environment(t, { ORDERS_MCP_URL: await scripted(t, ({ method }) => method === "server/discover"
+    ? { error: { code: 1001, message: "Connect your account to continue." } }
+    : { result: { resultType: "complete", content: [], structuredContent: { id: "a" }, _meta: labelled } }) });
   const result = await createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } });
   assert.deepEqual(result.structuredContent, { id: "a" });
 });

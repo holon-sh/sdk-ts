@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
@@ -27,8 +26,8 @@ export async function readBody(stream: AsyncIterable<Buffer | string>): Promise<
   return Buffer.concat(chunks);
 }
 
-export function withHeaders(extra: Record<string, string>, initExtra?: RequestInit): typeof fetch {
-  return (input, init) => fetch(input, { ...init, ...initExtra, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
+export function withHeaders(extra: Record<string, string>): typeof fetch {
+  return (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
 }
 
 export async function connectClient(t: TestContext, endpoint: string, { name = "test", headers }: { name?: string; headers?: Record<string, string> } = {}): Promise<Client> {
@@ -77,6 +76,17 @@ export async function serve(t: TestContext, factory: Parameters<typeof createMcp
   return { handler, http, endpoint: await listen(t, http, () => handler.close()) };
 }
 
+export interface Message { id: number; method: string; params: { arguments?: Record<string, unknown>; inputResponses?: unknown } }
+
+/** An MCP endpoint that answers each request with what `answer` returns, and never answers one it returns nothing for. */
+export function scripted(t: TestContext, answer: (message: Message) => { result: object } | { error: object } | undefined): Promise<string> {
+  return listen(t, createServer(async (req, res) => {
+    const message = JSON.parse(String(await readBody(req))) as Message;
+    const answered = answer(message);
+    if (answered) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...answered }));
+  }));
+}
+
 export async function start(t: TestContext, app: App, variables: Record<string, string> = {}): Promise<string> {
   const saved = process.env;
   process.env = { ...saved, PORT: "0", ...variables };
@@ -86,13 +96,4 @@ export async function start(t: TestContext, app: App, variables: Record<string, 
     server.close();
   });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
-export async function servePage(t: TestContext, files: Record<string, string | Uint8Array>): Promise<string> {
-  const root = temporary(t);
-  for (const [name, contents] of Object.entries(files)) {
-    mkdirSync(join(root, name, ".."), { recursive: true });
-    writeFileSync(join(root, name), contents);
-  }
-  return start(t, { default: { fetch: () => Promise.resolve(new Response(null, { status: 202 })) }, frontend: pathToFileURL(`${root}/`) });
 }

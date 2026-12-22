@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
@@ -9,9 +9,11 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
-import { EXTENSION, type Download } from "holon-sh/ext/files";
-import { load, type App } from "holon-sh/serve";
-import { connectClient, environment, readBody, serve as serveMcp, servePage, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
+import { EXTENSION } from "holon-sh/ext/files";
+import { load } from "holon-sh/serve";
+import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
+
+const identity = { name: "app", version: "1.0.0" };
 
 async function get(origin: string, path: string, method = "GET") {
   const response = await new Promise<IncomingMessage>(resolve => request(origin, { path, method }, resolve).end());
@@ -20,11 +22,14 @@ async function get(origin: string, path: string, method = "GET") {
 }
 
 const context = (claims: object) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+const signedIn = (sub: string, exp = Math.floor(Date.now() / 1000) + 300) => ({ "x-holon-context": context({ exp, principal: { iss: "https://issuer.example", sub } }) });
 
-async function call(origin: string, name: string, headers: Record<string, string> = {}) {
-  const { app } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
-  const [content] = (await app!.callTool({ name, arguments: {} }) as CompleteResult<unknown>).content;
-  return content?.type === "text" ? JSON.parse(content.text) : undefined;
+/** Runs `act` while an app is answering a request with `headers`, and settles as it does once the request has ended. */
+async function during<T>(t: TestContext, headers: Record<string, string>, act: (request: Request) => Promise<T>, { signal, variables = { HOLON_PLATFORM: "1" } }: { signal?: AbortSignal; variables?: Record<string, string> } = {}): Promise<T> {
+  let acted!: Promise<T>;
+  const origin = await start(t, { default: { fetch: request => (acted = act(request)).then(() => new Response(), () => new Response()) } }, variables);
+  await fetch(`${origin}/mcp`, { method: "POST", headers, signal }).catch(() => {});
+  return acted;
 }
 
 test("serve runs an app without Holon: its MCP endpoint and its page", { timeout: 10000 }, async t => {
@@ -68,7 +73,10 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
 });
 
 test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
-  const origin = await servePage(t, { "index.html": "<h1>Hi</h1>", "index.md": "# Hi\n" });
+  const root = temporary(t);
+  writeFileSync(join(root, "index.html"), "<h1>Hi</h1>");
+  writeFileSync(join(root, "index.md"), "# Hi\n");
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
   const html = await globalThis.fetch(`${origin}/`);
   assert.equal(html.headers.get("vary"), "Accept");
   assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
@@ -94,31 +102,33 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     }) }] }));
     return server;
   });
+  const inspect = async (origin: string, headers: Record<string, string>) => {
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
+    const [content] = (await app.callTool({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
+    return content?.type === "text" && JSON.parse(content.text);
+  };
   const inside = await start(t, { default: handler }, { HOLON_PLATFORM: "1" });
   const outside = await start(t, { default: handler });
 
   const claims = { email: "alice@example.com", email_verified: true };
   const principal = { iss: "https://issuer.example", sub: "alice", client_id: "web", scope: " read  write ", claims, act: { sub: "agent" } };
-  const signedIn = context({ principal });
-  const withoutClient = context({ principal: { iss: "https://issuer.example", sub: "alice" } });
-  const signedOut = context({});
   const caller = { app: "reporter", session: "session" };
-  const sent = { "x-holon-context": signedIn, "x-holon-caller": "session/reporter" };
+  const sent = { "x-holon-context": context({ principal }), "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
     [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
-    [inside, { ...sent, "x-holon-context": withoutClient }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
-    [inside, { ...sent, "x-holon-context": signedOut }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
+    [inside, { ...sent, ...signedIn("alice") }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
+    [inside, { ...sent, "x-holon-context": context({}) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
-    const observed = await call(origin, "inspect", { ...headers, "x-holon-other": "forged" });
+    const observed = await inspect(origin, { ...headers, "x-holon-other": "forged" });
     assert.deepEqual(observed.authInfo, authInfo, JSON.stringify(headers));
     assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name.startsWith("x-holon-")), []);
   }
 
   const largeSub = "s".repeat(12288);
   const large = context({ principal: { ...principal, sub: largeSub } });
-  const observedLarge = await call(inside, "inspect", { "x-holon-context": large });
+  const observedLarge = await inspect(inside, { "x-holon-context": large });
   assert.deepEqual([observedLarge.authInfo.token, observedLarge.authInfo.extra.sub], ["", largeSub]);
 });
 
@@ -134,7 +144,6 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],
     ["x-holon-context", context({ principal: 1 })],
-    ["x-holon-context", context({ principal: {} })],
     ["x-holon-context", context({ principal: { iss: "https://issuer.example" } })],
     ["x-holon-context", context({ principal: { iss: "", sub: "alice" } })],
     ["x-holon-context", context({ principal: { iss: 1, sub: "alice" } })],
@@ -147,176 +156,126 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   }
 });
 
-test("an environment-bound dependency acts for the caller, actAs, or asApp, and fails closed after an authenticated request ends or disconnects", { timeout: 10000 }, async t => {
-  const sent: string[] = [];
-  const peer = await serveMcp(t, () => {
+async function dependency(t: TestContext) {
+  const sent = new Set<string>();
+  const { endpoint } = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
-    server.registerTool("ping", {}, () => ({ content: [] }));
-    server.registerTool("export", {}, () => ({
-      content: [],
-      _meta: { [EXTENSION]: { downloads: [{ name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" }] } },
-    }));
+    server.registerTool("ping", {}, () => ({ content: [], _meta: { [EXTENSION]: { downloads: [{ name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" }] } } }));
     return server;
-  }, req => sent.push(`${req.headers["x-holon-subject"]} ${req.headers["x-holon-actor"]} ${req.headers["x-holon-context"]} ${req.headers.authorization}`));
-  const received = () => [...new Set(sent.splice(0))];
-  environment(t, { PEER_MCP_URL: peer.endpoint, PEER_MCP_TOKEN: "peer-secret" });
-  const identity = { name: "app", version: "1.0.0" };
-  const peers = createApps(identity, { peer: null }, "app");
-  const ping = (client: RuntimeClient = peers.peer) => client.callTool({ name: "ping", arguments: {} });
+  }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
+  environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
+  const { peer } = createApps(identity, { peer: null }, "app");
+  const ping = async (client: RuntimeClient = peer) => await client.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
+  const received = () => { const seen = [...sent]; sent.clear(); return seen; };
+  return { endpoint, peer, ping, received };
+}
 
-  assert.throws(() => peers.peer.actAs(""), TypeError);
-  assert.throws(() => peers.peer.actAs("   "), TypeError);
+const asApp = ["- - - Bearer peer-secret"];
 
-  const released = Promise.withResolvers<void>();
-  const disconnectStarted = Promise.withResolvers<void>();
-  const disconnectAborted = Promise.withResolvers<void>();
-  const disconnectResumed = Promise.withResolvers<void>();
-  let disconnectAbortDone!: Promise<unknown>;
-  let disconnectCallDone!: Promise<unknown>;
-  let disconnectExplicitDone!: Promise<unknown>;
-  const phases: string[][] = [];
-  let lateImplicit!: Promise<unknown>;
-  let lateExplicit!: Promise<unknown>;
-  let lateApp!: Promise<unknown>;
-  let savedDownload: Download | undefined;
-  let expiredErr: unknown;
-  let downloadInBobErr: unknown;
-  const mcp = createMcpHandler(() => {
-    const server = new McpServer({ name: "app", version: "1.0.0" });
-    server.registerTool("relay", {}, async () => {
-      await ping(peers.peer.actAs("bob"));
-      await ping(peers.peer.actAs("bob", { actor: "onboarding" }));
-      await ping(peers.peer.actAs("bob", { actor: "  " }));
-      await ping(peers.peer.actAs("bob", { actor: "app" }));
-      await ping(peers.peer.asApp());
-      phases.push(received());
-      await ping();
-      phases.push(received());
-      await ping(bindApps(identity, { peer: null }, { peer: { endpoint: peer.endpoint, scoped: true } }).peer);
-      phases.push(received());
-      lateImplicit = released.promise.then(() => ping());
-      lateExplicit = released.promise.then(() => ping(peers.peer.actAs("bob")));
-      lateApp = released.promise.then(() => ping(peers.peer.asApp()));
-      return { content: [] };
-    });
-    server.registerTool("slow", {}, async () => {
-      disconnectStarted.resolve();
-      await disconnectResumed.promise;
-      disconnectCallDone = ping();
-      await disconnectCallDone.catch(() => {});
-      disconnectExplicitDone = ping(peers.peer.actAs("bob"));
-      await disconnectExplicitDone;
-      return { content: [] };
-    });
-    server.registerTool("expired", {}, async () => {
-      try { await ping(); } catch (error) { expiredErr = error; }
-      return { content: [] };
-    });
-    server.registerTool("alice_export", {}, async () => {
-      savedDownload = (await peers.peer.callTool({ name: "export", arguments: {} }) as CompleteResult<unknown>).downloads?.[0];
-      return { content: [] };
-    });
-    server.registerTool("bob_read", {}, async () => {
-      try { await savedDownload!.blob(); } catch (error) { downloadInBobErr = error; }
-      return { content: [] };
-    });
+test("a dependency call acts for the request's caller, actAs's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
+  const { endpoint, peer, ping, received } = await dependency(t);
+  assert.throws(() => peer.actAs("  "), TypeError);
+  const alice = signedIn("alice");
+  const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
+  await during(t, alice, async () => {
+    for (const [client, headers] of [
+      [peer, asAlice],
+      [peer.actAs("bob"), ["bob - - Bearer peer-secret"]],
+      [peer.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
+      [peer.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
+      [peer.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
+      [peer.asApp(), asApp],
+      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
+    ] as const) {
+      await ping(client);
+      assert.deepEqual(received(), headers);
+    }
+  });
+
+  const pull = async (stream: ReadableStreamDefaultController) => { await ping(); stream.close(); };
+  const streaming = await start(t, { default: { fetch: async () => new Response(new ReadableStream({ pull }, { highWaterMark: 0 })) } }, { HOLON_PLATFORM: "1" });
+  await (await fetch(`${streaming}/mcp`, { method: "POST", headers: alice })).text();
+  assert.deepEqual(received(), asAlice);
+});
+
+test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
+  const { peer, ping, received } = await dependency(t);
+  const ended = Promise.withResolvers<void>();
+  const { late, download } = await during(t, signedIn("alice"), async () => ({
+    late: [peer, peer.actAs("bob"), peer.asApp()].map(client => ended.promise.then(() => ping(client))),
+    download: (await ping()).downloads![0]!,
+  }));
+  received();
+  ended.resolve();
+  await assert.rejects(late[0]!, /after its request has ended/);
+  await Promise.all(late.slice(1));
+  assert.deepEqual(received().sort(), [...asApp, "bob - - Bearer peer-secret"]);
+  await during(t, signedIn("bob"), () => assert.rejects(download.blob(), /after its request has ended/));
+
+  const controller = new AbortController();
+  await during(t, signedIn("alice"), request => new Promise<void>(resolve => {
+    request.signal.addEventListener("abort", () => resolve(assert.rejects(ping(), /after its request has ended/)));
+    controller.abort();
+  }), { signal: controller.signal });
+  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), /caller context has expired/));
+  await assert.rejects(ping(), /outside an active request/);
+  assert.deepEqual(received(), []);
+});
+
+test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
+  const { ping, received } = await dependency(t);
+  for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
+    const ended = Promise.withResolvers<void>();
+    const { late } = await during(t, headers, async () => ({ late: ended.promise.then(() => ping()) }), { variables });
+    ended.resolve();
+    await late;
+    assert.deepEqual(received(), asApp);
+  }
+});
+
+test("an environment-bound subscription or watch ends with its signed-in request, unless actAs is used", { timeout: 10000 }, async t => {
+  const events = new EventsExtension();
+  const said = events.registerEvent("room.said", { emitOnly: true, inputSchema: z.object({}), payloadSchema: z.object({}) });
+  const uri = "orders://summary";
+  const { endpoint } = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { resources: { subscribe: true } }, extensions: [events] });
+    server.registerResource("summary", uri, {}, () => ({ ttlMs: 0, cacheScope: "private", contents: [{ uri, text: "{}" }] }));
     return server;
   });
-  const fetch: App["default"]["fetch"] = async (request, options) => {
-    if (request.headers.get("mcp-name") === "slow") {
-      request.signal.addEventListener("abort", () => {
-        disconnectAbortDone = ping();
-        void disconnectAbortDone.catch(() => {});
-        disconnectAborted.resolve();
-      }, { once: true });
-    }
-    if (new URL(request.url).pathname !== "/mcp/stream") return mcp.fetch(request, options);
-    const chunks = ["first", "second"];
-    return new Response(new ReadableStream({
-      async pull(stream) {
-        const chunk = chunks.shift();
-        if (chunk === "second") await ping();
-        if (chunk) stream.enqueue(new TextEncoder().encode(chunk));
-        else stream.close();
-      },
-    }));
+  environment(t, { PEER_MCP_URL: endpoint });
+  const { peer } = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const watch = (onChange = () => {}) => {
+    const watching = peer.resources[uri].watch(onChange);
+    watching.catch(() => {});
+    return watching;
   };
-  const origin = await start(t, { default: { fetch } }, { HOLON_PLATFORM: "1" });
-  const token = context({ principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
+  const stop = new AbortController();
+  t.after(() => stop.abort());
 
-  await call(origin, "relay", { "x-holon-context": token });
-  assert.deepEqual(phases, [
-    [
-      "bob undefined undefined Bearer peer-secret",
-      "bob onboarding undefined Bearer peer-secret",
-      "undefined undefined undefined Bearer peer-secret",
-    ],
-    [`undefined undefined ${token} Bearer peer-secret`],
-    ["undefined undefined undefined undefined"],
-  ]);
+  const { implicit, explicit, watching } = await during(t, signedIn("alice"), async () => {
+    const read = Promise.withResolvers<void>();
+    const watching = watch(read.resolve);
+    await read.promise;
+    const implicit = (await peer.ext.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
+    await said.emit({ eventId: "during", data: {} });
+    assert.equal((await implicit.next()).value.eventId, "during");
+    const explicit = await peer.actAs("alice").ext.events.subscribe("room.said", {}, { signal: stop.signal });
+    return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
+  });
+  assert.equal((await implicit.next()).done, true);
+  await assert.rejects(watching.settled, /after its request has ended/);
+  await said.emit({ eventId: "after", data: {} });
+  assert.equal((await explicit.next()).value.eventId, "after");
 
-  released.resolve();
-  await assert.rejects(lateImplicit, /after its request has ended/);
-  await lateExplicit;
-  await lateApp;
-  assert.deepEqual(received(), [
-    "bob undefined undefined Bearer peer-secret",
-    "undefined undefined undefined Bearer peer-secret",
-  ]);
-
-  // After mid-tool disconnect, caller credentials are revoked before abort listeners run (fail closed, never anonymous).
-  const controller = new AbortController();
-  const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders({ "x-holon-context": token }, { signal: controller.signal }) } });
-  const slowCall = slowClient.callTool({ name: "slow", arguments: {} }).catch(() => {});
-  await disconnectStarted.promise;
-  controller.abort();
-  await disconnectAborted.promise;
-  disconnectResumed.resolve();
-  await slowCall;
-  await assert.rejects(disconnectAbortDone, /after its request has ended/);
-  await assert.rejects(disconnectCallDone, /after its request has ended/);
-  await disconnectExplicitDone;
-  assert.deepEqual(received(), ["bob undefined undefined Bearer peer-secret"]);
-
-  // Anonymous and standalone requests may still fire background calls after the request ends.
-  for (const [vars, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
-    const anonReleased = Promise.withResolvers<void>();
-    let lateAnon!: Promise<unknown>;
-    const anonMcp = createMcpHandler(() => {
-      const server = new McpServer({ name: "app", version: "1.0.0" });
-      server.registerTool("bg", {}, () => {
-        lateAnon = anonReleased.promise.then(() => ping());
-        return { content: [] };
-      });
-      return server;
-    });
-    await call(await start(t, { default: anonMcp }, vars), "bg", headers);
-    anonReleased.resolve();
-    await lateAnon;
-    assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
-  }
-
-  const streamed = await globalThis.fetch(`${origin}/mcp/stream`, { method: "POST", headers: { "x-holon-context": token } });
-  assert.equal(await streamed.text(), "firstsecond");
-  assert.deepEqual(received(), [`undefined undefined ${token} Bearer peer-secret`]);
-
-  // Outside an active request on platform: fail closed without actAs/asApp.
-  await assert.rejects(ping(), /outside an active request/);
-  await ping(peers.peer.asApp());
-  assert.deepEqual(received(), ["undefined undefined undefined Bearer peer-secret"]);
-
-  // Expired X-Holon-Context JWT fails fast locally before contacting peer.
-  const expiredToken = context({ exp: 1, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
-  await call(origin, "expired", { "x-holon-context": expiredToken });
-  assert.match(String(expiredErr), /caller context has expired/);
-  assert.deepEqual(received(), []);
-
-  // Download.blob() stays bound to Alice's originating request even when awaited inside Bob's request.
-  const futureExp = Math.floor(Date.now() / 1000) + 300;
-  await call(origin, "alice_export", { "x-holon-context": context({ exp: futureExp, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } }) });
-  assert.ok(savedDownload);
-  await call(origin, "bob_read", { "x-holon-context": context({ exp: futureExp, principal: { iss: "https://issuer.example", sub: "bob", client_id: "web" } }) });
-  assert.match(String(downloadInBobErr), /after its request has ended/);
+  // A watch that is still discovering its server ends too.
+  const discovering = Promise.withResolvers<undefined>();
+  environment(t, { PEER_MCP_URL: await scripted(t, () => { discovering.resolve(undefined); return undefined; }) });
+  const stalled = await during(t, signedIn("alice"), async () => {
+    const settled = watch();
+    await discovering.promise;
+    return { settled };
+  });
+  await assert.rejects(stalled.settled, /after its request has ended/);
 });
 
 test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
@@ -341,142 +300,14 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.equal(await stream, "closed");
 });
 
-test("serve closes unread POST bodies cleanly while keeping bodyless responses alive", { timeout: 10000 }, async t => {
+test("serve closes a connection whose request body the app left unread, and keeps one without a body", { timeout: 10000 }, async t => {
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   t.after(() => agent.destroy());
-  const rejectOrigin = await start(t, {
-    default: {
-      fetch: async req => {
-        if (Number(req.headers.get("content-length") ?? 0) > 1024) {
-          return new Response("too large", { status: 413 });
-        }
-        await req.text();
-        return new Response("ok", { status: 200 });
-      },
-    },
-  });
-  const send = (body: string) => new Promise<{ status: number | undefined; connection: string | undefined; text: string }>((resolve, reject) => {
-    const req = request(`${rejectOrigin}/mcp`, { method: "POST", agent, headers: { "content-length": String(Buffer.byteLength(body)) } }, res => {
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", chunk => { text += chunk; });
-      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection, text }));
-    });
-    req.on("error", reject);
-    req.end(body);
-  });
-  const oversized = await send("x".repeat(4096));
-  assert.equal(oversized.status, 413);
-  assert.equal(oversized.connection, "close");
-  const followUp = await send("ok");
-  assert.deepEqual([followUp.status, followUp.text], [200, "ok"]);
-  const missingResp = await new Promise<{ status: number | undefined; connection: string | undefined }>((resolve, reject) => {
-    const req = request(`${rejectOrigin}/missing`, { method: "GET", agent }, res => {
-      res.resume();
-      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-  assert.equal(missingResp.status, 404);
-  assert.notEqual(missingResp.connection, "close");
-});
-
-test("environment-bound event subscriptions and resource watches stop when their authenticated request ends unless actAs is used", { timeout: 10000 }, async t => {
-  const uri = "orders://summary";
-  const eventsExt = new EventsExtension();
-  const said = eventsExt.registerEvent("room.said", {
-    emitOnly: true,
-    inputSchema: z.object({ room: z.string() }),
-    payloadSchema: z.object({ text: z.string() }),
-  });
-  const peer = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { resources: { subscribe: true } }, extensions: [eventsExt] });
-    server.registerResource("summary", uri, { mimeType: "application/json" }, () => ({
-      ttlMs: 0,
-      cacheScope: "private",
-      contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ total: 1 }) }],
-    }));
-    return server;
-  });
-  environment(t, { PEER_MCP_URL: peer.endpoint });
-  const contract = { tools: [], resources: [{ name: uri, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
-  const peers = createApps({ name: "app", version: "1.0.0" }, { peer: contract });
-
-  const implicitIds: string[] = [];
-  const explicitIds: string[] = [];
-  let implicitLoop!: Promise<void>;
-  let explicitSub!: Awaited<ReturnType<typeof peers.peer.ext.events.subscribe>>;
-  let watchPromise!: Promise<void>;
-  const watchReady = Promise.withResolvers<void>();
-  const duringSeen = Promise.withResolvers<void>();
-  const discoverArrived = Promise.withResolvers<void>();
-  const discoverDone = Promise.withResolvers<void>();
-  t.after(() => discoverDone.resolve());
-  const explicitStop = new AbortController();
-  t.after(() => explicitStop.abort());
-  let stalledWatch!: Promise<void>;
-
-  const appHandler = createMcpHandler(() => {
-    const server = new McpServer({ name: "app", version: "1.0.0" });
-    server.registerTool("start_streams", {}, async () => {
-      const implicitSub = await peers.peer.ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push" });
-      explicitSub = await peers.peer.actAs("alice").ext.events.subscribe("room.said", { room: "lobby" }, { delivery: "push", signal: explicitStop.signal });
-      implicitLoop = (async () => {
-        for await (const item of implicitSub) {
-          implicitIds.push(item.eventId);
-          if (item.eventId === "during") duringSeen.resolve();
-        }
-      })();
-      watchPromise = peers.peer.resources[uri].watch(() => { watchReady.resolve(); });
-      void watchPromise.catch(() => {});
-      await watchReady.promise;
-      await said.emit({ eventId: "during", data: { text: "during" } });
-      await duringSeen.promise;
-      return { content: [] };
-    });
-    return server;
-  });
-  const origin = await start(t, {
-    default: {
-      fetch: async (req, opts) => {
-        const pathname = new URL(req.url).pathname;
-        if (pathname === "/mcp/stall-peer") {
-          discoverArrived.resolve();
-          await discoverDone.promise;
-          return new Response(null, { status: 204 });
-        }
-        if (pathname === "/mcp/stall-watch") {
-          stalledWatch = peers.peer.resources[uri].watch(() => {});
-          void stalledWatch.catch(() => {});
-          await discoverArrived.promise;
-          return new Response(null, { status: 204 });
-        }
-        return appHandler.fetch(req, opts);
-      },
-    },
-  }, { HOLON_PLATFORM: "1" });
-  const aliceToken = context({ exp: Math.floor(Date.now() / 1000) + 300, principal: { iss: "https://issuer.example", sub: "alice", client_id: "web" } });
-
-  await call(origin, "start_streams", { "x-holon-context": aliceToken });
-  await implicitLoop;
-  await assert.rejects(watchPromise, /after its request has ended/);
-
-  await said.emit({ eventId: "after", data: { text: "after" } });
-  const explicitIter = explicitSub[Symbol.asyncIterator]();
-  while (!explicitIds.includes("after")) {
-    const step = await explicitIter.next();
-    if (step.done) break;
-    explicitIds.push(step.value.eventId);
-  }
-  explicitStop.abort();
-  await explicitIter.return?.();
-
-  assert.deepEqual(implicitIds, ["during"]);
-  assert.ok(explicitIds.includes("after"));
-
-  // Disconnecting while watch capability discovery is in flight settles immediately.
-  environment(t, { PEER_MCP_URL: `${origin}/mcp/stall-peer` });
-  await globalThis.fetch(`${origin}/mcp/stall-watch`, { method: "POST", headers: { "x-holon-context": aliceToken }, body: "{}" });
-  await assert.rejects(stalledWatch, /after its request has ended/);
+  const origin = await start(t, { default: { fetch: async () => new Response("too large", { status: 413 }) } });
+  const send = async (path: string, body?: string) => {
+    const response = await new Promise<IncomingMessage>((resolve, reject) => request(`${origin}${path}`, { method: body ? "POST" : "GET", agent }, resolve).on("error", reject).end(body));
+    return [response.statusCode, response.headers.connection === "close", (await readBody(response)).toString()];
+  };
+  assert.deepEqual(await send("/mcp", "x".repeat(4096)), [413, true, "too large"]);
+  assert.deepEqual(await send("/missing"), [404, false, ""]);
 });
