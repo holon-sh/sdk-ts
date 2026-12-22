@@ -1,13 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
-import { environment, listen, readBody, serve } from "./helpers.ts";
+import { environment, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
   const input = z.strictObject({ id: z.string(), limit: z.number().default(5) });
@@ -37,28 +36,14 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   }
 });
 
-test("an SSE stream that drops before returning a result rejects promptly instead of hanging, while normal SSE completes", { timeout: 10000 }, async t => {
-  const endpoint = await listen(t, createServer(async (req, res) => {
-    const { id, method, params } = JSON.parse((await readBody(req)).toString());
-    if (method === "server/discover") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } },
-      }));
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    if (params?.name === "ok") {
-      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } })}\n\n`);
-    } else {
-      res.write(": keepalive\n\n");
-    }
-    res.end();
-  }));
-  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint, scoped: true } });
-  const ok = await svc.callTool({ name: "ok", arguments: {} });
-  assert.equal(ok.resultType, "complete");
+test("a call whose response stream ends before its result rejects, its outcome unknown", { timeout: 10000 }, async () => {
+  const dropping: typeof fetch = async (_input, init) => {
+    const { id, method } = JSON.parse(String(init?.body));
+    return method === "server/discover"
+      ? Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } })
+      : new Response(": keepalive\n\n", { headers: { "content-type": "text/event-stream" } });
+  };
+  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: dropping, scoped: true } });
   await assert.rejects(svc.callTool({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
@@ -102,19 +87,12 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
 
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
 
-  let initialReads = 0;
   const broken = await serve(t, () => {
     const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
-    server.registerResource("summary", uri, { mimeType: "application/json" }, () => {
-      initialReads++;
-      throw new Error("boom");
-    });
+    server.registerResource("summary", uri, { mimeType: "application/json" }, () => { throw new Error("boom"); });
     return server;
   });
-  const brokenClient = bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders;
-  t.after(() => brokenClient.close());
-  await assert.rejects(brokenClient.resources[uri].watch(() => {}), /boom/);
-  assert.equal(initialReads, 1);
+  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {

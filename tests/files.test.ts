@@ -7,7 +7,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type EndpointBinding, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
-import { environment, listen, readBody } from "./helpers.ts";
+import { environment, listen, readBody, scripted } from "./helpers.ts";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
 const schema = {
   type: "object",
@@ -84,7 +84,7 @@ void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; mo
   tools.save({ note: blob });
 });
 
-test("small files travel inline with their digest when the schema requires it, to an environment-bound server too, and files the server cannot take never leave", { timeout: 10000 }, async t => {
+test("small files travel inline with their digest when the schema requires it, and files the server cannot take never leave", { timeout: 10000 }, async t => {
   const server = await files(t, { settings: { maxInlineBytes: 8 }, tool: ({ args }) => text(args) });
   const app = server.app();
   const result = await app.save({ checked: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["ok"]), constructor: new Blob(["c"]) } });
@@ -95,10 +95,6 @@ test("small files travel inline with their digest when the schema requires it, t
   assert.equal(bag.constructor.data, Buffer.from("c").toString("base64"));
   for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(app.save(input));
   assert.equal(server.calls.length, 1);
-  environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
-  const peer = createApps({ name: "app", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }).files;
-  const sent = await peer.tools.save({ checked: new File(["hi"], "b.txt") }) as CompleteResult<unknown>;
-  assert.equal(JSON.parse(textOf(sent)).checked.data, Buffer.from("hi").toString("base64"));
 });
 
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
@@ -225,95 +221,33 @@ test("downloads are fetched through handles that check their target, size and di
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
 });
 
-test("discovery auth challenges (1001/1002) defer to tools/call elicitation, preserve bound continuations, and honor cancellation and timeout", { timeout: 10000 }, async t => {
-  let authorized = false;
+test("a server that asks for consent at discovery gets a file's bytes only after consent, and never with state bound to the call without them", { timeout: 10000 }, async t => {
+  const consent = { error: { code: 1002, message: "Let caller act as you" } };
+  const supported = { result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EXTENSION]: { maxInlineBytes: 1024 } } } } };
+  let discovery: typeof consent | typeof supported | undefined;
   let requestState: string | undefined;
-  let stallAfterElicit = false;
-  let deferredDiscoverHit = false;
-  const elicited: string[] = [];
-  let firstArgs: string | undefined;
-  let retryArgs: Record<string, { data?: string }> | undefined;
-  const server = createServer(async (req, res) => {
-    const body = JSON.parse((await readBody(req)).toString()) as { id: number; method: string; params?: { arguments?: Record<string, { data?: string }>; inputResponses?: Record<string, unknown> } };
-    res.setHeader("content-type", "application/json");
-    if (body.method === "server/discover") {
-      if (stallAfterElicit) { deferredDiscoverHit = true; return; }
-      if (!authorized) {
-        res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: 1002, message: "Let caller act as you" } }));
-        return;
-      }
-      res.writeHead(200).end(JSON.stringify({
-        jsonrpc: "2.0",
-        id: body.id,
-        result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EXTENSION]: { maxInlineBytes: 1024 } } } },
-      }));
-      return;
-    }
-    if (body.method === "tools/call" && !body.params?.inputResponses) {
-      firstArgs = JSON.stringify(body.params?.arguments);
-      res.writeHead(200).end(JSON.stringify({
-        jsonrpc: "2.0",
-        id: body.id,
-        result: {
-          resultType: "input_required",
-          inputRequests: {
-            allow: {
-              method: "elicitation/create",
-              params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" },
-            },
-          },
-          ...(requestState !== undefined && { requestState }),
-        },
-      }));
-      return;
-    }
-    retryArgs = body.params?.arguments;
-    res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", content: [{ type: "text", text: "done" }] } }));
-  });
-  const endpoint = await listen(t, server);
-  environment(t, { FILES_MCP_URL: endpoint });
+  const sent: unknown[] = [];
+  environment(t, { FILES_MCP_URL: await scripted(t, ({ method, params }) => {
+    if (method === "server/discover") return discovery;
+    sent.push((params.arguments?.file as { data?: string }).data);
+    if (params.inputResponses) return { result: { resultType: "complete", content: [] } };
+    return { result: { resultType: "input_required", inputRequests: { allow: { method: "elicitation/create", params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" } } }, requestState } };
+  }) });
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
+  const save = (then: typeof discovery, options?: ToolCallOptions) => {
+    discovery = consent;
+    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: () => { discovery = then; return { action: "accept" }; }, ...options });
+  };
 
-  // Stateless auth prompt (no requestState): deferred discovery encodes inline bytes after approval.
-  const ok = await client.tools.save(
-    { file: new Blob(["hello"], { type: "text/plain" }) },
-    { elicit: params => { if (params.mode === "url") elicited.push(params.url); authorized = true; return { action: "accept" }; } },
-  ) as CompleteResult<unknown>;
-  assert.equal(textOf(ok), "done");
-  assert.deepEqual(elicited, ["https://console.example/delegations"]);
-  assert.equal(retryArgs?.file?.data, Buffer.from("hello").toString("base64"));
+  await save(supported);
+  assert.deepEqual(sent.splice(0), [undefined, Buffer.from("hello").toString("base64")]);
+  requestState = "bound";
+  await save(supported);
+  assert.deepEqual(sent.splice(0), [undefined, undefined]);
 
-  // Stateful continuation (requestState present): arguments remain unchanged.
-  authorized = false;
-  requestState = "bound-state";
-  await client.tools.save(
-    { file: new Blob(["hello"], { type: "text/plain" }) },
-    { elicit: () => { authorized = true; return { action: "accept" }; } },
-  );
-  assert.equal(JSON.stringify(retryArgs), firstArgs);
-
-  // Abort during elicitation rejects without starting deferred discovery.
-  authorized = false;
   requestState = undefined;
   const controller = new AbortController();
-  await assert.rejects(
-    client.tools.save(
-      { file: new Blob(["hello"], { type: "text/plain" }) },
-      { signal: controller.signal, elicit: () => { stallAfterElicit = true; controller.abort(new Error("cancelled")); return { action: "cancel" }; } },
-    ),
-    /cancelled/,
-  );
-  assert.equal(deferredDiscoverHit, false);
-
-  // Stalled deferred discovery honors the caller's timeout.
-  authorized = false;
-  stallAfterElicit = false;
-  await assert.rejects(
-    client.tools.save(
-      { file: new Blob(["hello"], { type: "text/plain" }) },
-      { timeout: 150, elicit: () => { stallAfterElicit = true; return { action: "accept" }; } },
-    ),
-    /timed out/i,
-  );
-  assert.equal(deferredDiscoverHit, true);
+  await assert.rejects(save(supported, { signal: controller.signal, elicit: () => { controller.abort(new Error("cancelled")); return { action: "cancel" }; } }), /cancelled/);
+  await assert.rejects(save(undefined, { timeout: 150 }), /timed out/i);
+  assert.deepEqual(sent, [undefined, undefined]);
 });

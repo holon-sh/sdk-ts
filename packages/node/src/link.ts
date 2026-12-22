@@ -59,58 +59,16 @@ export function environment(name: string, identity?: IdentityOverride): Endpoint
 }
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
-const STREAMING_METHODS = new Set(["events/stream", "subscriptions/listen"]);
 
 class Transport extends StreamableHTTPClientTransport {
-  readonly #pending = new Set<string | number>();
-
-  constructor(url: URL, options?: ConstructorParameters<typeof StreamableHTTPClientTransport>[1]) {
-    super(url, options);
-    type Receive = StreamableHTTPClientTransport["onmessage"];
-    let handler: Receive;
-    Object.defineProperty(this, "onmessage", {
-      configurable: true,
-      get: () => handler,
-      set: (value: Receive) => {
-        handler = value && (message => {
-          if (!("method" in message) && message.id !== undefined) this.#pending.delete(message.id);
-          value(message);
-        });
-      },
-    });
-  }
-
   override send(...[message, options]: Sent): Promise<void> {
-    if (!("id" in message) || !("method" in message) || STREAMING_METHODS.has(message.method)) return super.send(message, options);
-    const { id } = message;
-    this.#pending.add(id);
-    const onAbort = () => { this.#pending.delete(id); };
-    const settle = () => {
-      options?.requestSignal?.removeEventListener("abort", onAbort);
-      return this.#pending.delete(id);
-    };
-    options?.requestSignal?.addEventListener("abort", onAbort, { once: true });
-    return super.send(message, {
-      ...options,
-      onRequestStreamEnd: () => {
-        options?.onRequestStreamEnd?.();
-        if (settle()) {
-          this.onmessage?.({
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
-          });
-        }
-      },
-    }).catch(error => {
-      settle();
-      throw error;
+    if (!("id" in message && "method" in message) || options?.onRequestStreamEnd) return super.send(message, options);
+    const onRequestStreamEnd = () => this.onmessage?.({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
     });
-  }
-
-  override close(): Promise<void> {
-    this.#pending.clear();
-    return super.close();
+    return super.send(message, { ...options, onRequestStreamEnd });
   }
 }
 
