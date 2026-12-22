@@ -14,8 +14,8 @@ export interface Connection {
   authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  /** Call a tool that may answer with a task or an upload request, and read tasks. */
-  tasks: TasksClientExtension;
+  /** Call a tool that may answer with a task or an upload request, or read a task. */
+  tasks(): TasksClientExtension;
   close(): Promise<void>;
 }
 
@@ -75,8 +75,9 @@ class Transport extends StreamableHTTPClientTransport {
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
 function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
-  const tasks = new TasksClientExtension();
-  const extensions: ClientExtension[] = [...(options?.tasks ? [filesExtension(), tasks] : [filesExtension(tasks)]), ...(options?.extensions ?? [])];
+  let setup!: Parameters<ClientExtension["setup"]>[0];
+  const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
+  const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
     { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
@@ -104,7 +105,11 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     resolved,
     ready,
     capabilities,
-    tasks,
+    tasks: () => {
+      const tasks = new TasksClientExtension();
+      tasks.setup({ ...setup, acceptResultType: () => {} });
+      return tasks;
+    },
     close: async () => {
       await transport.terminateSession().catch(() => {});
       await transport.close();

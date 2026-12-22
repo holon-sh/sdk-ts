@@ -119,7 +119,7 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
     ...(!link.hosted && {
       startTask,
       getTask: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
-        const task = await connection.tasks.get(taskId, patient(options)) as Task;
+        const task = await connection.tasks().get(taskId, patient(options)) as Task;
         return task.status === "completed" ? { ...task, result: await downloads(task.result, connection) } : task;
       }, { tasks: true }),
       updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) =>
@@ -161,7 +161,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
       const send = async (): Promise<WireToolResult> => {
         const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as Tool }) };
         if (!connection || !files.size && !acceptTask) return client.callTool(next, sent);
-        const outcome = await connection.tasks.callTool(next, sent);
+        const outcome = await connection.tasks().callTool(next, sent);
         return outcome.kind === "task" ? outcome.task : outcome.result;
       };
       for (let round = 0; ;) {
@@ -169,7 +169,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         try {
           result = await send();
         } catch (error) {
-          if (connection && inputSchema !== undefined && !refreshed && !uploaded && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
+          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && !uploaded && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
             refreshed = true;
             const { tools } = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
             inputSchema = tools.find(({ name }) => name === request.name)?.inputSchema ?? inputSchema;
