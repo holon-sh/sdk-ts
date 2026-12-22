@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { request, type IncomingMessage } from "node:http";
+import { Agent, request, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
@@ -163,7 +163,9 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
 
   const released = Promise.withResolvers<void>();
   const disconnectStarted = Promise.withResolvers<void>();
+  const disconnectAborted = Promise.withResolvers<void>();
   const disconnectResumed = Promise.withResolvers<void>();
+  let disconnectAbortDone!: Promise<unknown>;
   let disconnectCallDone!: Promise<unknown>;
   let disconnectExplicitDone!: Promise<unknown>;
   const phases: string[][] = [];
@@ -200,6 +202,13 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
     return server;
   });
   const fetch: App["default"]["fetch"] = async (request, options) => {
+    if (request.headers.get("mcp-name") === "slow") {
+      request.signal.addEventListener("abort", () => {
+        disconnectAbortDone = ping();
+        void disconnectAbortDone.catch(() => {});
+        disconnectAborted.resolve();
+      }, { once: true });
+    }
     if (new URL(request.url).pathname !== "/mcp/stream") return mcp.fetch(request, options);
     const chunks = ["first", "second"];
     return new Response(new ReadableStream({
@@ -234,15 +243,16 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
     "undefined undefined undefined Bearer peer-secret",
   ]);
 
-  // After mid-tool disconnect, caller credentials are revoked (fail closed, never anonymous or left active).
+  // After mid-tool disconnect, caller credentials are revoked before abort listeners run (fail closed, never anonymous).
   const controller = new AbortController();
   const { app: slowClient } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders({ "x-holon-context": token }, { signal: controller.signal }) } });
   const slowCall = slowClient.callTool({ name: "slow", arguments: {} }).catch(() => {});
   await disconnectStarted.promise;
   controller.abort();
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await disconnectAborted.promise;
   disconnectResumed.resolve();
   await slowCall;
+  await assert.rejects(disconnectAbortDone, /after its request has ended/);
   await assert.rejects(disconnectCallDone, /after its request has ended/);
   await disconnectExplicitDone;
   assert.deepEqual(received(), ["bob undefined undefined Bearer peer-secret"]);
@@ -290,4 +300,45 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.deepEqual(await exited, [0, null]);
   await client.close();
   assert.equal(await stream, "closed");
+});
+
+test("serve closes unread POST bodies cleanly while keeping bodyless responses alive", { timeout: 10000 }, async t => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const rejectOrigin = await start(t, {
+    default: {
+      fetch: async req => {
+        if (Number(req.headers.get("content-length") ?? 0) > 1024) {
+          return new Response("too large", { status: 413 });
+        }
+        await req.text();
+        return new Response("ok", { status: 200 });
+      },
+    },
+  });
+  const send = (body: string) => new Promise<{ status: number | undefined; connection: string | undefined; text: string }>((resolve, reject) => {
+    const req = request(`${rejectOrigin}/mcp`, { method: "POST", agent, headers: { "content-length": String(Buffer.byteLength(body)) } }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection, text }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+  const oversized = await send("x".repeat(4096));
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.connection, "close");
+  const followUp = await send("ok");
+  assert.deepEqual([followUp.status, followUp.text], [200, "ok"]);
+  const missingResp = await new Promise<{ status: number | undefined; connection: string | undefined }>((resolve, reject) => {
+    const req = request(`${rejectOrigin}/missing`, { method: "GET", agent }, res => {
+      res.resume();
+      res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(missingResp.status, 404);
+  assert.notEqual(missingResp.connection, "close");
 });
