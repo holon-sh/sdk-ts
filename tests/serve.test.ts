@@ -166,7 +166,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
   const received = () => [...new Set(sent.splice(0))];
   environment(t, { PEER_MCP_URL: peer.endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const identity = { name: "app", version: "1.0.0" };
-  const peers = createApps(identity, { peer: null });
+  const peers = createApps(identity, { peer: null }, "app");
   const ping = (client: RuntimeClient = peers.peer) => client.callTool({ name: "ping", arguments: {} });
 
   assert.throws(() => peers.peer.actAs(""), TypeError);
@@ -190,6 +190,7 @@ test("an environment-bound dependency acts for the caller, actAs, or asApp, and 
       await ping(peers.peer.actAs("bob"));
       await ping(peers.peer.actAs("bob", { actor: "onboarding" }));
       await ping(peers.peer.actAs("bob", { actor: "  " }));
+      await ping(peers.peer.actAs("bob", { actor: "app" }));
       await ping(peers.peer.asApp());
       phases.push(received());
       await ping();

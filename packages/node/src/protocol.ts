@@ -146,7 +146,7 @@ export interface ToolClient<I, O, R, A, D> {
 
 /** An environment-bound client, which inherits the caller of the current request by default and can narrow or override identity per view. */
 export interface HolonClient<I, O, R, A, D> extends ToolClient<I, O, R, A, D> {
-  /** Return a client view that calls this app on behalf of `subject` (RFC 8693), optionally naming the acting app. */
+  /** Return a client view that calls this app on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app; naming this app's own name is omitted. */
   readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D>;
   /** Return a client view that calls this app as this application itself, with no user principal. */
   readonly asApp: () => ToolClient<I, O, R, A, D>;
