@@ -1,10 +1,10 @@
+import { context, propagation, type TextMapSetter } from "@opentelemetry/api";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { peerFetch, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
-import { appName, context, finish, injectHeaders, isTraced, messageOf, startClient, trace, withTraceMeta } from "./telemetry.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
@@ -40,7 +40,6 @@ export interface EndpointLink extends Shared {
 export type Link = HostedLink | EndpointLink;
 
 const PRIOR: unique symbol = Symbol("prior");
-// https://modelcontextprotocol.io/specification/2026-07-28/server/discover
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
 
 type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery };
@@ -116,80 +115,29 @@ class Transport extends StreamableHTTPClientTransport {
   }
 }
 
-/**
- * Traces the requests a transport sends: a CLIENT span per request, with the span's trace context in params._meta and,
- * through the transport's fetch, which runs in the span's context, in the HTTP headers. A span ends with its response,
- * its cancellation, or the transport closing.
- */
-function traced<T extends StreamableHTTPClientTransport>(transport: T, callee: string, caller: string | undefined): T {
-  const pending = new Map<string | number, (response?: unknown, failure?: string) => void>();
-  const settle = (id: unknown, response?: unknown, failure?: string) => {
-    if (typeof id !== "string" && typeof id !== "number") return;
-    const end = pending.get(id);
-    if (end) pending.delete(id), end(response, failure);
-  };
-  const send = transport.send.bind(transport);
-  transport.send = (message, options) => {
-    const request = messageOf(message);
-    // An older server learns of a cancellation from this notification; a 2026-era one from requestSignal, below.
-    if (request?.method === "notifications/cancelled") settle((message as { params?: { requestId?: unknown } }).params?.requestId, undefined, "cancelled");
-    if (!request || request.id === undefined || !isTraced(request)) return send(message, options);
-    const { id } = request;
-    settle(id);
-    const span = startClient(request, { name: callee, kind: "app" }, caller);
-    const ended = new AbortController();
-    pending.set(id, (response, failure) => { ended.abort(); finish(span, response, failure); });
-    options?.requestSignal?.addEventListener("abort", () => settle(id, undefined, "cancelled"), { once: true, signal: ended.signal });
-    const active = trace.setSpan(context.active(), span);
-    const sent = { ...message, params: withTraceMeta((message as { params?: unknown }).params, active) } as typeof message;
-    return context.with(active, () => send(sent, options)).catch((error: unknown) => {
-      if (!ended.signal.aborted) settle(id, undefined, "transport");
-      throw error;
-    });
-  };
-  type Receive = NonNullable<StreamableHTTPClientTransport["onmessage"]>;
-  const existing = Object.getOwnPropertyDescriptor(transport, "onmessage");
-  let handler: Receive | undefined;
-  Object.defineProperty(transport, "onmessage", {
-    configurable: true,
-    get: () => (existing?.get ? existing.get.call(transport) : handler),
-    set: (value: Receive | undefined) => {
-      const wrapped: Receive | undefined = value && (message => {
-        if ("id" in message && !("method" in message)) settle(message.id, message);
-        value(message);
-      });
-      if (existing?.set) existing.set.call(transport, wrapped);
-      else handler = wrapped;
-    },
-  });
-  // A request still unanswered when the transport closes never will be.
-  const close = transport.close.bind(transport);
-  transport.close = async () => {
-    for (const id of [...pending.keys()]) settle(id, undefined, "transport");
-    await close();
-  };
-  return transport;
-}
-
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
-function connect(identity: Identity, callee: string, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
+const headerSetter: TextMapSetter<Headers> = {
+  set(carrier, key, value) { carrier.set(key, value); },
+};
+
+function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
   const extensions: ClientExtension[] = [filesExtension, ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
-    { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas },
+    { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
   );
   const endpoint = new URL(resolved.endpoint);
-  const transport = traced(new Transport(endpoint, {
+  const transport = new Transport(endpoint, {
     authProvider: resolved.authProvider,
     fetch: (input, init) => {
       const headers = new Headers(init?.headers);
       if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
-      injectHeaders(headers);
+      propagation.inject(context.active(), headers, headerSetter);
       return (resolved.fetch ?? fetch)(input, { ...init, headers });
     },
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
-  }), callee, appName(identity.name));
+  });
   transport.onclose = () => onclose?.(connection);
   const prior = options?.discover ? undefined : resolved[PRIOR];
   const ready = client.connect(transport, prior ? { prior } : undefined).catch(async (error: unknown) => {
@@ -226,11 +174,11 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     const connectOpts = tasks ? { extensions: [new TasksClientExtension()] } : undefined;
     let active: Connection;
     if (scoped) {
-      active = connect(identity, name, resolved, undefined, connectOpts);
+      active = connect(identity, resolved, undefined, connectOpts);
     } else if (tasks) {
-      active = keptTasks ??= connect(identity, name, resolved, closed => { if (keptTasks === closed) keptTasks = undefined; }, connectOpts);
+      active = keptTasks ??= connect(identity, resolved, closed => { if (keptTasks === closed) keptTasks = undefined; }, connectOpts);
     } else {
-      active = kept ??= connect(identity, name, resolved, closed => { if (kept === closed) kept = undefined; });
+      active = kept ??= connect(identity, resolved, closed => { if (kept === closed) kept = undefined; });
     }
     try {
       await untilAborted(active.ready, options?.signal);
@@ -245,7 +193,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     session: (options, run, mode) => connected(options, connection => run(connection.client, connection), mode),
     connected,
     endpoint,
-    connect: (resolved, options) => connect(identity, name, resolved, undefined, options),
+    connect: (resolved, options) => connect(identity, resolved, undefined, options),
     close: async () => {
       await Promise.all([kept?.close(), keptTasks?.close()]);
     },
@@ -273,8 +221,6 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-// The MCP client ends a request after 60 s unless given a timeout. A request without one waits as long as a timer can
-// (2^31 - 1 ms, about 24.8 days). A request with one asks for progress, and progress restarts its timeout.
 export function patient(options?: CacheableRequestOptions): CacheableRequestOptions {
   return options?.timeout === undefined
     ? { ...options, timeout: 2 ** 31 - 1 }

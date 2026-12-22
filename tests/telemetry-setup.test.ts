@@ -24,7 +24,7 @@ async function app(t: TestContext, env: Record<string, string>) {
     import { createMcpHandler, McpServer } from ${imports[1]};
     const identity = { name: "relay-app", version: "1.0.0" };
     export default createMcpHandler(() => {
-      const server = new McpServer({ name: "relay-app", version: "1.0.0" });
+      const server = new McpServer({ name: "relay-app", version: "1.0.0" }, { openTelemetry: true });
       server.registerTool("relay", {}, async () => {
         await createApps(identity, { peer: null }).peer.callTool({ name: "echo", arguments: {} });
         return { content: [] };

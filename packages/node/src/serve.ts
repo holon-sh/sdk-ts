@@ -7,11 +7,11 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { context, propagation, type TextMapGetter } from "@opentelemetry/api";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { holder, type Answering } from "./holder.js";
 import { setupTelemetry } from "./telemetry.node.js";
-import { appName, context, finish, incoming, isTraced, messageOf, ResponseWatcher, startServer, trace, type Message } from "./telemetry.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -22,8 +22,7 @@ export interface App {
 
 /**
  * Imports an app's module from its path, relative to the working directory, and checks that serve can run it: it
- * default-exports an MCP handler, such as createMcpHandler's, and its frontend, if it exports one, is a file URL. holon
- * reads an app's types through it too.
+ * default-exports an MCP handler, such as createMcpHandler's, and its frontend, if it exports one, is a file URL.
  */
 export async function load(entry: string): Promise<App> {
   const app: Partial<App> = await import(pathToFileURL(resolve(entry)).href);
@@ -35,18 +34,9 @@ export async function load(entry: string): Promise<App> {
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
  * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM.
- *
- * ```ts
- * await serve(await load("server.ts"));
- * ```
- *
- * Inside Holon, where `HOLON_PLATFORM` is `1`, a tool reads its caller from `ctx.http.authInfo`, and the dependencies it
- * calls through `<NAME>_MCP_URL` act for the same caller. Elsewhere every request is anonymous. Without Holon in front,
- * the handler answers clients of the 2025 MCP versions itself, so create it without `legacy: "reject"`.
  */
 export async function serve({ default: handler, frontend }: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
-  // After the app's module has loaded, so an OpenTelemetry SDK it registered itself stays.
   const telemetry = await setupTelemetry();
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
@@ -77,12 +67,18 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   return server;
 }
 
+const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
+  keys: carrier => Object.keys(carrier),
+  get: (carrier, key) => {
+    const value = carrier[key];
+    return Array.isArray(value) ? value[0] : value;
+  },
+};
+
 async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-  // A name is one segment: no slash, encoded or not, and only valid percent-escapes.
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
     const admitted = platform ? admit(req) : { token: "", authenticated: false };
-    // A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
     if (!admitted) {
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
       return;
@@ -96,42 +92,28 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
       if (!name.startsWith("x-holon-") && name !== "authorization") for (const value of values) headers.append(name, value);
-    // serve reads the message for its trace context; the handler still gets the bytes, and applies its own body limit.
-    const { body, message } = req.method === "GET" || req.method === "HEAD" ? {} : await readMessage(req);
-    const span = message && isTraced(message) ? startServer(message, incoming(req.headers, message.meta), appName()) : undefined;
-    const active = span ? trace.setSpan(context.active(), span) : context.active();
+    const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
+    const active = propagation.extract(context.active(), req.headers, headerGetter);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     try {
-      let response: Response;
-      try {
-        response = await within(() =>
-          handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
-        );
-      } catch (error) {
-        if (span) finish(span, undefined, "transport");
-        throw error;
-      }
+      const response = await within(() =>
+        handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
+      );
       res.setHeaders(response.headers).writeHead(response.status);
-      const watcher = span && new ResponseWatcher(response.headers.get("content-type"), message?.id);
-      // The JSON-RPC response decides the span's outcome; without one, a failed stream or HTTP status does.
-      const end = (failed?: string) => {
-        if (!span) return;
-        const result = watcher?.result();
-        finish(span, result, result === undefined ? (failed ?? (response.ok ? undefined : `http_${String(response.status)[0]}xx`)) : undefined);
-      };
-      if (!response.body) return void (res.end(), end());
+      if (!response.body) {
+        res.end();
+        return;
+      }
       const reader = response.body.getReader();
       const reentered = new ReadableStream<Uint8Array>({
         async pull(controller) {
           const { done, value } = await within(() => reader.read());
           if (done) controller.close();
-          else watcher?.push(value), controller.enqueue(value);
+          else controller.enqueue(value);
         },
         cancel: reason => reader.cancel(reason),
       });
-      // When the client leaves, pipeline cancels the body, so a stream between events ends then and not at its next
-      // write. Either side failing ends the response, and the span records it unless the result had already gone out.
-      end(await pipeline(Readable.fromWeb(reentered), res).then(() => undefined, () => "transport"));
+      await pipeline(Readable.fromWeb(reentered), res).catch(() => {});
     } finally {
       request.ended = true;
     }
@@ -159,8 +141,6 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     }
   }
   const size = contents.length;
-  // One range of bytes, which a media player asks for before it plays a video (RFC 9110 §14.2). Any other Range, or one
-  // under If-Range, whose validator no file here has, gets the whole file instead (§13.1.5, §14.2).
   const asked = req.headers["if-range"] === undefined && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
   if (asked && (asked[1] || asked[2])) {
     const [first, last] = asked[1] ? [Number(asked[1]), asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1] : [size - Number(asked[2]), size - 1];
@@ -172,35 +152,6 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     }
   }
   res.writeHead(200, { ...headers, "content-length": size }).end(contents);
-}
-
-// createMcpHandler's default limit on a request body. A bigger body gets no span; the handler refuses it or, with a higher
-// limit, serves it.
-const MAX_PARSED = 4 * 1024 * 1024;
-
-/** Read a request's body and the JSON-RPC message in it, when it is JSON within the limit; the body goes on as it came. */
-async function readMessage(req: IncomingMessage): Promise<{ body?: Buffer | ReadableStream<Uint8Array>; message?: Message }> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  const iterator = req[Symbol.asyncIterator]();
-  for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
-    const chunk = next.value as Buffer;
-    chunks.push(chunk);
-    size += chunk.length;
-    if (size > MAX_PARSED) {
-      async function* rest() {
-        yield* chunks;
-        for (let more = await iterator.next(); !more.done; more = await iterator.next()) yield more.value as Buffer;
-      }
-      return { body: Readable.toWeb(Readable.from(rest())) as ReadableStream<Uint8Array> };
-    }
-  }
-  const bytes = Buffer.concat(chunks);
-  try {
-    return { body: bytes, message: messageOf(JSON.parse(utf8.decode(bytes))) };
-  } catch {
-    return { body: bytes };
-  }
 }
 
 const markdownType = "text/markdown; charset=utf-8";
@@ -227,7 +178,6 @@ const isObject = (value: unknown): value is Fields => typeof value === "object" 
 const isString = (value: unknown): value is string => typeof value === "string";
 const text = (value: unknown) => (isString(value) ? value : "");
 const principalTypes = { iss: isString, sub: isString, client_id: isString, scope: isString, claims: isObject, act: isObject };
-// A byte order mark stays in the text, where JSON.parse refuses it.
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo } | undefined {
@@ -262,7 +212,6 @@ function principalOf(token: string): Fields | null | undefined {
   const payload = contextForm.exec(token)?.[1];
   let claims: unknown;
   try {
-    // Base64url without padding never leaves one character over, and the payload is UTF-8.
     claims = payload && payload.length % 4 !== 1 && JSON.parse(utf8.decode(Buffer.from(payload, "base64url")));
   } catch {
     return undefined;
@@ -286,7 +235,6 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
   if (/\/(\.|%2e)/i.test(pathname)) return;
   try {
     const root = await realpath(fileURLToPath(directory));
-    // The URL parser has resolved every `..`, and a file URL may not encode `/`, so no name leads out of the directory.
     let name = await realpath(fileURLToPath(new URL(`.${pathname}`, directory)));
     const index = (await stat(name)).isDirectory();
     if (index) name = await realpath(join(name, "index.html"));
