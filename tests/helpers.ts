@@ -1,15 +1,53 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
 import type { TestContext } from "node:test";
-import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
-import { NodeStreamableHTTPServerTransport, toNodeHandler } from "@modelcontextprotocol/node";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
+
+const repository = dirname(import.meta.dirname);
+
+export function environment(t: TestContext, variables: Record<string, string>) {
+  const saved = process.env;
+  process.env = { ...saved, ...variables };
+  t.after(() => { process.env = saved; });
+}
+
+export async function readBody(stream: AsyncIterable<Buffer | string>): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  return Buffer.concat(chunks);
+}
+
+export function withHeaders(extra: Record<string, string>): typeof fetch {
+  return (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
+}
+
+export async function connectClient(t: TestContext, endpoint: string, { name = "test", headers }: { name?: string; headers?: Record<string, string> } = {}): Promise<Client> {
+  const client = new Client({ name, version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint), headers ? { fetch: withHeaders(headers) } : undefined));
+  t.after(() => client.close());
+  return client;
+}
+
+export async function spawnServe(t: TestContext, entry: string, env: Record<string, string> = {}) {
+  const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
+  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), entry], {
+    env: { ...process.env, PORT: "0", ...env },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const origin = /http:\/\/[^/]+/.exec((await lines.next()).value)![0];
+  return { child, origin };
+}
 
 export function temporary(t: TestContext): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "holon-sdk-")));
@@ -38,20 +76,15 @@ export async function serve(t: TestContext, factory: Parameters<typeof createMcp
   return { handler, http, endpoint: await listen(t, http, () => handler.close()) };
 }
 
-export async function serveLegacy(t: TestContext, factory: () => McpServer) {
-  const sessions = new Map<string, NodeStreamableHTTPServerTransport>();
-  const http = createServer(async (req, res) => {
-    const id = req.headers["mcp-session-id"];
-    if (typeof id === "string") {
-      const session = sessions.get(id);
-      return session ? session.handleRequest(req, res).catch(() => res.destroy()) : void res.writeHead(404).end();
-    }
-    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, onsessioninitialized: id => { sessions.set(id, transport); }, onsessionclosed: id => { sessions.delete(id); } });
-    await factory().connect(transport);
-    await transport.handleRequest(req, res).catch(() => res.destroy());
-    if (!transport.sessionId) await transport.close();
-  });
-  return { endpoint: await listen(t, http, () => Promise.all([...sessions.values()].map(transport => transport.close()))) };
+export interface Message { id: number; method: string; params: { arguments?: Record<string, unknown>; inputResponses?: unknown } }
+
+/** An MCP endpoint that answers each request with what `answer` returns, and never answers one it returns nothing for. */
+export function scripted(t: TestContext, answer: (message: Message) => { result: object } | { error: object } | undefined): Promise<string> {
+  return listen(t, createServer(async (req, res) => {
+    const message = JSON.parse(String(await readBody(req))) as Message;
+    const answered = answer(message);
+    if (answered) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...answered }));
+  }));
 }
 
 export async function start(t: TestContext, app: App, variables: Record<string, string> = {}): Promise<string> {
@@ -63,13 +96,4 @@ export async function start(t: TestContext, app: App, variables: Record<string, 
     server.close();
   });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
-export async function servePage(t: TestContext, files: Record<string, string | Uint8Array>): Promise<string> {
-  const root = temporary(t);
-  for (const [name, contents] of Object.entries(files)) {
-    mkdirSync(join(root, name, ".."), { recursive: true });
-    writeFileSync(join(root, name), contents);
-  }
-  return start(t, { default: { fetch: () => Promise.resolve(new Response(null, { status: 202 })) }, frontend: pathToFileURL(`${root}/`) });
 }

@@ -1,13 +1,12 @@
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, request } from "node:http";
+import { createServer } from "node:http";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { actAs } from "holon-sh/context";
 import { EXTENSION } from "holon-sh/ext/files";
-import { listen, serve } from "./helpers.ts";
+import { environment, listen, scripted, serve } from "./helpers.ts";
 
 function orders(_meta?: Record<string, unknown>) {
   const server = new McpServer({ name: "orders", version: "1" }, { capabilities: { extensions: _meta && { [EXTENSION]: {} } } });
@@ -17,25 +16,6 @@ function orders(_meta?: Record<string, unknown>) {
 
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
 const identity = { name: "checkout", version: "1" };
-
-function environment(t: TestContext, variables: Record<string, string>) {
-  const saved = process.env;
-  process.env = { ...saved, ...variables };
-  t.after(() => { process.env = saved; });
-}
-
-async function refusingDiscovery(t: TestContext, target: string) {
-  return listen(t, createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
-    const { id, method } = body.length ? JSON.parse(String(body)) : {};
-    if (method === "server/discover") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: 1001, message: "Connect your account to continue." } }));
-    const forwarded = request(target, { method: req.method, headers: req.headers }, reply => reply.pipe(res.writeHead(reply.statusCode!, reply.headers)));
-    res.on("close", () => forwarded.destroy());
-    forwarded.end(body);
-  }));
-}
 
 test("an explicit binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
@@ -76,7 +56,9 @@ test("an explicit binding keeps one session and reconnects after close, clients 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };
 
 test("an environment-bound call reaches a 2026-07-28 server that refuses discovery with a file in its result", { timeout: 10000 }, async t => {
-  environment(t, { ORDERS_MCP_URL: await refusingDiscovery(t, (await serve(t, () => orders(labelled))).endpoint) });
+  environment(t, { ORDERS_MCP_URL: await scripted(t, ({ method }) => method === "server/discover"
+    ? { error: { code: 1001, message: "Connect your account to continue." } }
+    : { result: { resultType: "complete", content: [], structuredContent: { id: "a" }, _meta: labelled } }) });
   const result = await createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } });
   assert.deepEqual(result.structuredContent, { id: "a" });
 });
@@ -92,10 +74,8 @@ test("an environment-bound call acts for its subject, and a file whose target om
     void dispatch(req, res);
   }), () => handler.close()) });
   const { orders: app } = createApps(identity, { orders: contract });
-  const label = await actAs("bob", async () => {
-    const result = await app.callTool({ name: "get_order", arguments: { id: "a" } });
-    return result.resultType === "complete" ? result.downloads?.[0]?.blob() : undefined;
-  });
+  const result = await app.actAs("bob").callTool({ name: "get_order", arguments: { id: "a" } });
+  const label = result.resultType === "complete" ? await result.downloads?.[0]?.blob() : undefined;
   assert.equal(await label?.text(), "l");
   assert.deepEqual(subjects, { "/mcp": "bob", "/mcp/label.txt": undefined });
 });

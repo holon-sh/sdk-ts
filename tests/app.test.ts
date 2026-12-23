@@ -1,426 +1,600 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import test from "node:test";
-import { acceptedContent, createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import { bind, destructive, read, ToolError, write, type Context, type Signatures } from "holon-sh/app";
-import { createPage } from "holon-sh/page";
-import { bindApps, ToolCallError } from "holon-sh/runtime";
-import { load } from "holon-sh/serve";
+import { App, ask, fn, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
+import { createPage, type Page } from "holon-sh/page";
+import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
-import { z } from "zod";
-import { temporary } from "./helpers.ts";
+import { connectClient, start, temporary } from "./helpers.ts";
 
-const manifest = { name: "com.example/orders", version: "0.1.0", description: "The orders app" };
-const accept = () => ({ action: "accept" as const, content: {} });
-const decline = () => ({ action: "decline" as const });
-const answer = { confirm: { action: "accept" as const, content: {} } };
+type Cents = number & Integer & Minimum<0>;
 
-// A function's signature, as holon types generate reads it from the function's types and doc comment.
-const object = (properties: Record<string, object>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
-const text = { type: "string" };
-const id = { id: { description: "The order's id.", type: "string" } };
+interface Order {
+  /** Order identifier. */
+  id: string;
+  item: string;
+  totalCents: Cents;
+  placedAt: Date;
+}
 
-const built = (t: test.TestContext, page = "<!doctype html><title>orders</title>") => {
-  const root = temporary(t);
-  mkdirSync(join(root, "dist/mcp"), { recursive: true });
-  mkdirSync(join(root, "dist/web"), { recursive: true });
-  if (page) writeFileSync(join(root, "dist/mcp/index.html"), page);
-  return pathToFileURL(`${root}/dist/`);
-};
+interface StoredOrder extends Order {
+  owner: string;
+  passwordHash: string;
+  ledger: bigint;
+}
 
-const listed = async (handler: { fetch(request: Request): Promise<Response> }) => {
-  const client = bindApps({ name: "test", version: "0" }, { app: null }, { app: { endpoint: "http://app.test/mcp", fetch: ((input, init) => handler.fetch(new Request(input, init))) as typeof fetch } }).app;
-  try { return await client.listTools(); } finally { await client.close(); }
-};
+const about = { name: "com.example/orders", version: "0.1.0", description: "Customer orders" };
+const lamp = { id: "ada-1", item: "a desk lamp", totalCents: 4500, placedAt: new Date("2026-01-15T10:00:00.000Z") };
+const orders = new Map<string, StoredOrder>();
 
-test("an app is the MCP server its functions spell out", async t => {
-  const dist = built(t);
-  const signatures = { greet: { description: "Greet someone by name.", inputSchema: object({ name: { description: "Who to greet.", ...text } }), outputSchema: object({ result: text }) } };
-  const { defineApp } = bind(signatures);
-  const functions = { greet: read(({ name }: { name: string }) => ({ result: `Hello, ${name}!` }), { page: true }) };
-  const defined = defineApp(manifest, functions, { page: dist });
-  const page = createPage(new URL("mcp/index.html", dist));
-  const raw = createMcpHandler(() => {
-    const server = new McpServer(manifest, { extensions: [page] });
-    server.registerTool(
-      "greet",
-      { description: "Greet someone by name.", inputSchema: fromJsonSchema<{ name: string }>(signatures.greet.inputSchema as never), outputSchema: fromJsonSchema<{ result: string }>(signatures.greet.outputSchema as never), annotations: { readOnlyHint: true }, _meta: page.meta },
-      ({ name }) => ({ structuredContent: { result: `Hello, ${name}!` } }),
-    );
-    return server;
-  });
-  t.after(() => Promise.all([defined.close(), raw.close()]));
-  assert.deepEqual(await listed(defined), await listed(raw));
-  assert.equal(defined.frontend?.href, new URL("web/", dist).href);
-  const app = await testApp(defined);
-  t.after(() => app.close());
-  const greeting = await app.functions.greet({ name: "Ada" });
-  assert.deepEqual(greeting, { result: "Hello, Ada!" });
-  // A declared function is still a function.
-  assert.deepEqual(functions.greet({ name: "Ada" }), { result: "Hello, Ada!" });
-  // @ts-expect-error a function's callers are typed by its parameter
-  await assert.rejects(app.functions.greet({ name: 1 }), ToolCallError);
-  // @ts-expect-error and by its result
-  void greeting.text;
-});
+function own(id: string, principal: Context["principal"]): StoredOrder {
+  const order = orders.get(id);
+  if (order?.owner !== principal?.subject || !order) throw new ToolError(`You have no order ${id}.`, { data: { code: "not_found" } });
+  return order;
+}
 
-test("a function says what it does, or says nothing", async t => {
-  const run = () => "done";
-  const names = ["plain", "look", "add", "remove"];
-  const { defineApp } = bind(Object.fromEntries(names.map(name => [name, { description: `${name}.`, text: true }])));
-  const app = defineApp(manifest, { plain: run, look: read(run), add: write(run, { idempotent: true }), remove: destructive(run, { confirm: false }) });
-  t.after(() => app.close());
-  const annotations = Object.fromEntries((await listed(app)).tools.map(({ name, annotations }) => [name, annotations]));
-  // A function declared by none of them says nothing, which its callers read as the most it could do.
-  assert.deepEqual(annotations, {
-    plain: undefined,
-    look: { readOnlyHint: true },
-    add: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-    remove: { readOnlyHint: false, destructiveHint: true },
-  });
-  // @ts-expect-error a read function has nothing to confirm
-  assert.throws(() => read(run, { confirm: () => "Sure?" }), /read function does not take confirm/);
-  // @ts-expect-error and nothing to repeat
-  assert.throws(() => read(run, { idempotent: true }), /read function does not take idempotent/);
-  // @ts-expect-error a destructive function says whether it asks first
-  assert.throws(() => destructive(run), /says whether it asks first/);
-  // A function is declared once: a second declaration would drop what the first asks before the function runs.
-  assert.throws(() => read(destructive(run, { confirm: () => "Sure?" })), /declared once: this one is already declared destructive/);
-  // Nor can what it asks first go missing: a check that is named is a function, and options are what is written.
-  const rules: Record<string, () => boolean> = {};
-  assert.throws(() => write(run, { authorize: rules.rename }), /authorize is a function/);
-  assert.throws(() => destructive(run, { confirm: null as unknown as false }), /confirm is a function, or false/);
-  assert.throws(() => destructive(run, new (class { confirm() { return "Sure?"; } })()), /options as a plain object/);
-  // A function that asks first cannot be called around its asking, by a test or by another function.
-  const guarded = destructive(run, { confirm: () => "Sure?" });
-  // @ts-expect-error its type refuses the call, and says why
-  assert.throws(() => guarded(), /runs only when the app is called/);
-  // What is checked is what is kept, however the options were made.
-  const hidden = Object.defineProperties({}, { authorize: { value: () => false }, confirm: { value: () => "Sure?" } }) as { confirm: false };
-  assert.throws(() => destructive(run, hidden), /says whether it asks first/);
-  assert.equal(write(run)(), "done");
-  // @ts-expect-error which scopes a function needs is the installation's to say
-  assert.throws(() => read(run, { mcp: { scopeChallenge: () => ({ scopes: ["orders:read"] }) } }), /mcp takes icons and _meta/);
-  // @ts-expect-error who may reach a function is the installation's to say, not the function's
-  assert.throws(() => read(run, { signedIn: true }), /does not take signedIn/);
-  // @ts-expect-error and so is what it may reach
-  assert.throws(() => read(run, { openWorld: false }), /does not take openWorld/);
-});
+/** List the caller's open orders. */
+function mine({ limit = 20 }: { /** How many to return. */ limit?: number & Integer & Maximum<50> } = {}, { principal }: Context): { orders: Order[] } {
+  return { orders: [...orders.values()].filter(({ owner }) => owner === principal?.subject).slice(0, limit) };
+}
 
-test("a definition that cannot work fails where it is defined", () => {
-  const look = () => "";
-  const { defineApp } = bind({ look: { description: "Looks." }, then: { description: "Then." }, "Bad Name!": { description: "Bad." }, open: { description: "Opens." } });
-  assert.throws(() => defineApp(manifest, { then: look }), /Function name then is a name JavaScript gives or calls/);
-  assert.throws(() => defineApp(manifest, { constructor: look }), /Function name constructor is a name JavaScript gives or calls/);
-  // @ts-expect-error an option defineApp does not have
-  assert.throws(() => defineApp(manifest, { look }, { confirmwithin: 5 }), /defineApp does not take confirmwithin/);
-  assert.throws(() => defineApp(manifest, { "Bad Name!": look }), /must be 1 to 128 of the characters/);
-  assert.throws(() => defineApp(manifest, { open: read(look, { page: true }) }), /give defineApp its page/);
-  assert.throws(() => defineApp(manifest, { look }, { setup: server => void server.registerTool("look", { description: "Again." }, () => ({ content: [] })) }), /already registered/);
-  assert.throws(() => defineApp(manifest, { look }, { setup: (async () => {}) as () => void }), /cannot be async/);
-  assert.throws(() => defineApp(manifest, { look }, { confirmWithin: -1 }), /whole number of seconds/);
-  // A function added since the signatures were last read has none.
-  assert.throws(() => defineApp(manifest, { look, added: look }), /added is not among the functions read from this app's source/);
-  // Signatures may be found only when the first app is defined, and are then found once.
-  let found = 0;
-  const lazy = bind(() => (found++, { look: { description: "Looks.", text: true } }));
-  assert.equal(found, 0);
-  void lazy.defineApp(manifest, { look }).close();
-  void lazy.defineApp(manifest, { look }).close();
-  assert.equal(found, 1);
-});
+/** Look up one order. */
+function lookup({ id }: { id: string }, ctx?: Context): { found: true; order: Order } | { found: false; id: string } {
+  const order = orders.get(id);
+  return order && order.owner === ctx?.principal?.subject ? { found: true, order } : { found: false, id };
+}
 
-test("a caller reads the failures meant for it, and no others", async t => {
-  const logged: string[] = [];
-  t.mock.method(console, "error", (...args: unknown[]) => void logged.push(args.map(String).join(" ")));
-  const secret = Object.assign(new Error("connect ECONNREFUSED 10.0.3.7:5432\norders failed (forged)"), { config: { headers: { Authorization: "Bearer sk-live-123" } } });
-  const row = { id: "a1", total: 5 };
-  const dist = built(t, "");
-  const hostile = Object.assign(new Error("boom\n    at chargeCard (file:///srv/app/billing.ts:12:3)"), { stack: undefined as unknown as string });
-  Object.defineProperty(hostile, "stack", { get: () => { throw new Error("no stack for you"); } });
-  const { defineApp } = bind({
-    find: { description: "Finds an order.", inputSchema: object(id), outputSchema: object({ id: text, total: { type: "number" } }) },
-    shown: { description: "Shows an order.", inputSchema: object(id), outputSchema: object({ id: text, total: { type: "number" } }) },
-    quiet: { description: "Says nothing.", inputSchema: object(id) },
-  });
-  const app = await testApp(defineApp(manifest, {
-    // What content makes of the result reaches the caller only as text or content blocks, and cannot change the result.
-    shown: read(({ id }: { id: string }): { id: string; total: number } => ({ id, total: 5 }), {
-      content: output => {
-        if (output.id === "junk") return { text: "not content" } as unknown as string;
-        if (output.id === "grow") Object.assign(output, { passwordHash: "x" });
-        return `Order ${output.id}`;
-      },
+/** Place a new order. */
+function create(
+  { item, totalCents }: {
+    item: string;
+    totalCents: Cents & Minimum<1> & Maximum<10_000>;
+    country: string & Pattern<"^[A-Z]{2}$">;
+    receipt?: (string & Format<"email">) | null;
+    meta?: Record<string, Json[]>;
+  },
+  { principal, caller }: Context,
+): { order: Order; from: string | null } {
+  const order = { ...lamp, id: "ada-2", item, totalCents, owner: principal?.subject ?? "", passwordHash: "hash", ledger: 1n };
+  orders.set(order.id, order);
+  return { order, from: caller?.app ?? null };
+}
+
+/** Cancel one of the caller's orders. */
+function remove({ id }: { id: string }, { value: order }: Confirmed<StoredOrder>): { removed: string } {
+  orders.delete(order.id);
+  return { removed: id };
+}
+
+/** Clear the read cache. */
+function clearCache(): { cleared: number } {
+  return { cleared: 7 };
+}
+
+/** Say who is calling. */
+const whoami = fn.read(async ({ principal }: Context): Promise<string | undefined> => principal?.subject);
+
+/** Record a visit. */
+const visit: () => void = () => orders.size;
+
+/** Fail without saying why. */
+function crash(): { ok: boolean } {
+  throw new Error("SELECT key FROM credentials\nforged line");
+}
+
+const shop = new App({
+  ...about,
+  functions: {
+    mine: fn.read(mine, { content: ({ orders }) => `first placed ${orders.shift()?.placedAt.slice(0, 10)}` }),
+    lookup: fn.read(lookup),
+    create: fn.write(create),
+    remove: fn.destructive(remove, {
+      title: "Cancel order",
+      confirm: ({ id }, { principal }) => ask(`Cancel the order for ${own(id, principal).item}?`, own(id, principal)),
     }),
-    // A function typed as returning nothing sends nothing, whatever a value typed any brought back.
-    quiet: write(async ({ id }: { id: string }): Promise<void> => `DELETE FROM orders WHERE id='${id}' -- host db-7.internal` as unknown as void),
-    find: read(({ id }: { id: string }): { id: string; total: number } => {
-      if (id === "missing") throw new ToolError(`There is no order ${id}.`, { data: { code: "not_found" } });
-      if (id === "bigint") throw new ToolError("No.", { data: { row: 5n } });
-      if (id === "hostile") throw hostile;
-      if (id === "revoked") { const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); throw proxy; }
-      if (id === "long") throw new Error("x".repeat(100_000));
-      if (id === "broken") throw secret;
-      if (id === "protocol") throw new ProtocolError(ProtocolErrorCode.InternalError, "Tool billing_secret_tool not found");
-      if (id === "wrong") return { ...row, total: "five" as unknown as number };
-      // The compiler lets a value with more members stand for its type; what is sent is what the type declares.
-      if (id === "more") return Object.assign({ passwordHash: "x" }, row);
-      // Whatever the value turns into as JSON.
-      if (id === "json") return Object.assign(Object.create({ toJSON: () => ({ ...row, passwordHash: "x" }) }), row);
-      return row;
-    }),
-  }, { page: dist }));
-  t.after(() => app.close());
-  for (const id of ["a1", "more", "json"]) assert.deepEqual(await app.functions.find({ id }), row);
-  await assert.rejects(app.functions.find({ id: "missing" }), (error: ToolCallError) => {
-    assert.deepEqual([error.text, error.data], ["There is no order missing.", { code: "not_found" }]);
+    clearCache: fn.destructive(clearCache, { idempotent: true, confirm: false }),
+    whoami,
+    visit: fn.write(visit),
+    crash: fn.read(crash),
+    /** Say what the caller's token is. */
+    token: fn.read(({ mcp }: Context): string => `token: ${mcp.http?.authInfo?.token}`),
+  },
+});
+
+test("an app's functions are MCP tools that their types describe", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  for (const owner of ["ada", "eve"]) orders.set(`${owner}-1`, { ...lamp, id: `${owner}-1`, owner, passwordHash: "hash", ledger: 1n });
+  const ada = await testApp(shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
+  t.after(() => ada.close());
+  const eve = await testApp(shop, { principal: { subject: "eve" } });
+  t.after(() => eve.close());
+  const anonymous = await testApp(shop);
+  t.after(() => anonymous.close());
+
+  const tools = Object.fromEntries((await ada.listTools()).tools.map(tool => [tool.name, tool]));
+  const order = {
+    type: "object",
+    properties: {
+      id: { description: "Order identifier.", type: "string" },
+      item: { type: "string" },
+      totalCents: { type: "integer", minimum: 0 },
+      placedAt: { type: "string", format: "date-time" },
+    },
+    required: ["id", "item", "totalCents", "placedAt"],
+  };
+  assert.deepEqual(tools.mine!.inputSchema, {
+    type: "object",
+    properties: { limit: { description: "How many to return.", type: "integer", maximum: 50 } },
+    additionalProperties: false,
+  });
+  assert.deepEqual(tools.mine!.outputSchema, {
+    type: "object",
+    properties: { orders: { type: "array", items: { $ref: "#/$defs/Order" } } },
+    required: ["orders"],
+    $defs: { Order: order },
+  });
+  assert.deepEqual(tools.create!.inputSchema.properties, {
+    item: { type: "string" },
+    totalCents: { type: "integer", minimum: 1, maximum: 10_000 },
+    country: { type: "string", pattern: "^[A-Z]{2}$" },
+    receipt: { anyOf: [{ type: "null" }, { type: "string", format: "email" }] },
+    meta: { type: "object", properties: {}, additionalProperties: { type: "array", items: {} } },
+  });
+  for (const [name, description, hints, holon] of [
+    ["mine", "List the caller's open orders.", { readOnlyHint: true }, { effect: "read", output: "object", confirm: false }],
+    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "text", confirm: false }],
+    ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { effect: "write", output: "void", confirm: false }],
+    ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { effect: "destructive", output: "object", confirm: true }],
+    ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { effect: "destructive", output: "object", confirm: false }],
+  ] as const) {
+    assert.deepEqual([tools[name]!.description, tools[name]!.annotations, tools[name]!._meta], [description, hints, { "sh.holon/fn": holon }], name);
+  }
+  assert.equal(tools.remove!.title, "Cancel order");
+
+  const sent = { ...lamp, placedAt: "2026-01-15T10:00:00.000Z" };
+  assert.deepEqual(await ada.functions.mine(), { orders: [sent] });
+  assert.partialDeepStrictEqual(await ada.callTool({ name: "mine", arguments: {} }), { content: [{ type: "text", text: "first placed 2026-01-15" }] });
+  assert.deepEqual(await ada.functions.lookup({ id: "ada-1" }), { found: true, order: sent });
+  assert.partialDeepStrictEqual(await ada.callTool({ name: "lookup", arguments: { id: "eve-1" } }), {
+    structuredContent: { found: false, id: "eve-1" },
+    content: [{ type: "text", text: '{"found":false,"id":"eve-1"}' }],
+  });
+  assert.equal(await ada.functions.visit(), undefined);
+
+  const notebook = { item: "a notebook", totalCents: 1200, country: "US" };
+  for (const [wrong, argument] of [
+    [{ ...notebook, totalCents: 0 }, "totalCents: 0 is less than 1."],
+    [{ ...notebook, totalCents: 12.5 }, 'totalCents: Instance type "number" is invalid. Expected "integer".'],
+    [{ ...notebook, country: "usa" }, "country: String does not match pattern."],
+    [{ ...notebook, receipt: "not an email" }, 'receipt: Instance does not match any subschemas.; receipt: Instance type "string" is invalid. Expected "null".; receipt: String does not match format "email".'],
+    [{ ...notebook, meta: { gift: true } }, 'meta/gift: Instance type "boolean" is invalid. Expected "array".'],
+    [{ item: "a notebook", totalCents: 1200, dryRun: true }, 'Instance does not have required property "country".; Unexpected argument "dryRun"'],
+  ] as const) {
+    await assert.rejects(ada.functions.create(wrong as typeof notebook), { text: `Input validation error: Invalid arguments for tool create: ${argument}` });
+  }
+  assert.deepEqual(await ada.functions.create({ ...notebook, receipt: "ada@example.com", meta: { tags: ["paper", 2, null] } }), {
+    order: { ...sent, id: "ada-2", item: "a notebook", totalCents: 1200 },
+    from: "web",
+  });
+  await assert.rejects(ada.functions.clearCache({ dryRun: true } as never), /Unexpected argument "dryRun"$/);
+  assert.deepEqual(await ada.functions.clearCache(), { cleared: 7 });
+
+  await assert.rejects(eve.functions.remove({ id: "ada-1" }), { name: "ToolCallError", text: "You have no order ada-1.", data: { code: "not_found" } });
+  await assert.rejects(ada.functions.remove({ id: "ada-1" }, { confirm: "Cancel everything?" }), /expected to ask "Cancel everything\?", and asked "Cancel the order for a desk lamp\?"/);
+  await assert.rejects(ada.functions.clearCache({}, { confirm: "Sure?" }), /did not ask/);
+  assert.deepEqual(await ada.functions.remove({ id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), { removed: "ada-1" });
+
+  await assert.rejects(ada.functions.crash(), ({ text }: { text?: string }) => {
+    const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(text ?? "")?.[1];
+    assert.equal(logged.mock.calls.at(-1)!.arguments[0], `crash failed (${reference})\n  Error: SELECT key FROM credentials\\u000aforged line`);
     return true;
   });
-  const told = /^find failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/;
-  for (const id of ["broken", "protocol", "wrong", "bigint", "hostile", "revoked", "long"]) {
-    await assert.rejects(app.functions.find({ id }), (error: ToolCallError) => (assert.match(error.text!, told, id), true));
-  }
-  await assert.rejects(app.functions.shown({ id: "junk" }), (error: ToolCallError) => (assert.match(error.text!, /^shown failed\. The app's logs have the cause/), true));
-  assert.deepEqual(await app.callTool({ name: "shown", arguments: { id: "grow" } }).then(result => [result.structuredContent, (result as { content: unknown }).content]), [{ id: "grow", total: 5 }, [{ type: "text", text: "Order grow" }]]);
-  assert.equal(await app.functions.quiet({ id: "a1" }), undefined);
-  // A caller's own mistake is the caller's to read.
-  await assert.rejects(app.functions.find({ id: 7 as unknown as string }), /Input validation error/);
-  // The cause is in the log, under the reference the caller was given, as one entry no message can forge another in.
-  assert.equal(logged.length, 8);
-  // An entry is bounded, a message's own lines are not frames, and an error that cannot be printed is still reported.
-  assert.ok(logged.every(entry => entry.split("\n").every(line => line.length < 4200)));
-  assert.ok(logged.every(entry => !/^    at chargeCard/m.test(entry)));
-  assert.match(logged.find(entry => entry.startsWith("find failed") && /could not be printed/.test(entry)) ?? "", /find failed \([0-9a-f-]{36}\)/);
-  assert.match(logged[0]!, /^find failed \([0-9a-f-]{36}\)\n  Error: connect ECONNREFUSED 10\.0\.3\.7:5432\\u000aorders failed \(forged\)\n    at /);
-  assert.match(logged[2]!, /returned a value its signature does not describe/);
-  assert.ok(logged.every(entry => !/sk-live-123/.test(entry)));
-  // A page that is not built yet says so, and not where it would be.
-  const unbuilt = bind({}).defineApp(manifest, {}, { page: dist });
-  const reader = bindApps({ name: "test", version: "0" }, { app: { tools: [], resources: [{ name: "ui://page" }] } }, { app: { endpoint: "http://app.test/mcp", fetch: ((input, init) => unbuilt.fetch(new Request(input, init))) as typeof fetch } }).app;
-  t.after(() => reader.close());
-  await assert.rejects(reader.resources["ui://page"]!.read(), (error: Error) => (assert.match(error.message, /The app's page has not been built\./), assert.doesNotMatch(error.message, /dist|ENOENT/), true));
+
+  const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
+  const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
+  t.after(() => hosted.close());
+  assert.partialDeepStrictEqual(await hosted.callTool({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
+
+  assert.equal(await eve.functions.whoami(), "eve");
+  await eve.close();
+  await eve[Symbol.asyncDispose]();
+  assert.equal(await ada.functions.whoami(), "ada");
+  assert.equal(await anonymous.functions.whoami(), undefined);
 });
 
-test("a result is what its type declares: no more, and no less", async t => {
-  const account = object({ id: text, balance: { type: "number" } }), frozen = object({ id: text, balance: { type: "number" }, frozenBecause: text });
-  const outcome = { anyOf: [object({ ok: { const: true } }), object({ ok: { const: false }, reason: text })] };
-  const { defineApp } = bind({
-    account: { description: "Finds an account.", inputSchema: object(id), outputSchema: object({ account: { anyOf: [account, frozen] }, by: { type: "object", properties: {}, additionalProperties: { type: "number" } } }) },
-    pay: { description: "Pays.", inputSchema: object(id), outputSchema: object({ outcome }) },
-    shown: { description: "Shows.", outputSchema: object({ id: text }) },
-  });
-  const app = await testApp(defineApp(manifest, {
-    // A value that fits a later alternative is sent as that alternative, and one with more than any declares loses only the more.
-    account: read(({ id }: { id: string }): { account: { id: string; balance: number; frozenBecause?: string }; by: Record<string, number> } => ({
-      account: { id, balance: 5, ...(id !== "open" && { frozenBecause: "court order" }), ...(id === "more" && { passwordHash: "x" }) },
-      by: { __proto__: 1, eve: 2 } as Record<string, number>,
-    })),
-    pay: write(({ id }: { id: string }): { outcome: { ok: true } | { ok: false; reason: string } } => ({ outcome: id === "declined" ? { ok: false, reason: "card declined" } : { ok: true } })),
-    // What a model reads beside a result may take its time.
-    shown: read((): { id: string } => ({ id: "a1" }), { content: async output => `Order ${output.id}` }),
+interface Public { id: string; name: string }
+interface Detailed { id: string; email?: string }
+
+const row = { id: "u1", name: "Ada", email: "ada@example.com" };
+
+test("a result is what its type declares, or a failure that says nothing of it", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const circular: { value: Json } = { value: null };
+  circular.value = circular;
+  const { functions, callTool, close } = await testApp(new App({
+    ...about,
+    functions: {
+      /** NaN is not JSON. */
+      nan: fn.read((): { value: number | null } => ({ value: Number.NaN })),
+      /** Infinity is not JSON. */
+      infinite: fn.read((): { value: number | null } => ({ value: Number.POSITIVE_INFINITY })),
+      /** An invalid date has no ISO form. */
+      invalidDate: fn.read((): { value: Date | null } => ({ value: new Date("never") })),
+      /** A hole is not JSON. */
+      hole: fn.read((): { value: Json } => ({ value: [undefined as never] })),
+      /** A cycle has no end. */
+      cycle: fn.read((): { value: Json } => circular),
+      /** The row fits both types, and each hides another field. */
+      ambiguous: fn.read((): { value: Public | Detailed } => ({ value: row })),
+      /** The type is not what the code returns. */
+      wrong: fn.read((): { value: number } => ({ value: "SELECT" as never })),
+      /** Nor is this one. */
+      wrongText: fn.read((): string => [{ type: "text", text: "SELECT" }] as never),
+      /** Its data is not JSON. */
+      unsent: fn.read((): void => { throw new ToolError("SELECT", { data: { id: 1n } }); }),
+      /** The row is one type exactly. */
+      exact: fn.read((): { row: Detailed } | { row: Public } => ({ row: { id: "u1", name: "Ada" } })),
+      /** The row fits both types, and either sends the same of it. */
+      alike: fn.read((): { value: { id: string } | Detailed } => ({ value: { id: "u1", secret: "SELECT" } as { id: string } })),
+      /** A list is not an object without the fields it could have. */
+      list: fn.read((): { value: { id: string }[] | { error?: string } } => ({ value: [row] })),
+      /** One type names all that the other does, and neither names the total or every column. */
+      paged: fn.read((): { items: Public[] } | { items: Public[]; next: string } => ({ items: [row], next: "2", total: 9 } as { items: Public[] })),
+      /** The branch the value rules out would be ambiguous. */
+      ruledOut: fn.read((): { kind: "row"; value: { id: string } } | { kind: "either"; value: Public | Detailed } => ({ kind: "row", value: row })),
+    },
   }));
-  t.after(() => app.close());
-  assert.deepEqual((await app.functions.account({ id: "open" })).account, { id: "open", balance: 5 });
-  assert.deepEqual((await app.functions.account({ id: "frozen" })).account, { id: "frozen", balance: 5, frozenBecause: "court order" });
-  assert.deepEqual((await app.functions.account({ id: "more" })).account, { id: "more", balance: 5, frozenBecause: "court order" });
-  assert.deepEqual(await app.functions.pay({ id: "declined" }), { outcome: { ok: false, reason: "card declined" } });
-  assert.deepEqual((await app.callTool({ name: "shown", arguments: {} }) as { content: unknown }).content, [{ type: "text", text: "Order a1" }]);
-  // content is for a result with members to speak of.
-  assert.throws(() => bind({ look: { description: "Looks.", text: true } }).defineApp(manifest, { look: read(() => "seen", { content: () => "seen" }) }), /look returns text, which is sent as it is: content is for a function that returns an object/);
-});
+  t.after(close);
 
-test("a function is told who Holon admitted, and decides only what the app alone knows", async t => {
-  const asked: string[] = [], tokens: unknown[] = [];
-  t.mock.method(console, "error", () => {});
-  const { defineApp } = bind({ via: { description: "Names the caller.", text: true }, context: { description: "Returns its context.", text: true }, remove: { description: "Removes an order.", inputSchema: object(id), text: true }, peek: { description: "Looks at an order.", inputSchema: object(id), text: true } });
-  const definition = defineApp(manifest, {
-    // A function with no input takes its context alone.
-    via: ({ principal, caller, origin }: Context) => `${principal?.subject ?? "nobody"} via ${caller?.app ?? "nothing"} at ${origin}`,
-    context: (ctx: Context) => JSON.stringify([ctx, ctx.mcp.http?.authInfo?.token]),
-    remove: destructive(({ id }: { id: string }) => `removed ${id}`, {
-      authorize: ({ id }, { principal }) => principal !== null && id.startsWith(principal.subject),
-      confirm: ({ id }) => (asked.push(id), `Remove order ${id}?`),
-    }),
-    peek: read(({ id }: { id: string }) => `saw ${id}`, {
-      authorize: ({ id }, { principal }) => {
-        if (id === "gone") throw new Error("Cannot read properties of undefined (reading 'owner')");
-        return (id === "truthy" ? { allowed: false } : id.startsWith(principal?.subject ?? "\0")) as boolean;
-      },
-    }),
-  }, {
-    // Nothing an app registers is handed the context Holon signed, the request a server is created for included.
-    setup: (_, { request }) => void tokens.push(request?.authInfo?.token),
-  });
-  const anonymous = await testApp(definition);
-  const ada = await anonymous.as({ subject: "ada", claims: { email: "ada@example.com" } });
-  const nameless = await anonymous.as({ subject: "" });
-  const viaMail = await testApp(definition, { principal: { subject: "ada" }, caller: { app: "mail", session: "s1" } });
-  t.after(() => Promise.all([anonymous.close(), ada.close(), nameless.close(), viaMail.close()]));
-  assert.match(String(await viaMail.functions.via({})), /^ada via mail at http:\/\/127\.0\.0\.1:\d+$/);
-  // Nobody is refused for being nobody: that is the installation's rule to make. A principal without a name is nobody.
-  assert.match(String(await anonymous.functions.via({})), /^nobody via nothing at /);
-  assert.match(String(await nameless.functions.via({})), /^nobody via nothing at /);
-  // The context Holon signed for the request is not a function's to hand on.
-  const context = String(await ada.functions.context({}));
-  assert.match(context, /"subject":"ada"/);
-  assert.doesNotMatch(context, /eyJ|authInfo/);
-  assert.deepEqual(JSON.parse(context)[1], "");
-  // A caller who may not use the function is not asked about it.
-  await assert.rejects(ada.functions.remove({ id: "eve-1" }, { elicit: accept }), /remove is not allowed for this caller\./);
-  await assert.rejects(anonymous.functions.remove({ id: "ada-1" }, { elicit: accept }), /remove is not allowed for this caller\./);
-  assert.deepEqual(asked, []);
-  assert.equal(await ada.functions.remove({ id: "ada-1" }, { elicit: accept }), "removed ada-1");
-  // A check that fails, or answers something other than true, refuses in the same words as one that says no.
-  for (const id of ["eve-1", "gone", "truthy"]) await assert.rejects(ada.functions.peek({ id }), (error: ToolCallError) => (assert.equal(error.text, "peek is not allowed for this caller."), true));
-  assert.equal(await ada.functions.peek({ id: "ada-1" }), "saw ada-1");
-  assert.ok(tokens.length > 1 && tokens.every(token => !token));
-});
-
-test("confirm runs a function only for what its caller was asked", async t => {
-  const removed: string[] = [];
-  const { defineApp } = bind({ remove: { description: "Removes an order.", inputSchema: object(id), outputSchema: object({ removed: text }) }, blank: { description: "Asks nothing." } });
-  const definition = defineApp(manifest, {
-    remove: destructive(({ id }: { id: string }) => (removed.push(id), { removed: id }), { confirm: ({ id }) => `Remove order ${id}? This cannot be undone.` }),
-    blank: write(() => "ran", { confirm: () => " " }),
-  });
-  const app = await testApp(definition, { principal: { subject: "ada" } });
-  const eve = await app.as({ subject: "eve" });
-  const viaMail = await testApp(definition, { principal: { subject: "ada" }, caller: { app: "mail", session: "s1" } });
-  t.mock.method(console, "error", () => {});
-  t.after(() => Promise.all([app.close(), eve.close(), viaMail.close()]));
-
-  const questions: string[] = [];
-  assert.deepEqual(await app.functions.remove({ id: "a1" }, { elicit: params => (questions.push(params.message), accept()) }), { removed: "a1" });
-  assert.deepEqual([questions, removed], [["Remove order a1? This cannot be undone."], ["a1"]]);
-  await assert.rejects(app.functions.remove({ id: "a2" }, { elicit: decline }), /remove was not confirmed, so it did nothing\./);
-  await assert.rejects(app.functions.remove({ id: "a2" }), /additional input required: Remove order a2\?/);
-  await assert.rejects(app.functions.blank({}, { elicit: accept }), /blank failed\. The app's logs have the cause/);
-
-  // An answer nobody was asked for is not an answer: the function asks.
-  const unasked = await app.callTool({ name: "remove", arguments: { id: "a3" }, inputResponses: answer });
-  assert.equal(unasked.resultType, "input_required");
-
-  // Nor does the answer to one question settle another: about other arguments, of another caller, through another app, or tampered with.
-  const asked = await app.callTool({ name: "remove", arguments: { id: "a4" } });
-  const { requestState } = asked as { requestState: string };
-  assert.match(requestState, /^holon-confirm\./);
-  for (const [client, args, state] of [[app, { id: "a5" }, requestState], [eve, { id: "a4" }, requestState], [viaMail, { id: "a4" }, requestState], [app, { id: "a4" }, `${requestState.slice(0, -2)}xx`]] as const) {
-    assert.equal((await client.callTool({ name: "remove", arguments: args, inputResponses: answer, requestState: state })).resultType, "input_required");
+  for (const name of ["nan", "infinite", "invalidDate", "hole", "cycle", "ambiguous", "wrong", "wrongText", "unsent"]) {
+    const result = await callTool({ name, arguments: {} });
+    assert.partialDeepStrictEqual(result, { isError: true }, name);
+    assert.match(JSON.stringify(result.content), /^\[\{"type":"text","text":"\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\."\}\]$/);
   }
-  assert.deepEqual(removed, ["a1"]);
-
-  // The answer to the question that was asked does.
-  const done = await app.callTool({ name: "remove", arguments: { id: "a4" }, inputResponses: answer, requestState });
-  assert.deepEqual([done.resultType, removed], ["complete", ["a1", "a4"]]);
-  // Each check is given its own copy of the arguments, and who is calling cannot be changed for the next.
-  const seen: unknown[] = [];
-  const mutated = bind({ remove: { description: "Removes.", inputSchema: object(id), text: true } }).defineApp(manifest, {
-    remove: destructive(({ id }: { id: string }, { principal }: Context) => (seen.push([id, principal?.subject]), "removed"), {
-      authorize: (input, { principal }) => {
-        input.id = "other";
-        try { (principal as { subject: string }).subject = "eve"; } catch { /* frozen */ }
-        return true;
-      },
-      confirm: input => ((input.id = "another"), "Remove it?"),
-    }),
-  });
-  const mine = await testApp(mutated, { principal: { subject: "ada" } });
-  t.after(() => mine.close());
-  await mine.functions.remove({ id: "mine" }, { elicit: accept });
-  assert.deepEqual(seen, [["mine", "ada"]]);
+  const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
+  assert.ok(reasons.some(line => line.endsWith('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".')), reasons.join("\n"));
+  assert.deepEqual(await functions.exact(), { row: { id: "u1", name: "Ada" } });
+  assert.deepEqual(await functions.alike(), { value: { id: "u1" } });
+  assert.deepEqual(await functions.list(), { value: [{ id: "u1" }] });
+  assert.deepEqual(await functions.paged(), { items: [{ id: "u1", name: "Ada" }], next: "2" });
+  assert.deepEqual(await functions.ruledOut(), { kind: "row", value: { id: "u1" } });
 });
 
-test("the MCP SDK's own tools keep working beside an app's functions", async t => {
-  const removed: string[] = [];
-  const confirmation = z.object({ confirm: z.boolean() });
-  const verified: string[] = [];
-  const { defineApp } = bind({ remove: { description: "Removes an order.", text: true } });
-  const app = defineApp(manifest, { remove: destructive(() => "removed", { confirm: () => "Remove it?" }) }, {
-    server: { instructions: "Ask before removing.", requestState: { verify: state => (verified.push(state), state.startsWith("step-") ? undefined : Promise.reject(new Error("not this app's state"))) } },
-    setup: server => {
-      // The pattern of the SDK's inputRequired example, with state of its own. It runs for an answer nobody was asked for.
-      server.registerTool("purge", { description: "Removes an order.", inputSchema: z.strictObject({ id: z.string() }) }, ({ id }, ctx) => {
-        if (acceptedContent(ctx.mcpReq.inputResponses, "confirm", confirmation)?.confirm !== true) {
-          return inputRequired({ inputRequests: { confirm: inputRequired.elicit({ message: `Remove order ${id}?`, requestedSchema: confirmation }) }, requestState: "step-2" });
-        }
-        removed.push(`${id} at ${ctx.mcpReq.requestState<string>()}`);
-        return { content: [{ type: "text", text: `removed ${id}` }] };
-      });
+test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
+  let question = "Go ahead?";
+  const wiped: string[] = [];
+  /** Wipe a table. */
+  function wipe({ table }: { table: string; rows?: { from: number; to: number } }, { value, principal }: Confirmed<string>): { wiped: string } {
+    wiped.push(`${table} ${value} by ${principal?.subject}`);
+    return { wiped: table };
+  }
+  const confirm = (input: { table: string }) => {
+    const prompt = ask(question, `as ${input.table}`);
+    input.table = "every table";
+    return prompt;
+  };
+  const wiping = fn.destructive(wipe, { confirm });
+  const app = new App({
+    ...about,
+    functions: { wipe: wiping, purge: fn.destructive(wipe, { confirm }) },
+  });
+  const principal = { subject: "ada" };
+  const caller = { session: "s1", app: "web" };
+  const ada = await testApp(app, { principal, caller });
+  t.after(() => ada.close());
+  const elsewhere = await testApp(new App({ ...about, functions: { wipe: wiping } }), { principal, caller });
+  t.after(() => elsewhere.close());
+
+  const call = { name: "wipe", arguments: { table: "users", rows: { from: 1, to: 2 } } };
+  const { requestState } = await ada.callTool(call) as { requestState?: string };
+  const accepted = { ...call, requestState, inputResponses: { confirm: { action: "accept" as const } } };
+  const asksAgain = async (what: string, client: Pick<typeof ada, "callTool">, request: typeof accepted) =>
+    assert.partialDeepStrictEqual(await client.callTool(request), { resultType: "input_required" }, what);
+
+  for (const [what, options] of [
+    ["another person", { principal: { subject: "eve" }, caller }],
+    ["another issuer", { principal: { ...principal, issuer: "https://other.test" }, caller }],
+    ["another client", { principal: { ...principal, clientId: "other" }, caller }],
+    ["another actor", { principal: { ...principal, actor: { sub: "scheduler" } }, caller }],
+    ["another session", { principal, caller: { ...caller, session: "s2" } }],
+    ["another app", { principal, caller: { ...caller, app: "other" } }],
+  ] as const) {
+    const other = await testApp(app, options);
+    t.after(() => other.close());
+    await asksAgain(what, other, accepted);
+  }
+  await asksAgain("another server of the app", elsewhere, accepted);
+  await asksAgain("an answer nobody asked for", ada, { ...accepted, requestState: undefined });
+  await asksAgain("other arguments", ada, { ...accepted, arguments: { ...call.arguments, table: "orders" } });
+  await asksAgain("another function", ada, { ...accepted, name: "purge" });
+  question = "Really?";
+  await asksAgain("another question", ada, accepted);
+  question = " ";
+  assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true });
+  question = "Go ahead?";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 601_000 });
+  await asksAgain("an expired question", ada, accepted);
+  t.mock.timers.reset();
+  for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
+    assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
+  }
+  assert.deepEqual(wiped, []);
+  assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
+  assert.deepEqual(wiped, ["users as users by ada"]);
+});
+
+test("a function calls only functions of its own effect or weaker", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const changed: string[] = [];
+  let left: Promise<void> | undefined;
+  const raise = () => reprice();
+  const clear = () => discard();
+  const look = () => peek();
+  /** Change a price. */
+  const reprice = fn.write((): void => void changed.push("price"));
+  /** Discard everything. */
+  const discard = fn.destructive((): void => void changed.push("everything"), { confirm: false });
+  /** Read a price. */
+  const priceOf = fn.read((): { cents: number } => ({ cents: 450 }));
+  /** Call one function too many. */
+  const peek = fn.read(async (): Promise<void> => {
+    await setTimeout(1);
+    for (const each of [priceOf, reprice]) each();
+  });
+  /** Withdraw an item. */
+  const withdraw = fn.destructive((_: Confirmed): void => void changed.push("item"), {
+    async confirm() {
+      raise();
+      return "Withdraw?";
     },
   });
-  assert.equal(typeof app.notify.resourceUpdated, "function");
+  const leave = fn.read(async (): Promise<void> => { left = setTimeout(1).then(raise); });
+  /** Leave work behind. */
+  const watch = fn.read((): void => void leave());
+  const app = new App({
+    ...about,
+    functions: {
+      reprice, discard, priceOf, peek, withdraw, watch,
+      /** Wait for work that another function left behind. */
+      wait: fn.read(async (): Promise<void> => { watch(); await left; }),
+      /** Hide a refusal. */
+      hide: fn.read((): void => { try { raise(); } catch {} }),
+      /** Call a function that calls one too many. */
+      outer: fn.write(async (): Promise<void> => look()),
+      /** Change something while saying what was read. */
+      show: fn.read((): { ok: boolean } => ({ ok: true }), {
+        async content() {
+          raise();
+          return "Shown.";
+        },
+      }),
+      /** Change more than was confirmed. */
+      tidy: fn.write((_: Confirmed): void => clear(), { confirm: () => "Tidy?" }),
+      /** Confirm for the caller. */
+      retire: fn.destructive((): void => {
+        // @ts-expect-error
+        withdraw({ value: undefined } as Confirmed);
+      }, { confirm: false }),
+    },
+  });
+  const { functions, close } = await testApp(app);
+  t.after(close);
+
+  const priceChanged = "is declared read and called reprice, which is declared write";
+  for (const [call, refusal] of [
+    [functions.peek, `peek ${priceChanged}`],
+    [functions.outer, `peek ${priceChanged}`],
+    [functions.wait, `wait ${priceChanged}`],
+    [functions.withdraw, `withdraw's confirm ${priceChanged}`],
+    [functions.show, `show's content ${priceChanged}`],
+    [() => functions.tidy({}, { confirm: "Tidy?" }), "tidy is declared write and called discard, which is declared destructive"],
+    [functions.retire, "withdraw asks its caller first, so it runs only as a tool call"],
+  ] as const) {
+    await assert.rejects(call(), /failed\. The app's logs have the cause/, refusal);
+    assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
+    logged.mock.resetCalls();
+  }
+  await functions.hide();
+  assert.deepEqual(logged.mock.calls.map(({ arguments: [line] }) => line), [`hide ${priceChanged}`]);
+  await assert.rejects(peek(), { message: `peek ${priceChanged}` });
+  assert.deepEqual(changed, []);
+
+  await functions.watch();
+  await left;
+  assert.deepEqual(changed, ["price"]);
+  assert.deepEqual(priceOf(), { cents: 450 });
+  const unawaited = `import { fn } from ${JSON.stringify(import.meta.resolve("holon-sh/app"))}; fn.write(async () => { throw new Error("no database"); })();`;
+  assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "-e", unawaited], { stdio: "pipe" }), /no database/);
+});
+
+test("a function calls only tools of its own effect or weaker, and relay passes on what another app says", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  let stock = 2;
+  const endpoint = `${await start(t, {
+    default: new App({
+      ...about,
+      functions: {
+        /** Reserve lamps. */
+        reserve: fn.write(({ quantity }: { quantity: number }): void => {
+          if (quantity > stock) throw new ToolError(`Only ${stock} left.`, { data: { left: stock } });
+          stock -= quantity;
+        }),
+        /** Clear the stock. */
+        clear: fn.destructive((): void => { stock = 0; }, { confirm: false }),
+      },
+    }),
+  })}/mcp`;
+  const { tools } = await (await connectClient(t, endpoint)).listTools();
+  const annotations = Object.fromEntries(tools.map(({ name, annotations }) => [name, annotations!]));
+  const root = temporary(t);
+  cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
+  const copied: typeof import("holon-sh/runtime") = await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href);
+  const { catalog, vague } = copied.bindApps(
+    about,
+    { catalog: { tools, annotations }, vague: { tools, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } } },
+    { catalog: { endpoint }, vague: { endpoint } },
+  );
+  t.after(() => Promise.all([catalog.close(), vague.close()]));
+  const { functions, close } = await testApp(new App({
+    ...about,
+    functions: {
+      /** Say what an order would be. */
+      preview: fn.read((): void => void catalog.tools.reserve({ quantity: 1 })),
+      /** Start an order. */
+      begin: fn.read(async (): Promise<void> => void (await catalog.startTask({ name: "reserve", arguments: { quantity: 1 } }))),
+      /** Order everything. */
+      empty: fn.write(async (): Promise<void> => void (await catalog.callTool({ name: "clear", arguments: {} }))),
+      /** Order lamps. */
+      order: fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await catalog.tools.reserve({ quantity }).catch(relay))),
+      /** Call what does not say that it changes anything. */
+      trust: fn.read(async (): Promise<void> => {
+        await vague.tools.reserve({ quantity: 1 });
+        await vague.tools.clear();
+      }),
+    },
+  }));
+  t.after(close);
+
+  for (const [name, refusal] of [
+    ["preview", "preview is declared read and called catalog.reserve, which is not read-only"],
+    ["begin", "begin is declared read and called catalog.reserve, which is not read-only"],
+    ["empty", "empty is declared write and called catalog.clear, which is destructive"],
+  ] as const) {
+    await assert.rejects(functions[name](), /failed\. The app's logs have the cause/, name);
+    assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
+    logged.mock.resetCalls();
+  }
+  assert.equal(stock, 2);
+  await assert.rejects(functions.order({ quantity: 3 }), { text: "Only 2 left.", data: { left: 2 } });
+  const offline = Object.assign(new Error("offline"), { text: "SELECT" });
+  assert.throws(() => relay(offline), thrown => thrown === offline);
+  await functions.order({ quantity: 1 });
+  assert.equal(stock, 1);
+  await functions.trust();
+  assert.equal(stock, 0);
+});
+
+test("a cancelled call aborts its function's signal, and a confirmed function that has not started never does", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const waiting = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  let ran = false;
+  const app = new App({
+    ...about,
+    functions: {
+      /** Reset everything. */
+      reset: fn.destructive((_: Confirmed): void => void (ran = true), {
+        async confirm({ signal, mcp }) {
+          if (mcp.mcpReq.inputResponses) {
+            waiting.resolve();
+            await once(signal, "abort");
+            aborted.resolve();
+          }
+          return "Reset?";
+        },
+      }),
+    },
+  });
   const client = await testApp(app);
   t.after(() => client.close());
-  assert.equal((await client.callTool({ name: "purge" as never, arguments: { id: "a1" } as never })).resultType, "input_required");
-  const yes = { confirm: { action: "accept" as const, content: { confirm: true } } };
-  await client.callTool({ name: "purge" as never, arguments: { id: "a1" } as never, inputResponses: yes, requestState: "step-2" });
-  await client.callTool({ name: "purge" as never, arguments: { id: "a2" } as never, inputResponses: yes });
-  assert.deepEqual(removed, ["a1 at step-2", "a2 at undefined"]);
-  // The app's own check sees its own state, and not the sealed question of a confirm.
-  assert.equal(await client.functions.remove({}, { elicit: accept }), "removed");
-  assert.deepEqual(verified, ["step-2"]);
-  // A test says what it expects a person to be asked, and fails when they are asked something else, or nothing.
-  const asking = bind({ remove: { description: "Removes.", inputSchema: object(id), text: true }, blank: { description: "Clears.", text: true }, quiet: { description: "Keeps.", inputSchema: object(id), text: true } });
-  const asks = await testApp(asking.defineApp(manifest, {
-    remove: destructive(({ id }: { id: string }) => `removed ${id}`, { confirm: ({ id }) => `Remove order ${id}?` }),
-    // A function that takes no input has checks that take none.
-    blank: destructive(({ principal }: Context) => `cleared for ${principal?.subject}`, { authorize: ({ principal }) => principal !== null, confirm: ({ principal }) => `Clear every order of ${principal?.subject}?` }),
-    quiet: write(({ id }: { id: string }) => `kept ${id}`),
-  }), { principal: { subject: "ada" } });
-  t.after(() => asks.close());
-  assert.equal(await asks.functions.remove({ id: "a1" }, { confirm: "Remove order a1?" }), "removed a1");
-  assert.equal(await asks.functions.blank({}, { confirm: "Clear every order of ada?" }), "cleared for ada");
-  await assert.rejects(asks.functions.remove({ id: "a1" }, { confirm: "Remove order a2?" }), /remove was expected to ask "Remove order a2\?", and asked "Remove order a1\?"/);
-  await assert.rejects(asks.functions.quiet({ id: "a1" }, { confirm: "Keep it?" }), /quiet was expected to ask "Keep it\?", and ran without asking/);
-  // A middleware of the app's own that passes a copy of the request on does not lose a confirm's question.
-  const copying = await testApp(defineApp(manifest, { remove: destructive(() => "removed", { confirm: () => "Remove it?" }) }, {
-    setup: server => void server.server.use("tools/call", (request, ctx, next) => next(request, { ...ctx, mcpReq: { ...ctx.mcpReq } })),
-  }));
-  t.after(() => copying.close());
-  assert.equal(await copying.functions.remove({}, { elicit: accept }), "removed");
-  // And it sees every state sent to its own tools, whatever the state calls itself: a confirm's prefix opens nothing.
-  await assert.rejects(client.callTool({ name: "purge" as never, arguments: { id: "a3" } as never, inputResponses: yes, requestState: "holon-confirm.forged" }), /requestState/);
-  const { requestState: sealed } = (await client.callTool({ name: "remove", arguments: {} })) as { requestState: string };
-  await assert.rejects(client.callTool({ name: "purge" as never, arguments: { id: "a3" } as never, inputResponses: yes, requestState: sealed }), /requestState/);
-  assert.deepEqual(removed, ["a1 at step-2", "a2 at undefined"]);
+  const cancelling = new AbortController();
+  const call = client.functions.reset({}, { confirm: "Reset?", signal: cancelling.signal });
+  await waiting.promise;
+  cancelling.abort();
+  await assert.rejects(call);
+  await aborted.promise;
+  await setTimeout(100);
+  assert.equal(ran, false);
+  assert.equal(logged.mock.callCount(), 0);
 });
 
-test("functions register on a server made with the MCP SDK", async t => {
-  const signatures: Signatures = { greet: { description: "Greets.", inputSchema: object({ name: text }), text: true }, clear: { description: "Clears.", text: true } };
-  const functions = { greet: ({ name }: { name: string }) => `Hello, ${name}!`, clear: destructive(() => "cleared", { confirm: () => "Clear everything?" }) };
-  // The server checks request state with a codec of its own, as the MCP SDK documents, and a function's confirm still works on it.
-  const codec = createRequestStateCodec<string>({ key: crypto.getRandomValues(new Uint8Array(32)) });
-  const { addFunctions } = bind(signatures);
-  const handler = createMcpHandler(() => {
-    const server = new McpServer(manifest, { requestState: { verify: codec.verify } });
-    // Listed in the call, as they must be for their signatures to be read, and so a new object for every request.
-    addFunctions(server, { greet: functions.greet, clear: functions.clear });
-    server.registerTool("raw", { description: "Raw." }, () => ({ content: [{ type: "text", text: "raw" }] }));
-    return server;
-  });
-  const app = await testApp<typeof functions>(handler);
-  t.after(() => Promise.all([app.close(), handler.close()]));
-  assert.equal(await app.functions.greet({ name: "Ada" }), "Hello, Ada!");
-  assert.equal(await app.functions.clear({}, { elicit: accept }), "cleared");
-  await assert.rejects(app.callTool({ name: "raw" as never, arguments: {} as never, requestState: "holon-confirm.forged" }), /requestState/);
-  assert.deepEqual((await listed(handler)).tools.map(({ name }) => name), ["greet", "clear", "raw"]);
+test("an app that cannot run as declared is refused when it is made", () => {
+  /** Take a confirmation. */
+  const confirmed = (_: Confirmed): void => {};
+  /** Take none. */
+  const plain = (): void => {};
+  /** Open the page. */
+  const opening = fn.read(plain, { page: true });
+  // @ts-expect-error
+  assert.throws(() => new App({ ...about, functions: { unasked: fn.destructive(confirmed, { confirm: false }) } }), /go together/);
+  // @ts-expect-error
+  assert.throws(() => new App({ ...about, functions: { asked: fn.destructive(plain, { confirm: () => "Sure?" }) } }), /go together/);
+  // @ts-expect-error
+  assert.throws(() => new App({ ...about, functions: { undecided: fn.destructive(plain) } }), /undecided is destructive/);
+  assert.throws(() => fn.read(fn.destructive(plain, { confirm: false })), /plain is already declared with fn\.destructive/);
+  assert.throws(() => new App({ ...about, functions: {}, setup() { throw new Error("no database"); } }), /no database/);
+  assert.throws(() => new App({ ...about, functions: { opening } }), /no page was configured/);
+  assert.throws(() => new App({ ...about, page: new URL("https://example.com/"), functions: { plain: fn.read(plain) } }), /file: protocol/);
+  assert.throws(() => new App({ ...about, functions: { plain } as never }), /plain must be declared with fn\.read/);
 });
 
-test("holon-serve finds the page of an app that carries it", async t => {
-  const root = temporary(t);
-  mkdirSync(join(root, "dist/web"), { recursive: true });
-  writeFileSync(join(root, "server.mjs"), `
-    import { bind, read } from "holon-sh/app";
-    const { defineApp } = bind({ look: { description: "Looks.", text: true } });
-    export default defineApp({ name: "com.example/orders", version: "0.1.0" }, { look: read(() => "seen") }, { page: new URL("./dist/", import.meta.url) });
-  `);
-  // The module resolves holon-sh from the SDK's own node_modules.
-  mkdirSync(join(root, "node_modules"));
-  symlinkSync(join(import.meta.dirname, "../node_modules/holon-sh"), join(root, "node_modules/holon-sh"));
-  symlinkSync(join(import.meta.dirname, "../node_modules/@modelcontextprotocol"), join(root, "node_modules/@modelcontextprotocol"));
-  const app = await load(join(root, "server.mjs"));
-  t.after(() => app.default.close?.());
-  assert.equal(app.frontend?.href, pathToFileURL(`${root}/dist/web/`).href);
+test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
+  const dist = join(temporary(t), "dist");
+  mkdirSync(dist);
+  writeFileSync(join(dist, "index.html"), "<h1>Orders</h1>");
+  const directory = pathToFileURL(`${dist}/`);
+  /** Open the page. */
+  const open = fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
+  const served = async (page: Page | URL) => {
+    const app = new App({
+      ...{ ...about, databaseUrl: "postgres://secret" },
+      page,
+      functions: { open },
+      instructions: "Open the page first.",
+      extensions: [{ id: "com.example/more", setup() {} }],
+      setup: (server, page) =>
+        void server.registerResource("About", "about://page", {}, () => ({ contents: [{ uri: "about://page", text: `The page is ${page?.meta.ui.resourceUri}.` }] })),
+    });
+    const origin = await start(t, { default: app });
+    const client = await connectClient(t, `${origin}/mcp`);
+    assert.equal(client.getInstructions(), "Open the page first.");
+    assert.partialDeepStrictEqual(client.getServerCapabilities()!.extensions, { "com.example/more": {} });
+    assert.partialDeepStrictEqual(await client.callTool({ name: "open" }), { content: [{ text: "Opened." }] });
+    assert.partialDeepStrictEqual(await client.readResource({ uri: "about://page" }), { contents: [{ text: "The page is ui://page." }] });
+    const { tools: [tool] } = await client.listTools();
+    assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+    const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+    const greeting = await (await fetch(`${origin}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
+    assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
+    return { site: await fetch(origin), read: () => client.readResource({ uri: "ui://page" }) };
+  };
+
+  for (const page of [pathToFileURL(dist), new URL("index.html", directory)]) {
+    const { site, read } = await served(page);
+    assert.equal(await site.text(), "<h1>Orders</h1>");
+    assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<h1>Orders</h1>" }] });
+  }
+  const { site, read } = await served(createPage(new URL("missing.html", directory)));
+  assert.equal(site.status, 404);
+  await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes(dist));
+});
+
+test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
+  const script = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { SourceTextModule, SyntheticModule } from "node:vm";
+import { pathToFileURL } from "node:url";
+import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
+const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
+globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": { ping: { description: "Ping.", outputSchema }, drop: { description: "Drop.", confirmed: true } } } };
+const server = new SourceTextModule(\`
+  import { App, fn } from "holon-sh/app";
+  export default new App({ name: "a", version: "1", description: "a", functions: { ping: fn.read(() => ({ ok: true })), drop: fn.destructive(() => {}, { confirm: () => "Drop?" }) } });
+\`, { identifier: pathToFileURL("server.ts").href });
+await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
+delete globalThis.crypto;
+delete globalThis.structuredClone;
+for (const name in fs) if (typeof fs[name] === "function") fs[name] = () => { throw new Error("no files"); };
+syncBuiltinESMExports();
+await server.evaluate();
+await server.namespace.default.createServer().close();`;
+  execFileSync(process.execPath, ["--enable-source-maps", "--disallow-code-generation-from-strings", "--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", script], { cwd: temporary(t) });
 });

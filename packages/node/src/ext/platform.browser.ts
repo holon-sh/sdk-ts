@@ -1,3 +1,5 @@
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
+
 export async function base64(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let binary = "";
@@ -14,6 +16,12 @@ export function fetchGlobal(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, init);
 }
 
-export function fetchPeer(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-  return fetch(input, init);
+export function checkCall(): void {}
+
+export function peerScopeSignal(): AbortSignal | undefined {
+  return undefined;
+}
+
+export function peerFetch(): typeof fetch {
+  return fetch;
 }

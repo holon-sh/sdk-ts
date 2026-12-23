@@ -96,9 +96,11 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
   cancel(): void;
 }
 
-type Reserved = "then" | "toJSON" | "toString" | "valueOf" | "toLocaleString";
+export const RESERVED = ["then", "toJSON", "toString", "valueOf", "toLocaleString"] as const;
+type Reserved = (typeof RESERVED)[number];
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
-interface Preparable<P> { readonly prepare: (input: P) => ToolCall }
+type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
+interface Preparable<P> { readonly prepare: (...input: Input<P>) => ToolCall }
 export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
 
 type FileInput = { id: string; mimeType: string; size: number };
@@ -114,7 +116,7 @@ export interface ToolClient<I, O, R, A, D> {
   /** Experimental MCP extensions. They follow drafts that are still changing, so what is here may change with them. */
   readonly ext: {
     /**
-     * MCP Events, the draft extension of the Triggers & Events Working Group. subscribe resolves once the server has
+     * MCP Events (SEP-3415, protocol revision 2026-07-28 and later). subscribe resolves once the server has
      * confirmed the subscription, then reconnects and resumes from its cursor by itself, and rejects when the server
      * offers no such event. A server that refuses or ends the subscription rejects it, or iterating it, with a
      * ProtocolError carrying the server's code and data. A contract types an event's arguments and data by its name,
@@ -131,7 +133,7 @@ export interface ToolClient<I, O, R, A, D> {
     readonly watch: (onChange: (value: R[U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
   } };
   /** Convenience methods returning structured output, or the complete MCP result, with its content blocks typed, for a tool without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
-  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((input: WithFiles<I[K]>, options?: ToolCallOptions) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
+  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((...input: [...Input<I[K], WithFiles<I[K]>>, options?: ToolCallOptions]) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
   /** Return the full MCP result, preserving error results and questions left unanswered. Successful output is contract-validated; the server validates arguments. */
   readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
@@ -142,6 +144,14 @@ export interface ToolClient<I, O, R, A, D> {
   readonly updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => Promise<Result>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-cancellation */
   readonly cancelTask: (taskId: string, options?: CallOptions) => Promise<Result>;
+}
+
+/** An environment-bound client, which inherits the caller of the current request by default and can narrow or override identity per view. */
+export interface HolonClient<I, O, R, A, D> extends ToolClient<I, O, R, A, D> {
+  /** Return a client view that calls this app on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app; naming this app's own name is omitted. */
+  readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D>;
+  /** Return a client view that calls this app as this application itself, with no user principal. */
+  readonly asApp: () => ToolClient<I, O, R, A, D>;
 }
 
 /** What the client C can do through a session something else owns, such as an MCP Apps host relaying for a view: call its tools and read its resources. */

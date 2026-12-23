@@ -6,7 +6,7 @@ import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { environment, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
   const input = z.strictObject({ id: z.string(), limit: z.number().default(5) });
@@ -31,7 +31,20 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  for (const id of ["bad", "unstructured"]) await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }));
+  for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
+    await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
+  }
+});
+
+test("a call whose response stream ends before its result rejects, its outcome unknown", { timeout: 10000 }, async () => {
+  const dropping: typeof fetch = async (_input, init) => {
+    const { id, method } = JSON.parse(String(init?.body));
+    return method === "server/discover"
+      ? Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } })
+      : new Response(": keepalive\n\n", { headers: { "content-type": "text/event-stream" } });
+  };
+  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: dropping, scoped: true } });
+  await assert.rejects(svc.callTool({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
 test("endpoint bindings carry the auth provider, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
@@ -59,9 +72,7 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   const arrivals: Array<() => void> = [];
   const next = () => new Promise<void>(resolve => arrivals.push(resolve));
   const controller = new AbortController();
-  const saved = process.env;
-  process.env = { ...saved, ORDERS_MCP_URL: endpoint };
-  t.after(() => { process.env = saved; });
+  environment(t, { ORDERS_MCP_URL: endpoint });
   const peer = createApps(identity, { orders: contract });
   const first = next();
   const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
@@ -75,6 +86,13 @@ test("endpoint bindings carry the auth provider, and an environment-bound client
   await watching;
 
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
+
+  const broken = await serve(t, () => {
+    const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
+    server.registerResource("summary", uri, { mimeType: "application/json" }, () => { throw new Error("boom"); });
+    return server;
+  });
+  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
@@ -178,7 +196,7 @@ test("a typed call validates its output where code generation is disallowed, as 
     import { bindApps } from "holon-sh/runtime";
     const contract = { tools: [{ name: "total", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
     const { orders } = bindApps({ name: "view", version: "1" }, { orders: contract }, { orders: { endpoint: process.argv[1], scoped: true } });
-    assert.deepEqual(await orders.tools.total({}), { total: 1 });
+    assert.deepEqual(await orders.tools.total(), { total: 1 });
     await assert.rejects(orders.tools.total({}));
   `;
   await promisify(execFile)(process.execPath, ["--conditions=browser", "--disallow-code-generation-from-strings", "--input-type=module", "-e", view, endpoint], { cwd: import.meta.dirname });
