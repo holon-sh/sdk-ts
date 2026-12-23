@@ -111,9 +111,9 @@ The CLI used for the example checks was built from the cli branch at the code co
 | `define_app(auth=...)` was accepted and ignored | Refused. Tested. Other options are still passed through unnamed. |
 | Errors inside `async with connect(...)` arrived as an `ExceptionGroup` | The test's own error is raised. Tested. |
 | Sync checks blocked the event loop | Run off the loop. Not tested here. |
-| An accept with no content, as a TypeScript client sends, is an error | Open. Better fixed in the MCP SDK. |
+| An accept with no content, as a TypeScript client sends, is an error | Not supported: the Python MCP SDK takes an accept with its content. |
 | `authorize=None, confirm=""` runs with no check | Open. |
-| Internal wording reaches callers (`holon:remove.confirm`, pydantic text, `Error executing tool`) | Open. Most of it is the MCP SDK's. |
+| Wording an author did not write reaches callers (`holon:remove.confirm`, pydantic text, `Error executing tool`) | Open for the confirm key, which is the layer's own. The prefix and the validation text are what the Python MCP SDK sends for every tool. |
 | A stale confirm is a protocol error where TypeScript asks again; `as_()` drops the calling app | Open. |
 
 ## What still passes while lying
@@ -152,7 +152,6 @@ Found along the way, on the main branches, and not fixed here:
 - The CLI's own TypeScript tooling and its tests run on TypeScript 5.9.
 - The CLI's contract sandbox can be escaped during `holon types generate` (`URL.constructor("return process")()`).
   Its own comment says it is not a security boundary.
-- A raw TypeScript app sends any thrown error's message to callers. This is the MCP SDK's behaviour.
 - `holon-sh/serve` hands tool code the signed context token.
 - The CLI's `-s` flag is refused in an app directory that has a `holon.yaml`, even when given `.` ([reviews/08](reviews/08-round-2-v3.1-developer-experience.md), section A).
 - `holon check` accepts a Python server under any name, and `holon.serve` requires `server`.

@@ -95,8 +95,6 @@ largest remaining gap against the "no footguns" requirement.
   code knows. Recommendation: leave it out; egress is the installation's.
 - **`import * as tools` as the function list.** Safe, because a module's exports cannot be reassigned, and it removes
   listing each function twice. Recommendation: allow it.
-- **The error policy upstream.** A raw TypeScript app sends any thrown message to callers. Recommendation: propose
-  the fixed-sentence policy to the MCP TypeScript SDK, so raw apps get it too.
 - **Python's remaining differences.** A typed test call (`ada.call(remove, id=...)`), named options on `define_app`,
   whether `add_functions` stays. Recommendation: take the first two; drop `add_functions`, since `define_app`
   already returns an `MCPServer`.
