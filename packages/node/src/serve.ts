@@ -12,12 +12,13 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
+import { callerIdentifier, type Caller } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
-  default: { fetch(request: Request, options?: { authInfo?: AuthInfo }): Promise<Response>; close?(): Promise<void> };
-  /** The directory of the page's files, as a file URL. */
+  default: { fetch(request: Request, options?: { authInfo?: AuthInfo }): Promise<Response>; close?(): Promise<void>; frontend?: URL };
+  /** The directory of the page's files, as a file URL. Without it, the handler's own `frontend`. */
   frontend?: URL;
 }
 
@@ -29,22 +30,21 @@ export async function load(entry: string): Promise<App> {
   const app: Partial<App> = await import(pathToFileURL(resolve(entry)).href);
   if (typeof app.default?.fetch !== "function") throw new Error(`${entry} must default-export an MCP handler, such as createMcpHandler's`);
   if (app.frontend !== undefined && !(app.frontend instanceof URL && app.frontend.protocol === "file:")) throw new Error(`${entry} must export frontend as a file URL`);
-  const own = (app.default as { frontend?: unknown }).frontend;
-  return { default: app.default, frontend: app.frontend ?? (own instanceof URL && own.protocol === "file:" ? own : undefined) };
+  return { default: app.default, frontend: app.frontend };
 }
 
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
  * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM.
  */
-export async function serve({ default: handler, frontend }: App): Promise<Server> {
+export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   const platform = HOLON_PLATFORM === "1";
   const shutdownTelemetry = await setupTelemetry();
-  const dispatch = handle({ default: handler, frontend }, { platform });
+  const answer = handle(app, { platform });
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
-    dispatch(req, res);
+    answer(req, res);
   });
   server.listen(Number(PORT), HOST);
   await once(server, "listening");
@@ -53,7 +53,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
     const closing = new Promise(resolve => server.close(resolve));
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
-    await Promise.race([handler.close?.().catch((error: unknown) => console.error(error)), deadline]);
+    await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
     await closing;
     await shutdownTelemetry();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
@@ -75,13 +75,14 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
  * the page's files everywhere else. With `platform`, the caller is read from the headers Holon sets, so only Holon may
  * sit in front.
  */
-export function handle(app: App, options: { platform?: boolean } = {}): (req: IncomingMessage, res: ServerResponse) => void {
-  const directory = app.frontend && new URL(app.frontend.href.replace(/\/?$/, "/"));
-  return (req, res) => void respond(app.default, options.platform === true, directory, req, res).catch((error: unknown) => {
-    console.error(error);
-    if (!res.headersSent) res.writeHead(500);
-    res.end();
-  });
+export function handle({ default: handler, frontend = handler.frontend }: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
+  const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
+  return (req, res) =>
+    void respond(handler, platform, directory, req, res).catch((error: unknown) => {
+      console.error(error);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
 }
 
 const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
@@ -203,11 +204,23 @@ function prefersMarkdown(accept = ""): boolean {
 }
 
 const contextForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
-const callerForm = /^([^/]+)\/([^/]+)$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function callerOf(header: string): Caller | undefined {
+  const slash = header.indexOf("/");
+  if (slash < 1 || header.indexOf("/", slash + 1) !== -1) return undefined;
+  const session = header.slice(0, slash);
+  const app = header.slice(slash + 1);
+  try {
+    return { app, session, identifier: callerIdentifier(app, session) };
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
   const contexts = req.headersDistinct["x-holon-context"] ?? [];
@@ -215,10 +228,9 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
   if (contexts.length > 1 || callers.length > 1) return undefined;
   const token = contexts[0] ?? "";
   const parsed = contexts.length ? contextOf(token) : { principal: null, expiresAt: undefined };
-  const found = callers.length ? callerForm.exec(callers[0]!) : null;
-  if (parsed === undefined || (callers.length && !found)) return undefined;
+  const caller = callers.length ? callerOf(callers[0]!) : undefined;
+  if (parsed === undefined || (callers.length && !caller)) return undefined;
   const { principal, expiresAt } = parsed;
-  const caller = found ? { app: found[2]!, session: found[1]! } : undefined;
   if (!principal && !caller) return { token, authenticated: false, expiresAt };
   return {
     token,

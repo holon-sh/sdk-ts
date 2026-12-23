@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -112,12 +113,16 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
 
   const claims = { email: "alice@example.com", email_verified: true };
   const principal = { iss: "https://issuer.example", sub: "alice", client_id: "web", scope: " read  write ", claims, act: { sub: "agent" } };
-  const caller = { app: "reporter", session: "session" };
+  const caller = { app: "reporter", session: "session", identifier: `dev_reporter_session_${createHash("sha256").update("session/reporter").digest("hex").slice(0, 8)}` };
+  const maxSession = "a".repeat(63);
+  const maxApp = "b".repeat(49);
+  const maxCaller = { app: maxApp, session: maxSession, identifier: `dev_${"b".repeat(24)}_${"a".repeat(16)}_${createHash("sha256").update(`${maxSession}/${maxApp}`).digest("hex").slice(0, 8)}` };
   const sent = { "x-holon-context": context({ principal }), "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
     [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub: "alice", claims, act: { sub: "agent" }, caller } }],
     [inside, { ...sent, ...signedIn("alice") }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
     [inside, { ...sent, "x-holon-context": context({}) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
+    [inside, { "x-holon-caller": `${maxSession}/${maxApp}` }, { token: "", clientId: `${maxSession}/${maxApp}`, scopes: [], extra: { caller: maxCaller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
@@ -136,10 +141,32 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
   const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
+  const reservedApps = [
+    "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
+    "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
+    "identity", "mcpb", "v0.1", "llms.txt",
+  ];
+  const reservedSessions = ["dev", "admin", "console"];
   for (const headers of [
     ["x-holon-context", context({}), "x-holon-context", context({})],
     ["x-holon-caller", caller, "x-holon-caller", caller],
+    ["x-holon-caller", ""],
     ["x-holon-caller", "reporter"],
+    ["x-holon-caller", "/reporter"],
+    ["x-holon-caller", "session/"],
+    ["x-holon-caller", "session/reporter/extra"],
+    ["x-holon-caller", "Session/reporter"],
+    ["x-holon-caller", "session/Reporter"],
+    ["x-holon-caller", "session_1/reporter"],
+    ["x-holon-caller", "session/app_1"],
+    ["x-holon-caller", "-session/reporter"],
+    ["x-holon-caller", "session-/reporter"],
+    ["x-holon-caller", "session/-reporter"],
+    ["x-holon-caller", "session/reporter-"],
+    ["x-holon-caller", `${"a".repeat(64)}/reporter`],
+    ["x-holon-caller", `session/${"b".repeat(50)}`],
+    ...reservedApps.map(app => ["x-holon-caller", `production/${app}`]),
+    ...reservedSessions.map(session => ["x-holon-caller", `${session}/reporter`]),
     ["x-holon-context", "e30.e30=.signature"],
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],

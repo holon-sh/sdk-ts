@@ -10,8 +10,8 @@
   },
   "scripts": {
     "build": "npm run build -w packages/node",
-    "typecheck": "npm run build && tsc",
-    "lint:package": "tarball=$(npm pack -w packages/node --silent) && publint run \"$tarball\" && attw \"$tarball\" --ignore-rules cjs-resolves-to-esm",
+    "typecheck": "npm run build && tsc && tsc -p tests/types",
+    "lint:package": "tarball=$(npm pack -w packages/node --silent) && publint run \"$tarball\" && attw \"$tarball\" --profile esm-only",
     "test": "npm run typecheck && node --test \"tests/*.test.ts\""
   },
   "devDependencies": {

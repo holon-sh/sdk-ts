@@ -68,15 +68,6 @@
       ],
       "page": [
         "./dist/page.d.ts"
-      ],
-      "app": [
-        "./dist/app.d.ts"
-      ],
-      "signatures": [
-        "./dist/signatures.d.ts"
-      ],
-      "testing": [
-        "./dist/testing.d.ts"
       ]
     }
   },

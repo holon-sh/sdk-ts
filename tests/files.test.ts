@@ -69,7 +69,10 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("bas
 
 type FileInput = { id: string; name?: string; mimeType: string; size: number };
 type Json = null | string | Json[] | { [key: string]: Json };
-void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json } }, {}, {}, {}, {}>, blob: Blob) => {
+void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }, {}, {}, {}, {}>, blob: Blob) => {
+  tools.save();
+  // @ts-expect-error
+  tools.open();
   tools.save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
   tools.save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
   callTool({ name: "save", arguments: { file: blob } });

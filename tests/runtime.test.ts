@@ -196,7 +196,7 @@ test("a typed call validates its output where code generation is disallowed, as 
     import { bindApps } from "holon-sh/runtime";
     const contract = { tools: [{ name: "total", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
     const { orders } = bindApps({ name: "view", version: "1" }, { orders: contract }, { orders: { endpoint: process.argv[1], scoped: true } });
-    assert.deepEqual(await orders.tools.total({}), { total: 1 });
+    assert.deepEqual(await orders.tools.total(), { total: 1 });
     await assert.rejects(orders.tools.total({}));
   `;
   await promisify(execFile)(process.execPath, ["--conditions=browser", "--disallow-code-generation-from-strings", "--input-type=module", "-e", view, endpoint], { cwd: import.meta.dirname });

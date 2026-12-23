@@ -1,6 +1,6 @@
 import { isInputRequiredResult, ProtocolError, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool } from "@modelcontextprotocol/client";
-import type { IdentityOverride } from "#platform";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool, ToolAnnotations } from "@modelcontextprotocol/client";
+import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
@@ -31,6 +31,8 @@ export interface Identity { name: string; version: string }
 /** A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents, and an event by its name with the schema of its data. */
 export interface Contract {
   readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
+  /** The tools' MCP annotations, by tool name. */
+  readonly annotations?: Readonly<Record<string, ToolAnnotations>>;
   readonly resources?: ReadonlyArray<Listed>;
   readonly events?: ReadonlyArray<Listed>;
 }
@@ -205,15 +207,21 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     if (!result.isError) tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
-  const callTool = ((request, options) => invoke(request, options)) as RuntimeClient["callTool"];
-  const startTask = ((request, options) => invoke(request, options, true)) as RuntimeClient["startTask"];
+  const checked = (...call: Parameters<typeof invoke>) => {
+    const [{ name: tool }] = call;
+    const { readOnlyHint, destructiveHint } = contract?.annotations?.[tool] ?? {};
+    if (destructiveHint && !readOnlyHint) checkCall(`${name}.${tool}, which is destructive`, "destructive");
+    else if (readOnlyHint === false) checkCall(`${name}.${tool}, which is not read-only`, "write");
+    return invoke(...call);
+  };
+  const callTool = ((request, options) => checked(request, options)) as RuntimeClient["callTool"];
+  const startTask = ((request, options) => checked(request, options, true)) as RuntimeClient["startTask"];
   const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
   for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
-    const run = async (input: Record<string, unknown>, options?: ToolCallOptions) => {
-      const result = await callTool({ name: toolName, arguments: input }, options);
+    const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => callTool({ name: toolName, arguments: input }, options).then(result => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       return definition.outputSchema ? result.structuredContent : result;
-    };
+    });
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
   return { startTask, callTool, tools: Object.freeze(tools) };
@@ -270,7 +278,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
   return Object.freeze(resources);
 }
 
-const toolCall = (app: string, name: string) => (input: Record<string, unknown>): ToolCall => ({ app, name, arguments: input });
+const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => ({ app, name, arguments: input });
 
 function ownClient(app: string): OwnClient<Arguments> {
   return Object.freeze({ tools: new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !reserved.has(name) ? { prepare: toolCall(app, name) } : undefined }) });
