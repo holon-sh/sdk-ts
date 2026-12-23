@@ -2,6 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { callerIdentifier, getContext, requireCaller } from "holon-sh/context";
 
+const reservedApps = [
+  "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
+  "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
+  "identity", "mcpb", "v0.1", "llms.txt",
+] as const;
+const reservedSessions = ["dev", "admin", "console"] as const;
+
 test("getContext maps the caller Holon admitted and rejects empty iss/sub or malformed caller labels", () => {
   const claims = { email: "user@example.com", email_verified: true };
   for (const [authInfo, principal] of [
@@ -22,6 +29,7 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
   for (const [app, session, expected] of [
     ["excalidraw-chat", "production", "app_excalidraw_chat"],
     [maxApp, "production", `app_${maxApp}`],
+    ["orders", "dev-1", "dev_orders_dev_1_91f6dfb5"],
     ["my-app", "pr-42", "dev_my_app_pr_42_83a9c06f"],
     [maxApp, maxSession, `dev_${"b".repeat(24)}_${"a".repeat(16)}_596c9750`],
   ] as const) {
@@ -43,9 +51,12 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     ["digest", "pr-"],
     ["b".repeat(50), "production"],
     ["digest", "a".repeat(64)],
+    ...reservedApps.map(app => [app, "production"] as const),
+    ...reservedSessions.map(session => ["digest", session] as const),
   ] as const) {
     assert.throws(() => callerIdentifier(app, session), RangeError);
     assert.equal(getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }).caller, null);
+    assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), Error);
   }
 });
 
