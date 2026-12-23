@@ -33,6 +33,8 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   integer: { on: "number", schema: () => ({ type: "integer" }) },
   minimum: { on: "number", schema: values => ({ minimum: Math.max(...values.map(Number)) }) },
   maximum: { on: "number", schema: values => ({ maximum: Math.min(...values.map(Number)) }) },
+  exclusiveMinimum: { on: "number", schema: values => ({ exclusiveMinimum: Math.max(...values.map(Number)) }) },
+  exclusiveMaximum: { on: "number", schema: values => ({ exclusiveMaximum: Math.min(...values.map(Number)) }) },
   minLength: { on: "string", schema: values => ({ minLength: Math.max(...values.map(Number)) }) },
   maxLength: { on: "string", schema: values => ({ maxLength: Math.min(...values.map(Number)) }) },
   minItems: { on: "array", schema: values => ({ minItems: Math.max(...values.map(Number)) }) },
@@ -62,6 +64,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
   const declarationOf = (symbol: Api.Symbol | undefined): Ast.Node | undefined => (symbol?.valueDeclaration ?? symbol?.declarations[0])?.resolve(project);
   const partsOf = (type: Api.Type): readonly Api.Type[] => (type.isUnionType() ? type.getTypes() : [type]);
   const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & TypeFlags.Undefined));
+  const isSchema = (node: Ast.Node | undefined): boolean =>
+    Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
 
   const imported = source.statements.filter(ast.isImportDeclaration).find(({ moduleSpecifier }) => ast.isStringLiteral(moduleSpecifier) && moduleSpecifier.text === HOME);
@@ -95,7 +99,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
   }
 
   function documented(node: Ast.Node | undefined): Ast.Node | undefined {
-    return node && ast.isVariableDeclaration(node) && ast.isVariableDeclarationList(node.parent) && node.parent.declarations[0] === node ? node.parent.parent : node;
+    const holder = node && ast.isFunctionLike(node) && ast.isVariableDeclaration(node.parent) ? node.parent : node;
+    return holder && ast.isVariableDeclaration(holder) && ast.isVariableDeclarationList(holder.parent) && holder.parent.declarations[0] === holder ? holder.parent.parent : holder;
   }
 
   function passedIn(node: Ast.Node | undefined): Ast.Node | undefined {
@@ -111,7 +116,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
       try {
         if (on !== (base.type ?? typeof base.const)) throw new Error(`${keyword.name} only applies to ${on}`);
-        Object.assign(schema, described(membersOf(keyword).map(({ name }) => name)));
+        const values = membersOf(keyword).map(({ name }) => name);
+        if (!values.length) throw new Error(`${keyword.name} needs a literal type; add \`as const\` to the value it comes from`);
+        Object.assign(schema, described(values));
       } catch (error) {
         refuse(where, error instanceof Error ? error.message : String(error));
       }
@@ -130,13 +137,18 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
     Boolean(node && (ast.isPropertyDeclaration(node) || ast.isParameterDeclaration(node)) && ast.getCombinedModifierFlags(node) & (ast.ModifierFlags.Private | ast.ModifierFlags.Protected));
 
   function objectOf(root: Api.Type, place: string, sending: boolean): JsonSchemaType {
-    const defs = new Map<string, { type: Api.Type; schema: JsonSchemaType }>();
+    const defs = new Map<Api.Type, { name?: string; schema?: JsonSchemaType }>();
+    let unnamed = 0;
+    const free = (type: Api.Type) => {
+      const name = type.getSymbol()?.name;
+      return name === undefined || name.startsWith("__") || [...defs.values()].some(def => def.name === name) ? undefined : name;
+    };
 
-    function schemaOf(type: Api.Type, where: string, within: readonly Api.Type[], optional = false): JsonSchemaType {
+    function schemaOf(type: Api.Type, where: string, depth: number, optional = false): JsonSchemaType {
       const { flags } = type;
-      const inside = [...within, type];
+      const inside = depth + 1;
       if (isJson(type)) return {};
-      if (within.length > DEEPEST) throw new Error(`${where}: nested too deeply`);
+      if (depth > DEEPEST) throw new Error(`${where}: nested too deeply`);
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
       if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
       if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
@@ -167,24 +179,27 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
       }
 
       if (!(flags & (TypeFlags.Object | TypeFlags.Intersection))) return refuse(where, `${checker.typeToString(type)} has no JSON Schema`);
-      if (within.includes(type)) return refuse(where, "recursive type is not supported");
       if (type.isTypeReference() && checker.isArrayType(type)) return { type: "array", items: schemaOf(checker.getTypeArguments(type)[0]!, `${where}[]`, inside) };
       if (checker.isTupleType(type)) return refuse(where, "tuple is not supported; use an object with named members");
       if (checker.getSignaturesOfType(type, SignatureKind.Call).length) return refuse(where, "function is not JSON");
 
-      const name = type.getSymbol()?.name;
-      const known = name === undefined ? undefined : defs.get(name);
-      if (known?.type === type) return { $ref: `#/$defs/${name}` };
+      const known = defs.get(type);
+      if (known) return { $ref: `#/$defs/${(known.name ??= free(type) ?? `__${++unnamed}`)}` };
       const properties = checker.getPropertiesOfType(type);
       if (!sending && properties.some(({ declarations: [declaration] }) => declaration?.path === identityFile)) {
         return refuse(where, "a caller cannot say who it is in an argument; take Context as the last parameter");
       }
+      if (!sending && properties.some(property => isSchema(declarationOf(property)))) {
+        return refuse(where, "comes from a schema, whose rules its type does not carry; write the type out, with constraints such as Minimum<1>, and check the rest in the function");
+      }
       if (properties.some(property => property.flags & SymbolFlags.Method)) {
-        return sending && name === "Date" ? { type: "string", format: "date-time" } : refuse(where, `${checker.typeToString(type)} has methods, so it is not JSON`);
+        return sending && type.getSymbol()?.name === "Date" ? { type: "string", format: "date-time" } : refuse(where, `${checker.typeToString(type)} has methods, so it is not JSON`);
       }
       const [index, ...others] = checker.getIndexInfosOfType(type);
       if (others.length || (index && !(index.keyType.flags & TypeFlags.String))) return refuse(where, "index signature keys must be string");
       if (!properties.length && !index) return refuse(where, "{} allows anything; write Record<string, never> for an empty object");
+      const def: { name?: string; schema?: JsonSchemaType } = { name: depth ? free(type) : undefined };
+      defs.set(type, def);
       const additional = index && !(index.valueType.flags & TypeFlags.Never) && schemaOf(index.valueType, `${where}[key]`, inside);
 
       const members: Record<string, JsonSchemaType> = {};
@@ -204,18 +219,18 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
           if (!absent) required.push(property.name);
         }
       }
-      const schema: JsonSchemaType = { type: "object", properties: members, ...(required.length && { required }), ...((additional || !sending) && { additionalProperties: additional || false }) };
-      if (!within.length || name === undefined || name.startsWith("__") || known) return schema;
-      defs.set(name, { type, schema });
-      return { $ref: `#/$defs/${name}` };
+      def.schema = { type: "object", properties: members, ...(required.length && { required }), ...((additional || !sending) && { additionalProperties: additional || false }) };
+      if (def.name) return { $ref: `#/$defs/${def.name}` };
+      defs.delete(type);
+      return def.schema;
     }
 
     const before = refused.size;
-    const schema = schemaOf(root, place, [], true);
+    const schema = schemaOf(root, place, 0, true);
     if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && (part.$ref || part.type === "object"))) {
       refuse(place, `must be an object (or union of objects)${sending ? ", string, or void" : " of named arguments"}`);
     }
-    return { type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs].map(([name, { schema }]) => [name, schema])) }) };
+    return { type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) };
   }
 
   const brandOf = (type: Api.Type, member: string): Api.Type | undefined => {
@@ -234,7 +249,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
       node.forEachChild(visit);
     })(body);
     for (const [index, type] of checker.getTypeAtLocation(callees).entries()) {
-      const called = (type.isIntersectionType() || type.isUnionType() || type.isTypeReference()) && effectOf(type);
+      const called = effectOf(type);
       const callee = callees[index]!;
       const file = callee.getSourceFile();
       const why = called && refusal({ name, effect }, `${callee.getText()}, which is declared ${called}`, called);
@@ -329,7 +344,7 @@ function* projects(config: string, from: string): Generator<{ program: Api.Progr
     const configs = new Set([config]);
     for (const each of configs) {
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
-      if (!project) throw new Error(`${each} is not a TypeScript project; an app needs a tsconfig.json in its directory or above it`);
+      if (!project) throw new Error(`${each} is not a TypeScript project; an app needs a tsconfig.json in its directory`);
       for (const { path } of project.program.getProjectReferences() ?? []) {
         configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       }
@@ -363,7 +378,7 @@ export function deriveAll(root: string): DerivedBundle {
   for (const { program, read } of projects(config, config)) {
     for (const name of program.getSourceFileNames()) {
       const path = relative(dirname(config), name).split(sep).join("/");
-      const source = path.startsWith("../") || path.includes("node_modules/") ? undefined : program.getSourceFile(name);
+      const source = files[path] || path.startsWith("../") || path.includes("node_modules/") ? undefined : program.getSourceFile(name);
       const found = source && read(source);
       if (found) files[path] = found;
     }

@@ -141,6 +141,12 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
   const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
+  const reservedApps = [
+    "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
+    "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
+    "identity", "mcpb", "v0.1", "llms.txt",
+  ];
+  const reservedSessions = ["dev", "admin", "console"];
   for (const headers of [
     ["x-holon-context", context({}), "x-holon-context", context({})],
     ["x-holon-caller", caller, "x-holon-caller", caller],
@@ -159,6 +165,8 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
     ["x-holon-caller", "session/reporter-"],
     ["x-holon-caller", `${"a".repeat(64)}/reporter`],
     ["x-holon-caller", `session/${"b".repeat(50)}`],
+    ...reservedApps.map(app => ["x-holon-caller", `production/${app}`]),
+    ...reservedSessions.map(session => ["x-holon-caller", `${session}/reporter`]),
     ["x-holon-context", "e30.e30=.signature"],
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],

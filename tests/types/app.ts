@@ -37,6 +37,9 @@ fn.destructive(remove, { confirm: ({ id }) => ask(`Remove ${id}?`, 123) });
 // @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
+// @ts-expect-error
+export const forged: Confirmed<Order> = { ...({} as Context), value: order };
+
 const functions = {
   greet: fn.read(greet),
   count: fn.write(count, { idempotent: true }),

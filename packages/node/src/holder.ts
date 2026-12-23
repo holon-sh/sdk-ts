@@ -45,19 +45,16 @@ export function checkCall(called: string, effect: Effect): void {
 
 export function runAs<T>(name: string, effect: Effect, run: () => T | Promise<T>): T | Promise<T> {
   const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
-  const end = (value: T): T => {
+  const end = (): void => {
     call.ended = true;
-    return value;
+    call.within = live(call.within);
   };
-  const fail = (error: unknown): never => {
-    call.ended = true;
-    throw error;
-  };
+  let returned: T | Promise<T> | undefined;
   try {
-    const returned = running.run(call, run);
-    return returned instanceof Promise ? returned.then(end, fail) : end(returned);
-  } catch (error) {
-    return fail(error);
+    returned = running.run(call, run);
+    return returned instanceof Promise ? returned.finally(end) : returned;
+  } finally {
+    if (!(returned instanceof Promise)) end();
   }
 }
 

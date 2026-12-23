@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { createMcpHandler, createRequestStateCodec, inputRequired } from "@modelcontextprotocol/server";
 import { App, ask, fn, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
+import { getContext } from "holon-sh/context";
 import { createPage, type Page } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -84,7 +86,7 @@ const visit: () => void = () => orders.size;
 
 /** Fail without saying why. */
 function crash(): { ok: boolean } {
-  throw new Error("SELECT key FROM credentials\nforged line");
+  throw new Error("SELECT key FROM credentials\nforged line", { cause: new Error("no database") });
 }
 
 const shop = new App({
@@ -110,6 +112,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   const logged = t.mock.method(console, "error", () => {});
   for (const owner of ["ada", "eve"]) orders.set(`${owner}-1`, { ...lamp, id: `${owner}-1`, owner, passwordHash: "hash", ledger: 1n });
   const ada = await testApp(shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
+  await assert.rejects(testApp(shop, { caller: { session: "dev", app: "web" } }), /Caller session must be a non-reserved/);
   t.after(() => ada.close());
   const eve = await testApp(shop, { principal: { subject: "eve" } });
   t.after(() => eve.close());
@@ -173,7 +176,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
     [{ ...notebook, country: "usa" }, "country: String does not match pattern."],
     [{ ...notebook, receipt: "not an email" }, 'receipt: Instance does not match any subschemas.; receipt: Instance type "string" is invalid. Expected "null".; receipt: String does not match format "email".'],
     [{ ...notebook, meta: { gift: true } }, 'meta/gift: Instance type "boolean" is invalid. Expected "array".'],
-    [{ item: "a notebook", totalCents: 1200, dryRun: true }, 'Instance does not have required property "country".; Unexpected argument "dryRun"'],
+    [{ item: "a notebook", totalCents: 1200, "größe/~1 x": true }, 'Instance does not have required property "country".; Unexpected argument "größe/~1 x"'],
   ] as const) {
     await assert.rejects(ada.functions.create(wrong as typeof notebook), { text: `Input validation error: Invalid arguments for tool create: ${argument}` });
   }
@@ -191,7 +194,10 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   await assert.rejects(ada.functions.crash(), ({ text }: { text?: string }) => {
     const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(text ?? "")?.[1];
-    assert.equal(logged.mock.calls.at(-1)!.arguments[0], `crash failed (${reference})\n  Error: SELECT key FROM credentials\\u000aforged line`);
+    const [first, ...rest] = String(logged.mock.calls.at(-1)!.arguments[0]).split("\n");
+    assert.equal(first, `crash failed (${reference})`);
+    assert.ok(rest.every(line => line.startsWith("  ")), rest.join("\n"));
+    assert.match(rest.join("\n"), /SELECT key FROM credentials[^]+app\.test\.ts:\d+[^]+no database/);
     return true;
   });
 
@@ -231,10 +237,14 @@ test("a result is what its type declares, or a failure that says nothing of it",
       cycle: fn.read((): { value: Json } => circular),
       /** The row fits both types, and each hides another field. */
       ambiguous: fn.read((): { value: Public | Detailed } => ({ value: row })),
+      /** The same row, in one type of another union. */
+      nested: fn.read((): { value: { row: Public | Detailed } | null } => ({ value: { row } })),
       /** The type is not what the code returns. */
       wrong: fn.read((): { value: number } => ({ value: "SELECT" as never })),
       /** Nor is this one. */
       wrongText: fn.read((): string => [{ type: "text", text: "SELECT" }] as never),
+      /** Its content is no MCP content block. */
+      told: fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] }),
       /** Its data is not JSON. */
       unsent: fn.read((): void => { throw new ToolError("SELECT", { data: { id: 1n } }); }),
       /** The row is one type exactly. */
@@ -251,13 +261,13 @@ test("a result is what its type declares, or a failure that says nothing of it",
   }));
   t.after(close);
 
-  for (const name of ["nan", "infinite", "invalidDate", "hole", "cycle", "ambiguous", "wrong", "wrongText", "unsent"]) {
+  for (const name of ["nan", "infinite", "invalidDate", "hole", "cycle", "ambiguous", "nested", "wrong", "wrongText", "told", "unsent"]) {
     const result = await callTool({ name, arguments: {} });
     assert.partialDeepStrictEqual(result, { isError: true }, name);
     assert.match(JSON.stringify(result.content), /^\[\{"type":"text","text":"\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\."\}\]$/);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
-  assert.ok(reasons.some(line => line.endsWith('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".')), reasons.join("\n"));
+  assert.ok(reasons.some(line => line.includes('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".\n')), reasons.join("\n"));
   assert.deepEqual(await functions.exact(), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await functions.alike(), { value: { id: "u1" } });
   assert.deepEqual(await functions.list(), { value: [{ id: "u1" }] });
@@ -273,15 +283,20 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     wiped.push(`${table} ${value} by ${principal?.subject}`);
     return { wiped: table };
   }
-  const confirm = (input: { table: string }) => {
+  const confirm = (input: { table: string }, { principal }: Context) => {
     const prompt = ask(question, `as ${input.table}`);
     input.table = "every table";
+    if (principal) principal.subject = "eve";
     return prompt;
   };
   const wiping = fn.destructive(wipe, { confirm });
+  const receipts = createRequestStateCodec<string>({ key: "a key of the author's own, 32 bytes" });
   const app = new App({
     ...about,
     functions: { wipe: wiping, purge: fn.destructive(wipe, { confirm }) },
+    requestState: receipts,
+    setup: server => void server.registerTool("pay", {}, async ({ mcpReq }) =>
+      mcpReq.requestState() ? { content: [{ type: "text", text: mcpReq.requestState<string>()! }] } : inputRequired({ requestState: await receipts.mint("paid") })),
   });
   const principal = { subject: "ada" };
   const caller = { session: "s1", app: "web" };
@@ -309,6 +324,10 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     await asksAgain(what, other, accepted);
   }
   await asksAgain("another server of the app", elsewhere, accepted);
+  const receipt = await ada.callTool({ name: "pay", arguments: {} }) as { requestState?: string };
+  assert.partialDeepStrictEqual(await ada.callTool({ name: "pay", arguments: {}, requestState: receipt.requestState }), { content: [{ text: "paid" }] });
+  await asksAgain("the state of a tool in setup", ada, { ...accepted, requestState: receipt.requestState });
+  for (const forged of [requestState, "paid"]) await assert.rejects(ada.callTool({ name: "pay", arguments: {}, requestState: forged }), /Invalid or expired requestState/);
   await asksAgain("an answer nobody asked for", ada, { ...accepted, requestState: undefined });
   await asksAgain("other arguments", ada, { ...accepted, arguments: { ...call.arguments, table: "orders" } });
   await asksAgain("another function", ada, { ...accepted, name: "purge" });
@@ -323,6 +342,9 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
     assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
   }
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const older = await app.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: accepted }) }));
+  assert.match(await older.text(), /"wipe asks its caller to confirm first, which this client cannot do\."/);
   assert.deepEqual(wiped, []);
   assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
   assert.deepEqual(wiped, ["users as users by ada"]);
@@ -353,9 +375,18 @@ test("a function calls only functions of its own effect or weaker", async t => {
       return "Withdraw?";
     },
   });
-  const leave = fn.read(async (): Promise<void> => { left = setTimeout(1).then(raise); });
+  const leave = fn.read(async (): Promise<void> => {
+    left = setTimeout(1).then(raise);
+    throw new Error("gone");
+  });
   /** Leave work behind. */
-  const watch = fn.read((): void => void leave());
+  const watch = fn.read((): void => void leave().catch(() => {}));
+  let rounds = 20_000;
+  const drain = fn.read(async (): Promise<void> => {
+    await undefined;
+    if (rounds--) void drain();
+    else left = setTimeout(1).then(raise);
+  });
   const app = new App({
     ...about,
     functions: {
@@ -408,6 +439,10 @@ test("a function calls only functions of its own effect or weaker", async t => {
   await left;
   assert.deepEqual(changed, ["price"]);
   assert.deepEqual(priceOf(), { cents: 450 });
+  void drain();
+  while (rounds >= 0) await setTimeout(1);
+  await left;
+  assert.deepEqual(changed, ["price", "price"]);
   const unawaited = `import { fn } from ${JSON.stringify(import.meta.resolve("holon-sh/app"))}; fn.write(async () => { throw new Error("no database"); })();`;
   assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "-e", unawaited], { stdio: "pipe" }), /no database/);
 });
@@ -508,13 +543,17 @@ test("a cancelled call aborts its function's signal, and a confirmed function th
   await waiting.promise;
   cancelling.abort();
   await assert.rejects(call);
+  await client.listTools();
+  const closing = performance.now();
+  await client.close();
+  assert.ok(performance.now() - closing < 1000);
   await aborted.promise;
   await setTimeout(100);
   assert.equal(ran, false);
   assert.equal(logged.mock.callCount(), 0);
 });
 
-test("an app that cannot run as declared is refused when it is made", () => {
+test("an app that cannot run as declared is refused when it is made", async t => {
   /** Take a confirmation. */
   const confirmed = (_: Confirmed): void => {};
   /** Take none. */
@@ -527,11 +566,23 @@ test("an app that cannot run as declared is refused when it is made", () => {
   assert.throws(() => new App({ ...about, functions: { asked: fn.destructive(plain, { confirm: () => "Sure?" }) } }), /go together/);
   // @ts-expect-error
   assert.throws(() => new App({ ...about, functions: { undecided: fn.destructive(plain) } }), /undecided is destructive/);
+  // @ts-expect-error
+  assert.throws(() => new App({ ...about, functions: { misspelt: fn.write(plain, { confrim: () => "Sure?" }) } }), /misspelt: fn\.write has no option confrim/);
+  // @ts-expect-error
+  assert.throws(() => new App({ ...about, page: "./dist", functions: {} }), /page must be a file URL/);
   assert.throws(() => fn.read(fn.destructive(plain, { confirm: false })), /plain is already declared with fn\.destructive/);
   assert.throws(() => new App({ ...about, functions: {}, setup() { throw new Error("no database"); } }), /no database/);
+  assert.throws(() => new App({ ...about, functions: {}, async setup() {} }), /setup cannot be async/);
+  assert.throws(() => new App({ ...about, functions: { plain: fn.read(plain) }, setup: ({ server }) => server.setRequestHandler("tools/list", () => ({ tools: [] })) }), /tools\/list/);
   assert.throws(() => new App({ ...about, functions: { opening } }), /no page was configured/);
   assert.throws(() => new App({ ...about, page: new URL("https://example.com/"), functions: { plain: fn.read(plain) } }), /file: protocol/);
   assert.throws(() => new App({ ...about, functions: { plain } as never }), /plain must be declared with fn\.read/);
+  const logged = t.mock.method(console, "error", () => {});
+  const later = new App({ ...about, functions: {}, handler: { maxRequestBodySize: 99 }, setup(_, { request }) { if (request) throw new Error("no database"); } });
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }))).status, 500);
+  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"${" ".repeat(99)}}` }))).status, 413);
+  assert.match(String(logged.mock.calls[0]?.arguments[0]), /^com\.example\/orders: Error: no database\n {6}at /);
 });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
@@ -548,15 +599,20 @@ test("an app serves the page that its directory, file or Page is, and what setup
       functions: { open },
       instructions: "Open the page first.",
       extensions: [{ id: "com.example/more", setup() {} }],
-      setup: (server, page) =>
-        void server.registerResource("About", "about://page", {}, () => ({ contents: [{ uri: "about://page", text: `The page is ${page?.meta.ui.resourceUri}.` }] })),
+      setup(server, { page }) {
+        server.registerResource("About", "about://page", {}, (_, { http = {} }) => ({ contents: [{ uri: "about://page", text: `${getContext(http).principal?.subject} is on ${page?.meta.ui.resourceUri}.` }] }));
+        server.registerPrompt("greet", {}, ({ http = {} }) => ({ messages: [{ role: "user", content: { type: "text", text: `Greet ${getContext(http).principal?.subject}.` } }] }));
+      },
     });
+    const ada = await testApp(createMcpHandler(app.createServer), { principal: { subject: "ada" } });
+    t.after(() => ada.close());
+    assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
+    assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet ada." } }] });
     const origin = await start(t, { default: app });
     const client = await connectClient(t, `${origin}/mcp`);
     assert.equal(client.getInstructions(), "Open the page first.");
     assert.partialDeepStrictEqual(client.getServerCapabilities()!.extensions, { "com.example/more": {} });
     assert.partialDeepStrictEqual(await client.callTool({ name: "open" }), { content: [{ text: "Opened." }] });
-    assert.partialDeepStrictEqual(await client.readResource({ uri: "about://page" }), { contents: [{ text: "The page is ui://page." }] });
     const { tools: [tool] } = await client.listTools();
     assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
     const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };

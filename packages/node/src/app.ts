@@ -2,18 +2,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, isDeepStrictEqual } from "node:util";
-import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
 import type {
   ContentBlock,
-  Icon,
+  CreateMcpHandlerOptions,
+  Implementation,
   InputRequiredResult,
   JsonSchemaType,
   JsonSchemaValidator,
   jsonSchemaValidator,
   McpHttpHandler,
+  McpRequestContext,
+  McpServerOptions,
   RequestStateCodec,
   ServerContext,
-  ServerExtension,
   ToolErrorResult,
 } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
@@ -34,6 +36,10 @@ export type Integer = Constraint<"integer">;
 export type Minimum<N extends number> = Constraint<"minimum", N>;
 /** Constrains a `number` to values less than or equal to `N`. */
 export type Maximum<N extends number> = Constraint<"maximum", N>;
+/** Constrains a `number` to values greater than `N`. */
+export type ExclusiveMinimum<N extends number> = Constraint<"exclusiveMinimum", N>;
+/** Constrains a `number` to values less than `N`. */
+export type ExclusiveMaximum<N extends number> = Constraint<"exclusiveMaximum", N>;
 /** Constrains a `string` to length greater than or equal to `N`. */
 export type MinLength<N extends number> = Constraint<"minLength", N>;
 /** Constrains a `string` to length less than or equal to `N`. */
@@ -72,9 +78,11 @@ export interface Context extends Readonly<RequestContext> {
 }
 
 const promptBrand: unique symbol = Symbol("holon.prompt");
+const confirmedBrand: unique symbol = Symbol("holon.confirmed");
 
 /** The context of a call whose caller accepted the question that `confirm` asked, and the value it passed to `ask`. */
 export interface Confirmed<T = void> extends Context {
+  readonly [confirmedBrand]: true;
   readonly value: T;
 }
 
@@ -172,23 +180,20 @@ export type Signatures = Readonly<Record<string, Signature>>;
 
 type Functions = Readonly<Record<string, HolonFn>>;
 
-/** An app's identity, its functions, and what else its MCP server offers. */
-export interface AppConfig<F extends Functions = Functions> {
-  name: string;
-  version: string;
+/** An app's identity, its functions, the options of its MCP server, and what else that server offers. */
+export interface AppConfig<F extends Functions = Functions> extends Implementation, McpServerOptions {
   description: string;
-  title?: string;
-  websiteUrl?: string;
-  icons?: Icon[];
-  instructions?: string;
   /** The app's page: the directory of its files or its one HTML file, as a file URL, or a `Page` of `createPage`. */
   page?: Page | URL;
-  extensions?: readonly ServerExtension[];
   /**
-   * Adds what is not a function, such as a resource, to the server made for each request. A tool registered here is the
-   * MCP SDK's alone: nothing reduces its results to a type, asks for confirmation, or holds it to its annotations.
+   * Adds what is not a function, such as a resource, to the server made for each request, and once without a request when
+   * the app is made. A tool registered here is the MCP SDK's alone: nothing reduces its results to a type, keeps the
+   * text of its errors from callers, asks for confirmation, or holds it to its annotations.
+   * `server.server.use("tools/call", ...)` sees the calls of functions too.
    */
-  setup?: (server: McpServer, page?: Page) => void;
+  setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
+  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. */
+  handler?: CreateMcpHandlerOptions;
   functions: F;
 }
 
@@ -260,6 +265,8 @@ function signaturesOf(file: string): Signatures {
 const sorted = (_: string, value: unknown): unknown =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
+const confirming = Symbol("holon.confirming");
+
 type Confirm = (name: string, input: unknown, question: string, raw: ServerContext) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
 function confirmations(): Confirm {
@@ -307,7 +314,7 @@ const readable = (message: string): string =>
   message
     .split(/; (?=#[/:])/)
     .filter(part => !/((does|did) not match (additional properties )?schema|A subschema had errors)\.$/.test(part))
-    .map(part => part.replace(/\/([^/]*): False boolean schema\.$/, ': Unexpected argument "$1"').replace(/^#(\/|: )/, ""))
+    .map(part => part.replace(/\/([^/]*): False boolean schema\.$/, (_, name: string) => `: Unexpected argument "${decodeURI(name).replaceAll("~1", "/").replaceAll("~0", "~")}"`).replace(/^#(\/|: )/, ""))
     .join("; ");
 
 const explaining: jsonSchemaValidator = {
@@ -324,19 +331,24 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
   const reduced = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? declaredOnly(member, held, defs) : member);
   if (schema.$ref) return reduced(value, defs?.[schema.$ref.slice("#/$defs/".length)]);
   if (schema.anyOf) {
+    if (value === undefined) return value;
     const fitting: unknown[] = [];
+    const reasons: string[] = [];
     for (const branch of schema.anyOf) {
       if (typeof branch !== "object") continue;
       const fits = branches.get(branch) ?? validator.getValidator({ ...branch, $defs: defs });
       branches.set(branch, fits);
       try {
         const sent = wire(reduced(value, branch));
-        if (fits(sent).valid && !fitting.some(other => isDeepStrictEqual(other, sent))) fitting.push(sent);
-      } catch {
-        continue;
+        const { valid, errorMessage } = fits(sent);
+        if (!valid) reasons.push(readable(errorMessage));
+        else if (!fitting.some(other => isDeepStrictEqual(other, sent))) fitting.push(sent);
+      } catch (error) {
+        reasons.push(error instanceof Error ? error.message : String(error));
       }
     }
-    if (fitting.length < 2) return fitting.length ? fitting[0] : value;
+    if (!fitting.length) throw new Error(`a value fits no type of its union: ${reasons.join("; ")}`);
+    if (fitting.length === 1) return fitting[0];
     const complete = fitting.filter(sent => fitting.every(other => Object.keys(Object(other)).every(key => Object.hasOwn(Object(sent), key))));
     if (complete.length === 1) return complete[0];
     const whole = wire(value);
@@ -358,8 +370,11 @@ const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value
 
 const failure = (message: string): ToolErrorResult => ({ isError: true, content: blocks(message) });
 
-const oneLine = (text: string): string =>
-  text.slice(0, 4096).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const indented = (text: string): string =>
+  text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
+
+const traced = (error: unknown): string =>
+  error instanceof Error ? [error, error.cause].filter(each => each instanceof Error).map(({ stack }) => stack).join("\ncaused by ") : String(error);
 
 function failed(name: string, error: unknown): ToolErrorResult {
   try {
@@ -368,7 +383,7 @@ function failed(name: string, error: unknown): ToolErrorResult {
     error = unsent;
   }
   const reference = crypto.randomUUID();
-  console.error(`${name} failed (${reference})\n  ${oneLine(error instanceof Error ? `${error.name}: ${error.message}` : String(error))}`);
+  console.error(`${name} failed (${reference})\n  ${indented(traced(error))}`);
   return failure(`${name} failed. The app's logs have the cause, under ${reference}.`);
 }
 
@@ -376,27 +391,29 @@ function tool(name: string, declaration: Declaration | undefined, signature: Sig
   if (!declaration) throw new TypeError(`${name} must be declared with fn.read, fn.write, or fn.destructive`);
   if (!signature) throw new TypeError(`${name} is not in the signatures read for this file; read them again`);
   declaration.name = name;
-  const { effect, run, title, content, idempotent, confirm } = declaration;
+  const { name: _, effect, run, title, content, idempotent, confirm, page: shown, ...unknown } = declaration;
+  for (const option in unknown) throw new TypeError(`${name}: fn.${effect} has no option ${option}`);
   const { description, inputSchema, outputSchema, text } = signature;
   if (Boolean(confirm) !== Boolean(signature.confirmed)) throw new TypeError(`${name}: a confirm callback and a Confirmed<T> parameter go together`);
   if (effect === "destructive" && confirm === undefined) throw new TypeError(`${name} is destructive: give it a confirm callback, or confirm: false`);
-  if (declaration.page && !page) throw new TypeError(`${name} uses page, but no page was configured`);
+  if (shown && !page) throw new TypeError(`${name} uses page, but no page was configured`);
 
-  const answering = <R>(render: (returned: unknown) => Awaitable<R>) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
+  const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
     try {
-      const context: Context = { ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw };
+      const context = (): Context => ({ ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw });
       const given = inputSchema ? [input] : [];
       let proof: Confirmed<unknown> | undefined;
       if (confirm) {
-        const returned = await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context));
+        if (!raw.mcpReq.envelope && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
+        const returned = await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context()));
         const { question, value } = typeof returned === "string" ? ask(returned) : returned;
         if (!question.trim()) throw new Error(`${name}'s confirm returned no question`);
         const settled = await confirmed(name, input, question, raw);
         if (settled !== true) return settled;
-        proof = { ...context, value };
+        proof = { ...context(), [confirmedBrand]: true, value };
       }
-      context.signal.throwIfAborted();
-      return await render(await run(...given, proof ?? context));
+      raw.mcpReq.signal.throwIfAborted();
+      return await render(await run(...given, proof ?? context()));
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error);
     }
@@ -412,7 +429,7 @@ function tool(name: string, declaration: Declaration | undefined, signature: Sig
       ...(idempotent !== undefined && { idempotentHint: idempotent }),
     },
     _meta: {
-      ...(declaration.page && page && { ui: { ...page.meta.ui, ...(declaration.page !== true && declaration.page) } }),
+      ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
       "sh.holon/fn": { effect, output: outputSchema ? "object" : text ? "text" : "void", confirm: Boolean(confirm) },
     },
   };
@@ -422,18 +439,21 @@ function tool(name: string, declaration: Declaration | undefined, signature: Sig
       if (typeof returned !== "string") throw new Error(`${name} returned a ${typeof returned}, and its signature says string`);
       return { content: blocks(returned) };
     });
-    return server => void server.registerTool(name, config, answer);
+    return server => void server.registerTool(name, config, answer(server));
   }
   const output = fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   const answer = answering(async returned => {
-    const checked = await output["~standard"].validate(wire(declaredOnly(returned, outputSchema)));
+    const checked = await output["~standard"].validate(wire(declaredOnly(returned, outputSchema) ?? null));
     if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues[0]?.message}`);
-    return { structuredContent: checked.value, ...(content && { content: blocks(await runAs(`${name}'s content`, "read", () => content(structuredClone(checked.value)))) }) };
+    const told = content && blocks(await runAs(`${name}'s content`, "read", () => content(structuredClone(checked.value))));
+    if (told && !isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
+    return { structuredContent: checked.value, ...(told && { content: told }) };
   });
-  return server => void server.registerTool(name, { ...config, outputSchema: output }, answer);
+  return server => void server.registerTool(name, { ...config, outputSchema: output }, answer(server));
 }
 
 function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: URL } {
+  if (typeof page === "string") throw new TypeError('page must be a file URL, such as new URL("./dist/", import.meta.url), or a Page of createPage');
   if (!(page instanceof URL)) return { page };
   if (page.protocol !== "file:") throw new TypeError("page URL must use the file: protocol");
   if (/\.html?$/i.test(page.pathname)) return { page: createPage(page), frontend: new URL("./", page) };
@@ -443,7 +463,7 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
 
 /**
  * An app: an MCP server made of typed functions. Default-export it from the app's module for `holon-serve` and Holon to run,
- * or pass it to `testApp`.
+ * or pass it to `testApp`. What runs in it gets `authInfo` without the token.
  */
 export class App<const F extends Functions = Functions> implements McpHttpHandler {
   readonly functions: F;
@@ -453,23 +473,29 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
   readonly close: McpHttpHandler["close"];
   readonly notify: McpHttpHandler["notify"];
   readonly bus: McpHttpHandler["bus"];
-  readonly createServer: () => McpServer;
+  readonly createServer: (request?: McpRequestContext) => McpServer;
 
-  constructor({ name, version, description, title, websiteUrl, icons, instructions, page: shown, extensions = [], setup, functions }: AppConfig<F>) {
-    const signatures = signaturesOf(callerFile());
+  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, functions, requestState, ...options }: AppConfig<F>) {
+    const signatures = Object.keys(functions).length ? signaturesOf(callerFile()) : {};
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
     const tools = Object.entries(functions).map(([name, declared]) => tool(name, declarations.get(declared), signatures[name], page, confirmed));
+    const asking = new Set(Object.keys(functions).filter(name => declarations.get(functions[name]!)?.confirm));
+    const verify = requestState?.verify;
+    const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.functions = functions;
     this.frontend = frontend;
-    this.createServer = () => {
-      const server = new McpServer({ name, version, description, title, websiteUrl, icons }, { instructions, extensions: [...(page ? [page] : []), ...extensions] });
+    this.createServer = request => {
+      const server = new McpServer({ name, version, description, title, websiteUrl, icons }, { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] });
+      const added: unknown = setup?.(server, { page, request });
+      if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools) register(server);
-      setup?.(server, page);
+      server.server.use("tools/call", (call, ctx, next) =>
+        next(call, asking.has(String(call.params?.name)) ? { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq }, { [confirming]: true }) } : ctx));
       return server;
     };
     void this.createServer().close();
-    const handler = createMcpHandler(this.createServer);
+    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${name}: ${indented(traced(error))}`), ...serving });
     ({ close: this.close, notify: this.notify, bus: this.bus } = handler);
     this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }

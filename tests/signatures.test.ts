@@ -20,7 +20,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, fn, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import { App, fn, type Confirmed, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
 import type { Caller, Principal } from "holon-sh/context";
 `;
 const about = `name: "com.example/app", version: "0.1.0", description: "An app"`;
@@ -36,7 +36,7 @@ interface Row { flags: Record<string, boolean> }
 /** Say when the app was last restarted. */
 export const restarted = fn.read(async (): Promise<{ at: Date | null; by: Pick<Caller, "app">; row: Row }> => ({ at: null, by: { app: "web" }, row: { flags: {} } }));
 /** Rename a row. */
-function rename({ id }: { id: string & { readonly __brand: "RowId" } }): void {}
+const rename = ({ id }: { id: string & { readonly __brand: "RowId" } }): void => {};
 export const renaming = fn.write(Object.freeze(rename));
 type Handler = (input: { id: string }) => void;
 /** Remove a row. */
@@ -51,6 +51,8 @@ export const wiping = fn.destructive(wipe, { confirm: false }), /** Say hello. *
 import * as tools from "./all.ts";
 import { removing, wiping } from "./tools.ts";
 interface Row { count: number & Integer }
+interface Group { all: Filter[] }
+type Filter = Group | { not: Filter };
 namespace Elsewhere { export interface Row { tag: string } }
 
 /** File rows. */
@@ -62,12 +64,16 @@ function file(input: {
    * if at all.
    */
   level?: "low" | "high" | 3 | null;
+  /** Apart. */
+
   loud: boolean | null;
   size: ("l" | "s") & MaxLength<1>;
+  share: number & ExclusiveMinimum<0> & ExclusiveMaximum<1>;
   extra: Json;
   labels: { [name: string]: string; id?: never };
   nothing: Record<string, never>;
   first: Row;
+  where: Filter;
   second: Row | Elsewhere.Row;
 }, ctx?: Readonly<Context>): { id: string; error?: never } | { error: string; id?: never } { return { id: "1" }; }
 
@@ -78,6 +84,7 @@ export default new App({ ${about}, functions });
   assert.throws(() => derive(join(root, "tools.ts")), /tools\.ts has no new App\(\.\.\.\) from holon-sh\/app/);
   const removing = { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) };
   const row = object({ count: { type: "integer" } });
+  const filter = { anyOf: [{ $ref: "#/$defs/Group" }, { $ref: "#/$defs/__1" }] };
   assert.deepEqual(derive(join(root, "server.ts")), {
     restarted: {
       description: "Say when the app was last restarted.",
@@ -97,13 +104,15 @@ export default new App({ ${about}, functions });
           level: { description: "How loud,\nif at all.", anyOf: [{ enum: ["high", "low", 3] }, { type: "null" }] },
           loud: { anyOf: [{ type: "boolean" }, { type: "null" }] },
           size: { type: "string", enum: ["l", "s"] },
+          share: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
           extra: {},
           labels: { type: "object", properties: { id: { not: {} } }, additionalProperties: { type: "string" } },
           nothing: object({}),
           first: { $ref: "#/$defs/Row" },
+          where: filter,
           second: { anyOf: [{ $ref: "#/$defs/Row" }, object({ tag: { type: "string" } })] },
-        }, ["tags", "code", "loud", "size", "extra", "labels", "nothing", "first", "second"]),
-        $defs: { Row: row },
+        }, ["tags", "code", "loud", "size", "share", "extra", "labels", "nothing", "first", "where", "second"]),
+        $defs: { Row: row, Group: object({ all: { type: "array", items: filter } }), __1: object({ not: filter }) },
       },
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
@@ -118,10 +127,12 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: number & Minimum<10> & Maximum<5> }): void => {}", "input.a: unsatisfiable bounds: at least 10 and at most 5"],
   ['(input: { a: string & Pattern<"["> }): void => {}', "input.a: Invalid regular expression"],
   ['(input: { a: string & Format<"email"> & Format<"uuid"> }): void => {}', "input.a: conflicting string formats: email, uuid"],
+  ["(input: { a: string & MaxLength<typeof limits.title> }): void => {}", "input.a: maxLength needs a literal type"],
+  ["(input: { a: z.infer<typeof Invite> }): void => {}", "input.a: comes from a schema"],
   ["(input: { a: any; b: unknown; c: {} }): void => {}", "input.a: any says nothing", "input.b: unknown says nothing", "input.c: {} allows anything"],
   ["(input: { a: Status; b: `x-${string}` }): void => {}", "input.a: a TypeScript enum does not run", "input.b: template literal type is not checked"],
   ["(input: { a: [string]; b: bigint; c: () => void }): void => {}", "input.a: tuple is not supported", "input.b: bigint has no JSON Schema", "input.c: function is not JSON"],
-  ["(input: { a: Date; b: Record<number, string>; c: Tree }): void => {}", "input.a: Date has methods", "input.b: index signature keys must be string", "input.c.children[]: recursive type"],
+  ["(input: { a: Date; b: Record<number, string> }): void => {}", "input.a: Date has methods", "input.b: index signature keys must be string"],
   ["(input: { a: string | undefined }): void => {}", "input.a: undefined is not JSON"],
   ["(input: { __proto__: string; [tag]: string; a: { b: string } & MinItems<1> }): void => {}", "input.__proto__: only a plain public property", "input.__@tag", "input.a.~holon.constraints: only a plain public property"],
   ["(input: string[]): void => {}", "input: must be an object"],
@@ -147,7 +158,7 @@ export const asking = fn.write((_: Confirmed): string => "", { confirm: () => "C
 /** Change one by another name. */
 export const peek = fn.read((): void => {
   for (const each of [change, asking]) each();
-  asking();
+  change();
 });
 `,
     "endless.ts": `${imports}
@@ -160,9 +171,11 @@ new App({ ${about}, functions });
 `,
     "server.ts": `${imports}
 import * as tools from "./tools.ts";
+import { z } from "zod";
 enum Status { Open = "open" }
+const limits = { title: 80 };
+const Invite = z.object({ email: z.email() });
 declare const tag: unique symbol;
-interface Tree { children: Tree[] }
 interface Named extends Caller { name: string }
 class User { constructor(private key = "") {} private hash = ""; #salt = ""; protected salt = ""; get name(): string { return this.#salt; } }
 /** Take part of the context. */
@@ -190,7 +203,7 @@ new App({ ${about}, functions: { /** Return nothing. */ twice: fn.read((): void 
     const expected = [
       `helper: ${notDeclared}`,
       `${join(root, "tools.ts")}:11: peek is declared read and called each, which is declared write`,
-      `${join(root, "tools.ts")}:12: peek is declared read and called asking, which is declared write`,
+      `${join(root, "tools.ts")}:12: peek is declared read and called change, which is declared write`,
       "second: second parameter must be Context or Confirmed<T>",
       `third: ${notDeclared}`,
       "undocumented: needs a doc comment",
@@ -208,16 +221,16 @@ new App({ ${about}, functions: { /** Return nothing. */ twice: fn.read((): void 
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {
   const strict = { compilerOptions, include: ["server.ts"] };
   const root = project(t, {
-    "tsconfig.json": `{\n  // A solution has no files of its own.\n  "files": [],\n  "references": [{ "path": "./web" }, { "path": "./tsconfig.server.json" }],\n}\n`,
+    "tsconfig.json": `{\n  // A solution has no files of its own.\n  "files": [],\n  "references": [{ "path": "./tsconfig.server.json" }, { "path": "./web" }],\n}\n`,
     "tsconfig.server.json": { ...strict, compilerOptions: { ...compilerOptions, strict: false } },
     "web/tsconfig.json": { compilerOptions: { ...compilerOptions, strict: false }, include: ["*.ts"] },
-    "web/main.ts": "export const loose = 1;\n",
+    "web/main.ts": `export type { default } from "../server.ts";\n`,
     "server.ts": `${imports}
 /** Echo text. */
 const echo = fn.read(({ text }: { text: string }): string => text);
 export default new App({ ${about}, page: new URL("./dist/", import.meta.url), functions: { echo } });
 `,
-    "stray.ts": "export {};\n",
+    "stray.ts": `import { App } from "holon-sh/app";\nexport default new App({ ${about}, functions: {} });\n`,
   });
   const server = join(root, "server.ts");
   assert.throws(() => derive(server), /strict or strictNullChecks is required in .*tsconfig\.server\.json/);
@@ -233,6 +246,7 @@ export default new App({ ${about}, page: new URL("./dist/", import.meta.url), fu
   writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
   rmSync(join(root, "tsconfig.json"));
   assert.throws(() => derive(server), /tsconfig\.json is not a TypeScript project/);
+  await load(join(root, "stray.ts"));
   assert.equal((await load(server)).default.frontend?.href, pathToFileURL(join(root, "dist/")).href);
 });
 

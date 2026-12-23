@@ -1,10 +1,12 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { App, HolonFn, Sent } from "./app.js";
-import type { Caller, Principal } from "./context.js";
+import type { Client } from "@modelcontextprotocol/client";
+import type { HolonFn, Sent } from "./app.js";
+import { callerIdentifier, type Caller, type Principal } from "./context.js";
+import { endpointLink } from "./link.js";
 import { bindApps, ToolCallError, type EndpointBinding, type RuntimeClient, type ToolCallOptions } from "./runtime.js";
-import { handle } from "./serve.js";
+import { handle, type App } from "./serve.js";
 
 /** Whose calls a test makes. */
 export interface TestOptions {
@@ -29,15 +31,16 @@ type Call<F> = F extends HolonFn<infer In, infer Out>
   : never;
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
-export interface TestApp<F> extends Pick<RuntimeClient, "callTool" | "listTools" | "close">, AsyncDisposable {
+export interface TestApp<F> extends Pick<RuntimeClient, "callTool" | "listTools" | "close">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
   /** The app's functions, called over MCP: each returns what the function sent, and throws a `ToolCallError` when it failed. */
   readonly functions: { readonly [K in keyof F]: Call<F[K]> };
 }
 
 /** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
-export async function testApp<F extends App["functions"]>(app: App<F>, { principal, caller }: TestOptions = {}): Promise<TestApp<F>> {
+export async function testApp<F = {}>(app: App["default"] & { readonly functions?: F }, { principal, caller }: TestOptions = {}): Promise<TestApp<F>> {
+  if (caller) callerIdentifier(caller.app, caller.session);
   const http = createServer({ maxHeaderSize: 65536 }, handle({ default: app }, { platform: true }));
-  http.listen(0, "127.0.0.1");
+  http.listen(0, "127.0.0.1").unref();
   await once(http, "listening");
 
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -57,7 +60,9 @@ export async function testApp<F extends App["functions"]>(app: App<F>, { princip
     endpoint: `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`,
     fetch: (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...admitted } }),
   };
-  const client = bindApps({ name: "holon-sh/testing", version: "0" }, { app: null }, { app: binding }).app;
+  const identity = { name: "holon-sh/testing", version: "0" };
+  const client = bindApps(identity, { app: null }, { app: binding }).app;
+  const link = endpointLink(identity, "app", () => binding);
 
   const call = async (name: string, input: Record<string, unknown> = {}, { confirm, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
@@ -79,13 +84,16 @@ export async function testApp<F extends App["functions"]>(app: App<F>, { princip
     return result.structuredContent ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
   };
   const close = async () => {
-    await client.close();
+    await Promise.all([client.close(), link.close()]);
+    http.closeAllConnections();
     await new Promise(resolve => http.close(resolve));
   };
   return {
-    functions: Object.fromEntries(Object.keys(app.functions).map(name => [name, call.bind(undefined, name)])) as TestApp<F>["functions"],
+    functions: Object.fromEntries(Object.keys(app.functions ?? {}).map(name => [name, call.bind(undefined, name)])) as TestApp<F>["functions"],
     callTool: client.callTool,
     listTools: client.listTools,
+    readResource: (params, options) => link.connected(options, ({ client }) => client.readResource(params, options)),
+    getPrompt: (params, options) => link.connected(options, ({ client }) => client.getPrompt(params, options)),
     close,
     [Symbol.asyncDispose]: close,
   };
