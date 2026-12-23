@@ -75,6 +75,21 @@ test("an early break leaves a cursor that resumes the subscription without skipp
   assert.deepEqual(await take(resumedPoll, 1), ["q3"]);
 });
 
+test("cancelling a subscription ends it, though its next occurrence has already arrived", { timeout: 10_000 }, async t => {
+  const { client, say } = await rooms(t);
+  const { subscribe } = client();
+  const start = await subscribe("room.said", { room: "a" }, { delivery: "poll" });
+  await say("one");
+  await say("two");
+  start.cancel();
+  // Resuming from before both puts them in one poll's batch, so the second has arrived when the first is read.
+  const subscription = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: start.cursor });
+  const occurrences = subscription[Symbol.asyncIterator]();
+  assert.equal((await occurrences.next()).value.eventId, "one");
+  subscription.cancel();
+  assert.equal((await occurrences.next()).done, true);
+});
+
 test("listing event types from a server that never answers ends at the caller's timeout", { timeout: 10_000 }, async t => {
   const { client } = await rooms(t);
   const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);

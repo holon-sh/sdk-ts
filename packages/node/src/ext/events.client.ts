@@ -74,9 +74,10 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
       async *[Symbol.asyncIterator](): AsyncIterator<EventOccurrence> {
         const iter = sub[Symbol.asyncIterator]();
         try {
-          for (let next = iter.next(); ;) {
+          // An occurrence asked for ahead of time is not handed over once the subscription has ended.
+          for (let next = iter.next(); !closed;) {
             const step = await next;
-            if (step.done) break;
+            if (closed || step.done) break;
             check(step.value.data);
             // The SDK's cursor covers an occurrence once the next is asked for, so the next is asked for before this one is
             // handed over. If that fails, the failure waits until the caller asks again.
