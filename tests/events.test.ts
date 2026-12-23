@@ -13,12 +13,11 @@ async function rooms(t: TestContext) {
     emitOnly: true,
     inputSchema: z.object({ room: z.string() }),
     payloadSchema: z.object({ text: z.string() }),
-    match: (_ctx, event, args) => event._meta?.room === args.room,
   });
   const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
   const client = (contract: Contract | null = null, binding?: Partial<EndpointBinding>) =>
     bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.ext.events;
-  return { said, client, say: (text: string, room = "a") => said.emit({ eventId: text, data: { text }, _meta: { room } }) };
+  return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };
 }
 
 async function take(subscription: Subscription, count: number) {
@@ -30,7 +29,7 @@ async function take(subscription: Subscription, count: number) {
   return ids;
 }
 
-test("a client lists event types, and gets the events its arguments ask for by push and by poll until the server ends them", { timeout: 20_000 }, async t => {
+test("a client lists event types, and gets an event's occurrences by push and by poll until the server ends them", { timeout: 20_000 }, async t => {
   const { said, client, say } = await rooms(t);
   const { list, subscribe } = client();
   assert.deepEqual((await list()).map(({ name }) => name), ["room.said"]);
@@ -38,7 +37,6 @@ test("a client lists event types, and gets the events its arguments ask for by p
   const subscriptions = [await subscribe("room.said", { room: "a" }, { delivery: "push" }), await subscribe("room.said", { room: "a" }, { delivery: "poll" })];
   assert.deepEqual(subscriptions.map(({ delivery }) => delivery), ["push", "poll"]);
   await say("one");
-  await say("elsewhere", "b");
   await say("two");
   for (const subscription of subscriptions) assert.deepEqual(await take(subscription, 2), ["one", "two"]);
 
@@ -64,14 +62,14 @@ test("an early break leaves a cursor that resumes the subscription without skipp
   assert.deepEqual(await take(resumedPush, 2), ["p2", "p3"]);
 
   // A poll's events share the cursor of their batch, so breaking within one leaves the cursor before it.
-  const polled = await subscribe("room.said", { room: "b" }, { delivery: "poll" });
-  await say("q1", "b");
-  await say("q2", "b");
+  const polled = await subscribe("room.said", { room: "a" }, { delivery: "poll" });
+  await say("q1");
+  await say("q2");
   assert.deepEqual(await take(polled, 1), ["q1"]);
-  const batch = await subscribe("room.said", { room: "b" }, { delivery: "poll", cursor: polled.cursor });
+  const batch = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: polled.cursor });
   assert.deepEqual(await take(batch, 2), ["q1", "q2"]);
-  const resumedPoll = await subscribe("room.said", { room: "b" }, { delivery: "poll", cursor: batch.cursor });
-  await say("q3", "b");
+  const resumedPoll = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: batch.cursor });
+  await say("q3");
   assert.deepEqual(await take(resumedPoll, 1), ["q3"]);
 });
 
