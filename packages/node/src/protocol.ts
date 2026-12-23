@@ -99,7 +99,8 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
 export const RESERVED = ["then", "toJSON", "toString", "valueOf", "toLocaleString"] as const;
 type Reserved = (typeof RESERVED)[number];
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
-interface Preparable<P> { readonly prepare: (input: P) => ToolCall }
+type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
+interface Preparable<P> { readonly prepare: (...input: Input<P>) => ToolCall }
 export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
 
 type FileInput = { id: string; mimeType: string; size: number };
@@ -132,7 +133,7 @@ export interface ToolClient<I, O, R, A, D> {
     readonly watch: (onChange: (value: R[U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
   } };
   /** Convenience methods returning structured output, or the complete MCP result, with its content blocks typed, for a tool without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
-  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((input: WithFiles<I[K]>, options?: ToolCallOptions) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
+  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((...input: [...Input<I[K], WithFiles<I[K]>>, options?: ToolCallOptions]) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
   /** Return the full MCP result, preserving error results and questions left unanswered. Successful output is contract-validated; the server validates arguments. */
   readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
