@@ -648,7 +648,7 @@ const server = new SourceTextModule(\`
 await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
 delete globalThis.crypto;
 delete globalThis.structuredClone;
-for (const name in fs) if (typeof fs[name] === "function") fs[name] = () => { throw new Error("no files"); };
+for (const name in fs) if (typeof fs[name] === "function") Object.defineProperty(fs, name, { value: () => { throw new Error("no files"); } });
 syncBuiltinESMExports();
 await server.evaluate();
 await server.namespace.default.createServer().close();`;
