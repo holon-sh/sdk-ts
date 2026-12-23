@@ -12,6 +12,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
+import { callerIdentifier, type Caller } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
@@ -192,11 +193,23 @@ function prefersMarkdown(accept = ""): boolean {
 }
 
 const contextForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
-const callerForm = /^([^/]+)\/([^/]+)$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function callerOf(header: string): Caller | undefined {
+  const slash = header.indexOf("/");
+  if (slash < 1 || header.indexOf("/", slash + 1) !== -1) return undefined;
+  const session = header.slice(0, slash);
+  const app = header.slice(slash + 1);
+  try {
+    return { app, session, identifier: callerIdentifier(app, session) };
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
   const contexts = req.headersDistinct["x-holon-context"] ?? [];
@@ -204,10 +217,9 @@ function admit(req: IncomingMessage): { token: string; authenticated: boolean; a
   if (contexts.length > 1 || callers.length > 1) return undefined;
   const token = contexts[0] ?? "";
   const parsed = contexts.length ? contextOf(token) : { principal: null, expiresAt: undefined };
-  const found = callers.length ? callerForm.exec(callers[0]!) : null;
-  if (parsed === undefined || (callers.length && !found)) return undefined;
+  const caller = callers.length ? callerOf(callers[0]!) : undefined;
+  if (parsed === undefined || (callers.length && !caller)) return undefined;
   const { principal, expiresAt } = parsed;
-  const caller = found ? { app: found[2]!, session: found[1]! } : undefined;
   if (!principal && !caller) return { token, authenticated: false, expiresAt };
   return {
     token,
