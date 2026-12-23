@@ -254,7 +254,9 @@ test("a result is what its type declares, or a failure that says nothing of it",
       /** A list is not an object without the fields it could have. */
       list: fn.read((): { value: { id: string }[] | { error?: string } } => ({ value: [row] })),
       /** One type names all that the other does, and neither names the total or every column. */
-      paged: fn.read((): { items: Public[] } | { items: Public[]; next: string } => ({ items: [row], next: "2", total: 9 } as { items: Public[] })),
+      paged: fn.read((): { items: { id: string }[] } | { items: Public[]; next: string } => ({ items: [row], next: "2", total: 9 } as { items: Public[] })),
+      /** The types differ only within the row. */
+      deeper: fn.read((): { row: { id: string } } | { row: Public } => ({ row })),
       /** The branch the value rules out would be ambiguous. */
       ruledOut: fn.read((): { kind: "row"; value: { id: string } } | { kind: "either"; value: Public | Detailed } => ({ kind: "row", value: row })),
     },
@@ -272,6 +274,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   assert.deepEqual(await functions.alike(), { value: { id: "u1" } });
   assert.deepEqual(await functions.list(), { value: [{ id: "u1" }] });
   assert.deepEqual(await functions.paged(), { items: [{ id: "u1", name: "Ada" }], next: "2" });
+  assert.deepEqual(await functions.deeper(), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await functions.ruledOut(), { kind: "row", value: { id: "u1" } });
 });
 
@@ -393,6 +396,8 @@ test("a function calls only functions of its own effect or weaker", async t => {
       reprice, discard, priceOf, peek, withdraw, watch,
       /** Wait for work that another function left behind. */
       wait: fn.read(async (): Promise<void> => { watch(); await left; }),
+      /** Start only when awaited. */
+      query: fn.read((): PromiseLike<void> => ({ then: (...then) => Promise.resolve().then(raise).then(...then) })),
       /** Hide a refusal. */
       hide: fn.read((): void => { try { raise(); } catch {} }),
       /** Call a function that calls one too many. */
@@ -423,6 +428,7 @@ test("a function calls only functions of its own effect or weaker", async t => {
     [functions.wait, `wait ${priceChanged}`],
     [functions.withdraw, `withdraw's confirm ${priceChanged}`],
     [functions.show, `show's content ${priceChanged}`],
+    [functions.query, `query ${priceChanged}`],
     [() => functions.tidy({}, { confirm: "Tidy?" }), "tidy is declared write and called discard, which is declared destructive"],
     [functions.retire, "withdraw asks its caller first, so it runs only as a tool call"],
   ] as const) {
@@ -465,7 +471,7 @@ test("a function calls only tools of its own effect or weaker, and relay passes 
     }),
   })}/mcp`;
   const { tools } = await (await connectClient(t, endpoint)).listTools();
-  const annotations = Object.fromEntries(tools.map(({ name, annotations }) => [name, annotations!]));
+  const annotations = { reserve: { destructiveHint: false }, clear: { readOnlyHint: false } };
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
@@ -499,7 +505,7 @@ test("a function calls only tools of its own effect or weaker, and relay passes 
   for (const [name, refusal] of [
     ["preview", "preview is declared read and called catalog.reserve, which is not read-only"],
     ["begin", "begin is declared read and called catalog.reserve, which is not read-only"],
-    ["empty", "empty is declared write and called catalog.clear, which is destructive"],
+    ["empty", "empty is declared write and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(functions[name](), /failed\. The app's logs have the cause/, name);
     assert.equal(logged.mock.calls[0]!.arguments[0], refusal);

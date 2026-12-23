@@ -210,8 +210,11 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const checked = (...call: Parameters<typeof invoke>) => {
     const [{ name: tool }] = call;
     const { readOnlyHint, destructiveHint } = contract?.annotations?.[tool] ?? {};
-    if (destructiveHint && !readOnlyHint) checkCall(`${name}.${tool}, which is destructive`, "destructive");
-    else if (readOnlyHint === false) checkCall(`${name}.${tool}, which is not read-only`, "write");
+    // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+    if (!readOnlyHint && (readOnlyHint ?? destructiveHint) !== undefined) {
+      if (destructiveHint === false) checkCall(`${name}.${tool}, which is not read-only`, "write");
+      else checkCall(`${name}.${tool}, which may be destructive`, "destructive");
+    }
     return invoke(...call);
   };
   const callTool = ((request, options) => checked(request, options)) as RuntimeClient["callTool"];

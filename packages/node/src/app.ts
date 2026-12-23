@@ -327,6 +327,11 @@ const explaining: jsonSchemaValidator = {
   },
 };
 
+const holds = (whole: unknown, part: unknown): boolean =>
+  isDeepStrictEqual(whole, part) ||
+  (typeof whole === "object" && typeof part === "object" && whole !== null && part !== null &&
+    Object.entries(part).every(([key, member]) => Object.hasOwn(whole, key) && holds(whole[key as never], member)));
+
 function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaType["$defs"] = schema.$defs): unknown {
   const reduced = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? declaredOnly(member, held, defs) : member);
   if (schema.$ref) return reduced(value, defs?.[schema.$ref.slice("#/$defs/".length)]);
@@ -348,11 +353,8 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
       }
     }
     if (!fitting.length) throw new Error(`a value fits no type of its union: ${reasons.join("; ")}`);
-    if (fitting.length === 1) return fitting[0];
-    const complete = fitting.filter(sent => fitting.every(other => Object.keys(Object(other)).every(key => Object.hasOwn(Object(sent), key))));
-    if (complete.length === 1) return complete[0];
-    const whole = wire(value);
-    if (fitting.some(sent => isDeepStrictEqual(sent, whole))) return whole;
+    const fullest = fitting.find(sent => fitting.every(other => holds(sent, other)));
+    if (fullest !== undefined) return fullest;
     throw new Error("ambiguous union result with multiple matching branches; add a discriminant or return only declared fields");
   }
   if (Array.isArray(value)) return schema.type === "array" ? value.map(item => reduced(item, schema.items)) : value;
@@ -413,7 +415,7 @@ function tool(name: string, declaration: Declaration | undefined, signature: Sig
         proof = { ...context(), [confirmedBrand]: true, value };
       }
       raw.mcpReq.signal.throwIfAborted();
-      return await render(await run(...given, proof ?? context()));
+      return await render(await runAs(name, effect, async () => run(...given, proof ?? context())));
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error);
     }
