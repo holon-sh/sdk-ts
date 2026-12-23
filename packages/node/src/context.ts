@@ -29,6 +29,16 @@ interface Admitted { iss?: unknown; sub?: unknown; claims?: IdentityClaims; act?
 
 const appName = /^[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?$/;
 const sessionName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const reservedApps = new Set([
+  "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
+  "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
+  "identity", "mcpb", "v0.1", "llms.txt",
+]);
+const reservedSessions = new Set(["dev", "admin", "console"]);
+
+const validAppName = (app: string): boolean => appName.test(app) && !reservedApps.has(app);
+const validSessionName = (session: string): boolean =>
+  session === "production" || (sessionName.test(session) && !reservedSessions.has(session));
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -43,11 +53,11 @@ function computeIdentifier(app: string, session: string): string {
 
 /** Compute the deterministic resource identifier for a calling app and session. */
 export function callerIdentifier(app: string, session: string): string {
-  if (typeof app !== "string" || !appName.test(app)) {
-    throw new RangeError("Caller app must be a DNS label of 1 to 49 lowercase alphanumeric characters or hyphens.");
+  if (typeof app !== "string" || !validAppName(app)) {
+    throw new RangeError("Caller app must be a non-reserved DNS label of 1 to 49 lowercase alphanumeric characters or hyphens.");
   }
-  if (typeof session !== "string" || !sessionName.test(session)) {
-    throw new RangeError("Caller session must be a DNS label of 1 to 63 lowercase alphanumeric characters or hyphens.");
+  if (typeof session !== "string" || !validSessionName(session)) {
+    throw new RangeError("Caller session must be a non-reserved DNS label of 1 to 63 lowercase alphanumeric characters or hyphens.");
   }
   return computeIdentifier(app, session);
 }
@@ -66,7 +76,7 @@ export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "sc
         ...(isRecord(act) && { actor: structuredClone(act) }),
       };
   const copiedCaller = isRecord(caller) && typeof caller.app === "string" && typeof caller.session === "string"
-    && appName.test(caller.app) && sessionName.test(caller.session)
+    && validAppName(caller.app) && validSessionName(caller.session)
     ? { app: caller.app, session: caller.session, identifier: computeIdentifier(caller.app, caller.session) }
     : null;
   return { principal, caller: copiedCaller, origin: req ? origin(req) : null };
