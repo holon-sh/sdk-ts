@@ -29,7 +29,8 @@ export async function load(entry: string): Promise<App> {
   const app: Partial<App> = await import(pathToFileURL(resolve(entry)).href);
   if (typeof app.default?.fetch !== "function") throw new Error(`${entry} must default-export an MCP handler, such as createMcpHandler's`);
   if (app.frontend !== undefined && !(app.frontend instanceof URL && app.frontend.protocol === "file:")) throw new Error(`${entry} must export frontend as a file URL`);
-  return { default: app.default, frontend: app.frontend };
+  const own = (app.default as { frontend?: unknown }).frontend;
+  return { default: app.default, frontend: app.frontend ?? (own instanceof URL && own.protocol === "file:" ? own : undefined) };
 }
 
 /**
@@ -40,14 +41,10 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   const platform = HOLON_PLATFORM === "1";
   const shutdownTelemetry = await setupTelemetry();
-  const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
+  const dispatch = handle({ default: handler, frontend }, { platform });
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
-    respond(handler, platform, directory, req, res).catch((error: unknown) => {
-      console.error(error);
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    });
+    dispatch(req, res);
   });
   server.listen(Number(PORT), HOST);
   await once(server, "listening");
@@ -71,6 +68,20 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
   console.log(`Serving ${origin}/ with the MCP endpoint at ${origin}/mcp`);
   return server;
+}
+
+/**
+ * Answers a Node HTTP server's requests with an app, as `serve` does: the MCP endpoint at `/mcp` and `/mcp/<app>`, and
+ * the page's files everywhere else. With `platform`, the caller is read from the headers Holon sets, so only Holon may
+ * sit in front.
+ */
+export function handle(app: App, options: { platform?: boolean } = {}): (req: IncomingMessage, res: ServerResponse) => void {
+  const directory = app.frontend && new URL(app.frontend.href.replace(/\/?$/, "/"));
+  return (req, res) => void respond(app.default, options.platform === true, directory, req, res).catch((error: unknown) => {
+    console.error(error);
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
 }
 
 const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {

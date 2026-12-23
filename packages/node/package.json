@@ -38,6 +38,18 @@
     "./page": {
       "types": "./dist/page.d.ts",
       "import": "./dist/page.js"
+    },
+    "./app": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.js"
+    },
+    "./signatures": {
+      "types": "./dist/signatures.d.ts",
+      "import": "./dist/signatures.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "typesVersions": {
@@ -56,6 +68,15 @@
       ],
       "page": [
         "./dist/page.d.ts"
+      ],
+      "app": [
+        "./dist/app.d.ts"
+      ],
+      "signatures": [
+        "./dist/signatures.d.ts"
+      ],
+      "testing": [
+        "./dist/testing.d.ts"
       ]
     }
   },
@@ -87,10 +108,14 @@
     "undici": "^8.14.1"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/server": "^2.6.0"
+    "@modelcontextprotocol/server": "^2.6.0",
+    "typescript": ">=7.1.0"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "typescript": {
       "optional": true
     }
   }

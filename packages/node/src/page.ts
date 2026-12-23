@@ -32,7 +32,8 @@ export function createPage(file: URL, ui: ViewMeta = {}): Page {
     meta: { ui: { resourceUri: uri } },
     setup: ({ mcp }) =>
       void registerAppResource(mcp, "Page", uri, {}, async () => ({
-        contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(file, "utf8"), _meta: { ui } }],
+        // The file's path is internal to the app: tell callers only that the page is not built yet.
+        contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(file, "utf8").catch(() => { throw new Error("The app's page has not been built."); }), _meta: { ui } }],
       })),
   };
 }
