@@ -117,7 +117,7 @@ Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP r
 ```ts
 await apps.agent.actAs(subject).tools.run({ prompt });
 await apps.agent.actAs(subject, { actor: "scheduler" }).tools.run({ prompt });
-await apps.agent.asApp().tools.health({});
+await apps.agent.asApp().tools.health();
 ```
 
 Pass `actor` only when calling on behalf of another app whose `mayAct` lists this app (for example, a scheduler running a call prepared by another app).

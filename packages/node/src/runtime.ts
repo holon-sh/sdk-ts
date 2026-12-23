@@ -209,7 +209,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   const startTask = ((request, options) => invoke(request, options, true)) as RuntimeClient["startTask"];
   const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
   for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
-    const run = async (input: Record<string, unknown>, options?: ToolCallOptions) => {
+    const run = async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => {
       const result = await callTool({ name: toolName, arguments: input }, options);
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       return definition.outputSchema ? result.structuredContent : result;
@@ -270,7 +270,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
   return Object.freeze(resources);
 }
 
-const toolCall = (app: string, name: string) => (input: Record<string, unknown>): ToolCall => ({ app, name, arguments: input });
+const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => ({ app, name, arguments: input });
 
 function ownClient(app: string): OwnClient<Arguments> {
   return Object.freeze({ tools: new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !reserved.has(name) ? { prepare: toolCall(app, name) } : undefined }) });
