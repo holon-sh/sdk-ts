@@ -19,9 +19,8 @@ export interface Connection {
   close(): Promise<void>;
 }
 
-export interface ConnectOptions {
+interface ConnectOptions {
   extensions?: ClientExtension[];
-  discover?: boolean;
   tasks?: boolean;
   call?: CallOptions;
 }
@@ -95,11 +94,8 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
   });
   transport.onclose = () => onclose?.(connection);
-  const prior = options?.discover ? undefined : resolved[PRIOR];
-  const ready = client.connect(transport, prior ? { prior } : undefined).catch(async (error: unknown) => {
-    await transport.close();
-    throw error;
-  });
+  const prior = options?.extensions ? undefined : resolved[PRIOR];
+  const ready = client.connect(transport, prior ? { prior } : undefined);
   const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
