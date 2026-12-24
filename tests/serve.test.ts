@@ -138,6 +138,8 @@ for (const layout of [".", "web"]) test(`serve serves pre-built Markdown twins f
   assert.equal(notFound.status, 404);
   assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
   assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
+  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
+  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
 });
 
 test("serve resolves static files from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
