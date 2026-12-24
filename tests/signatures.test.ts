@@ -247,6 +247,7 @@ test("derive rejects invalid constraint bounds, unsatisfiable constrained litera
     ["(input: { a: 5 & Minimum<10> }): void => {}", "input.a: 5 does not satisfy its constraints"],
     ["(input: { a: string[] & [string] }): void => {}", "input.a: tuple is not supported"],
     ['(input: { a: (string & Format<"email">)[] & (string & Format<"uuid">)[] }): void => {}', "input.a[]: conflicting string formats: email, uuid"],
+    ["(input: { a: string[] & number[] & MinItems<1> }): void => {}", "input.a: unsatisfiable bounds: at least 1 and at most 0"],
   ];
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
