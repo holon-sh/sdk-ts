@@ -6,11 +6,14 @@ import { createInterface } from "node:readline";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
+import { json } from "node:stream/consumers";
 import type { TestContext } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
+
+export { buffer as readBody } from "node:stream/consumers";
 
 const repository = dirname(import.meta.dirname);
 
@@ -18,12 +21,6 @@ export function environment(t: TestContext, variables: Record<string, string>) {
   const saved = process.env;
   process.env = { ...saved, ...variables };
   t.after(() => { process.env = saved; });
-}
-
-export async function readBody(stream: AsyncIterable<Buffer | string>): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-  return Buffer.concat(chunks);
 }
 
 export function withHeaders(extra: Record<string, string>): typeof fetch {
@@ -73,7 +70,7 @@ export async function serve(t: TestContext, factory: Parameters<typeof createMcp
     onRequest?.(req);
     void dispatch(req, res).catch(() => res.destroy());
   });
-  return { handler, http, endpoint: await listen(t, http, () => handler.close()) };
+  return { handler, endpoint: await listen(t, http, () => handler.close()) };
 }
 
 export interface Message { id: number; method: string; params: { arguments?: Record<string, unknown>; inputResponses?: unknown } }
@@ -81,7 +78,7 @@ export interface Message { id: number; method: string; params: { arguments?: Rec
 /** An MCP endpoint that answers each request with what `answer` returns, and never answers one it returns nothing for. */
 export function scripted(t: TestContext, answer: (message: Message) => { result: object } | { error: object } | undefined): Promise<string> {
   return listen(t, createServer(async (req, res) => {
-    const message = JSON.parse(String(await readBody(req))) as Message;
+    const message = await json(req) as Message;
     const answered = answer(message);
     if (answered) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...answered }));
   }));

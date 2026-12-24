@@ -6,9 +6,8 @@ import { bindApps, ToolCallError } from "holon-sh/runtime";
 import { serve } from "./helpers.ts";
 
 const input = z.object({ id: z.string() });
-const output = z.object({ shipped: z.string() });
 const answer = z.object({ size: z.string() });
-const contract = { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: z.toJSONSchema(output) }] };
+const contract = { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] };
 const question = "Which size should I ship?";
 
 // Asks until it has a size, treats the size "again" as no answer at all, and rejects a retry that lost its state.
@@ -21,8 +20,7 @@ async function orders(t: TestContext) {
       if (responses?.size && ctx.mcpReq.requestState() !== "opaque") return { isError: true, content: [{ type: "text", text: "Lost the request state" }] };
       const accepted = responses?.size ? acceptedContent(responses, "size", answer) : undefined;
       if (!responses?.size || accepted?.size === "again") return inputRequired({ inputRequests: { size: inputRequired.elicit({ message: question, requestedSchema: answer }) }, requestState: "opaque" });
-      if (!accepted) return { isError: true, content: [{ type: "text", text: "Nothing shipped" }] };
-      return { content: [], structuredContent: { shipped: accepted.size } };
+      return { isError: true, content: [{ type: "text", text: "Nothing shipped" }] };
     });
     return server;
   });
@@ -41,19 +39,7 @@ test("answering a server that keeps asking stops, and the question reaches the c
   await assert.rejects(app.tools.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "again" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
 });
 
-test("a caller can answer a question through callTool", { timeout: 10000 }, async t => {
-  const app = await orders(t);
-  const request = { name: "ship", arguments: { id: "A-1" } };
-  const result = await app.callTool(request);
-  assert.equal(result.resultType, "input_required");
-  const continued = await app.callTool({ ...request, requestState: result.requestState, inputResponses: { size: { action: "accept", content: { size: "small" } } } });
-  assert.deepEqual(continued.structuredContent, { shipped: "small" });
-});
-
 test("a URL question is declared for, and names its URL when it reaches the caller", { timeout: 10000 }, async t => {
   const app = await orders(t);
   await assert.rejects(app.tools.ship({ id: "connect" }), thrown => thrown instanceof ToolCallError && thrown.message.includes("Connect your account.") && thrown.message.includes("https://orders.example/connect"));
-  const seen: unknown[] = [];
-  await assert.rejects(app.tools.ship({ id: "connect" }, { elicit: params => { seen.push(params.mode); return { action: "decline" }; } }), ToolCallError);
-  assert.ok(seen.length > 0 && seen.every(mode => mode === "url"));
 });

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { createApps, bindApps, ToolCallError, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, type ToolSession } from "holon-sh/runtime";
 import { environment, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
@@ -18,6 +18,7 @@ test("callTool sends its app's identity, returns error results, and rejects outp
       // The SDK leaves the request envelope untyped.
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
+      if (args.id === "conflict") return { isError: true, content: [{ type: "text", text: '{"status":409}' }] };
       if (args.id === "unstructured") return { content: [{ type: "text", text: "Order" }] };
       return { content: [{ type: "text", text: "Order" }], structuredContent: args.id === "bad" ? "invalid" : args.limit };
     });
@@ -31,6 +32,7 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
+  await assert.rejects(first.orders.tools.get_order({ id: "conflict" }), { name: "ToolCallError", text: '{"status":409}', data: { status: 409 } });
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
     await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
   }
@@ -120,23 +122,6 @@ test("a prepared call reaches the tool it is handed to as the tool-call object",
   const { checkout } = createApps(identity, {}, "checkout");
   await orders.tools.hold({ calls: [orders.tools.get_order.prepare({ id: "o1" }), checkout.tools.reorder.prepare({ orderId: "o2" })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }] }]);
-});
-
-test("a failure carries the server's text and its JSON", { timeout: 10000 }, async t => {
-  const problem = { type: "about:blank", title: "Conflict", status: 409 };
-  const { endpoint } = await serve(t, () => {
-    const server = new McpServer({ name: "files", version: "1" });
-    server.registerTool("export", {}, async () => ({ isError: true, content: [{ type: "text", text: JSON.stringify(problem) }] }));
-    return server;
-  });
-  const contract = { tools: [{ name: "export", inputSchema: { type: "object" } }] };
-  const { files } = bindApps({ name: "script", version: "1" }, { files: contract }, { files: { endpoint, scoped: true } });
-  await assert.rejects(files.tools.export({}), error => {
-    assert.ok(error instanceof ToolCallError);
-    assert.deepEqual(error.data, problem);
-    assert.equal(error.text, JSON.stringify(problem));
-    return true;
-  });
 });
 
 test("a call without a timeout waits past the MCP client's default, and progress restarts a timeout", { timeout: 10000 }, async t => {
