@@ -195,8 +195,9 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
         const inputResponses: InputResponses = {};
         for (const [key, question] of Object.entries(result.inputRequests ?? {})) {
-          if (question.method !== "elicitation/create") return result;
-          inputResponses[key] = await elicit(question.params);
+          const answer = question.method === "elicitation/create" ? await elicit(question.params) : undefined;
+          if (!answer) return result;
+          inputResponses[key] = answer;
         }
         options.signal?.throwIfAborted();
         if (finish && !uploaded && result.requestState === undefined) finish = await finish();

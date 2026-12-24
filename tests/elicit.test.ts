@@ -39,7 +39,9 @@ test("answering a server that keeps asking stops, and the question reaches the c
   await assert.rejects(app.tools.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "again" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
 });
 
-test("a URL question is declared for, and names its URL when it reaches the caller", { timeout: 10000 }, async t => {
+test("a URL question is declared for, and names its URL when no handler answers it", { timeout: 10000 }, async t => {
   const app = await orders(t);
-  await assert.rejects(app.tools.ship({ id: "connect" }), thrown => thrown instanceof ToolCallError && thrown.message.includes("Connect your account.") && thrown.message.includes("https://orders.example/connect"));
+  const elicit = t.mock.fn(() => undefined);
+  for (const options of [{}, { elicit }]) await assert.rejects(app.tools.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes("Connect your account.") && thrown.message.includes("https://orders.example/connect"));
+  assert.equal(elicit.mock.callCount(), 1);
 });
