@@ -388,26 +388,70 @@ export default app;
   t.after(() => client2.close());
   assert.deepEqual((await client2.listTools()).tools.map(({ name }) => name), ["echo", "shout", "hello"]);
 
-  // 3. Stale hash when src/ is edited falls back to live derive of the .ts source
+  // 3. Stale source beside compiled JS fails closed instead of silently binding reordered handlers
   const staleRoot = project(t, {
     "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
     "src/server.ts": `import { App } from "holon-sh/app";
 const app = ${made};
-/** Original. */
-export const ping = app.fn.read((): string => "pong");
+/** First tool. */
+export const first = app.fn.read((): string => "first");
+/** Second tool. */
+export const second = app.fn.read((): string => "second");
 export default app;
 `,
   });
   mkdirSync(join(staleRoot, ".holon"));
   writeFileSync(join(staleRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(staleRoot)));
   execFileSync(tsc, ["-p", join(staleRoot, "tsconfig.json")]);
-  writeFileSync(join(staleRoot, "src/server.ts"), readFileSync(join(staleRoot, "src/server.ts"), "utf8").replace("Original.", "Refreshed."));
-  const { default: refreshed } = await load(join(staleRoot, "dist/server.js"));
-  const client3 = await testApp(refreshed);
-  t.after(() => client3.close());
-  assert.equal((await client3.listTools()).tools[0]!.description, "Refreshed.");
+  writeFileSync(join(staleRoot, "src/server.ts"), `import { App } from "holon-sh/app";
+const app = ${made};
+/** Second tool. */
+export const second = app.fn.read((): string => "second");
+/** First tool. */
+export const first = app.fn.read((): string => "first");
+export default app;
+`);
+  await assert.rejects(load(join(staleRoot, "dist/server.js")), /changed since .*signatures\.json was generated; rebuild the app/);
 
-  // 4. Custom outDir and rootDir resolved via source map (both with and without --enable-source-maps) after sources are removed
+  // 4. Ambiguous suffix guesses without a source map fail closed instead of binding the wrong module
+  const ambiguousRoot = project(t, {
+    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
+    "src/server.ts": `import { App } from "holon-sh/app";
+const app = ${made};
+/** From src. */
+export const fromSrc = app.fn.read((): string => "src");
+export default app;
+`,
+  });
+  const ambiguousBundle = deriveAll(ambiguousRoot);
+  ambiguousBundle.files["server.ts"] = { fromRoot: { description: "From root.", text: true } };
+  mkdirSync(join(ambiguousRoot, ".holon"));
+  writeFileSync(join(ambiguousRoot, ".holon/signatures.json"), JSON.stringify(ambiguousBundle));
+  execFileSync(tsc, ["-p", join(ambiguousRoot, "tsconfig.json")]);
+  await assert.rejects(load(join(ambiguousRoot, "dist/server.js")), /matches multiple entries.*emit source maps/);
+
+  // 5. Compiled app whose server.json lived beside src/server.ts reads its frozen identity from .holon/signatures.json
+  const manifestRoot = project(t, {
+    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
+    "src/server.json": { name: "com.example/frozen-manifest", version: "1.2.3", description: "Frozen manifest app" },
+    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = new App();\n`,
+    "src/server.ts": `import { app } from "./app.ts";
+/** Ping. */
+export const ping = app.fn.read((): string => "pong");
+export default app;
+`,
+  });
+  mkdirSync(join(manifestRoot, ".holon"));
+  writeFileSync(join(manifestRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(manifestRoot)));
+  execFileSync(tsc, ["-p", join(manifestRoot, "tsconfig.json")]);
+  rmSync(join(manifestRoot, "src"), { recursive: true, force: true });
+  rmSync(join(manifestRoot, "tsconfig.json"));
+  const { default: manifestApp } = await load(join(manifestRoot, "dist/server.js"));
+  const client3 = await testApp(manifestApp);
+  t.after(() => client3.close());
+  assert.deepEqual((await client3.listTools()).tools.map(({ name }) => name), ["ping"]);
+
+  // 6. Custom outDir and rootDir resolved via source map (both with and without --enable-source-maps) after sources are removed
   const mappedRoot = project(t, {
     "tsconfig.json": {
       compilerOptions: { ...buildCompilerOptions, rootDir: "lib", outDir: "build/out", sourceMap: true },

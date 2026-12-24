@@ -232,23 +232,34 @@ const JS_TO_TS: Record<string, readonly string[]> = {
   ".cjs": [".cts"],
 };
 
-function candidateKeys(root: string, file: string, mapped?: string): string[] {
-  const keys: string[] = [];
-  const add = (key: string) => { if (key && !keys.includes(key)) keys.push(key); };
+function resolveBundleKey<T>(
+  record: Record<string, T> | undefined,
+  root: string,
+  file: string,
+  mapped: string | undefined,
+  label: string,
+): string | undefined {
+  if (!record) return undefined;
   const exact = keyOf(root, file);
-  add(exact);
-  if (mapped) add(keyOf(root, mapped));
-  const ext = JS_TO_TS[extname(exact)];
-  if (!ext) return keys;
-  const stem = exact.slice(0, -extname(exact).length);
-  const slash = stem.indexOf("/");
-  const stripped = slash === -1 ? undefined : stem.slice(slash + 1);
-  for (const ts of ext) add(`${stem}${ts}`);
-  if (stripped) {
-    for (const ts of ext) add(`${stripped}${ts}`);
-    for (const ts of ext) add(`src/${stripped}${ts}`);
+  if (Object.hasOwn(record, exact)) return exact;
+  if (mapped) {
+    const mappedKey = keyOf(root, mapped);
+    if (Object.hasOwn(record, mappedKey)) return mappedKey;
   }
-  return keys;
+  const ext = JS_TO_TS[extname(exact)];
+  if (!ext) return undefined;
+  const stem = exact.slice(0, -extname(exact).length);
+  const unique = (candidates: string[]): string | undefined => {
+    const matches = [...new Set(candidates)].filter(candidate => Object.hasOwn(record, candidate));
+    if (matches.length > 1) throw new Error(`${file} matches multiple entries in ${label} (${matches.join(", ")}); emit source maps to disambiguate`);
+    return matches[0];
+  };
+  const direct = unique(ext.map(ts => `${stem}${ts}`));
+  if (direct) return direct;
+  const slash = stem.indexOf("/");
+  if (slash === -1) return undefined;
+  const stripped = stem.slice(slash + 1);
+  return unique([...ext.map(ts => `${stripped}${ts}`), ...ext.map(ts => `src/${stripped}${ts}`)]);
 }
 
 function sourceMapTarget(file: string, text: string): string | undefined {
@@ -278,12 +289,19 @@ function sourceMapTarget(file: string, text: string): string | undefined {
   }
 }
 
+function findDiskBundle(file: string): { root: string; built: string; bundle: DerivedBundle } | undefined {
+  let root = dirname(file);
+  while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
+  const built = join(root, ".holon", "signatures.json");
+  return existsSync(built) ? { root, built, bundle: JSON.parse(readFileSync(built, "utf8")) as DerivedBundle } : undefined;
+}
+
 const frozen = new Map<string, { text?: string; source?: string; sourceText?: string; signatures: Signatures }>();
 
 function signaturesOf(file: string, mapped?: string): Signatures {
   const given = givenBundle();
   if (given) {
-    const key = candidateKeys(process.cwd(), file, mapped).find(candidate => Object.hasOwn(given.files, candidate));
+    const key = resolveBundleKey(given.files, process.cwd(), file, mapped, "holon.signatures");
     return (key ? given.files[key] : undefined) ?? {};
   }
   const text = existsSync(file) ? readFileSync(file, "utf8") : undefined;
@@ -292,19 +310,28 @@ function signaturesOf(file: string, mapped?: string): Signatures {
   if (held && held.text === text && (!held.source || !existsSync(held.source) || readFileSync(held.source, "utf8") === held.sourceText)) {
     return held.signatures;
   }
-  let root = dirname(file);
-  while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
-  const built = join(root, ".holon", "signatures.json");
-  const bundle: DerivedBundle | undefined = existsSync(built) ? JSON.parse(readFileSync(built, "utf8")) : undefined;
+  const found = findDiskBundle(file);
   const fromMap = mapped ?? (text !== undefined ? sourceMapTarget(file, text) : undefined);
-  const matched = bundle && candidateKeys(root, file, fromMap).find(candidate => Object.hasOwn(bundle.files, candidate));
+  const matched = found && resolveBundleKey(found.bundle.files, found.root, file, fromMap, found.built);
   if (!matched) return derive(file);
-  const source = join(root, ...matched.split("/"));
+  const source = join(found.root, ...matched.split("/"));
   const sourceText = source === file ? text : existsSync(source) ? readFileSync(source, "utf8") : undefined;
-  if (sourceText !== undefined && bundle.hashes?.[matched] !== hashOf(sourceText)) return derive(source);
-  const signatures = bundle.files[matched]!;
+  if (sourceText !== undefined && found.bundle.hashes?.[matched] !== hashOf(sourceText)) {
+    if (source === file) return derive(file);
+    throw new Error(`${matched} changed since ${found.built} was generated; rebuild the app before running ${file}`);
+  }
+  const signatures = found.bundle.files[matched]!;
   frozen.set(cacheKey, { text, source, sourceText, signatures });
   return signatures;
+}
+
+function frozenServerDefaults(file: string, mapped?: string) {
+  const found = findDiskBundle(file);
+  if (!found?.bundle.servers) return undefined;
+  const text = existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  const fromMap = mapped ?? (text !== undefined ? sourceMapTarget(file, text) : undefined);
+  const matched = resolveBundleKey(found.bundle.servers, found.root, file, fromMap, found.built);
+  return matched ? found.bundle.servers[matched] : undefined;
 }
 
 const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
@@ -555,8 +582,11 @@ export class App implements McpHttpHandler {
     const { file, mapped } = calledFrom();
     const given = givenBundle();
     const written = given
-      ? candidateKeys(process.cwd(), file, mapped).map(key => given.servers?.[key]).find(Boolean)
-      : readServerDefaults(file);
+      ? (() => {
+          const key = resolveBundleKey(given.servers, process.cwd(), file, mapped, "holon.signatures");
+          return key ? given.servers?.[key] : undefined;
+        })()
+      : readServerDefaults(file) ?? frozenServerDefaults(file, mapped);
     const identity = {
       name: name ?? written?.name ?? "",
       version: version ?? written?.version ?? "",
