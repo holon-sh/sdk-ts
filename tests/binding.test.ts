@@ -1,16 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { McpServer, CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
+import { McpServer, CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
 import { environment, listen, scripted, serve } from "./helpers.ts";
 
-function orders(_meta?: Record<string, unknown>) {
-  const server = new McpServer({ name: "orders", version: "1" }, { capabilities: { extensions: _meta && { [EXTENSION]: {} } } });
-  server.registerTool("get_order", { inputSchema: z.strictObject({ id: z.string() }) }, async ({ id }) => ({ content: [], structuredContent: { id }, _meta }));
+function orders() {
+  const server = new McpServer({ name: "orders", version: "1" });
+  server.registerTool("get_order", { inputSchema: z.strictObject({ id: z.string() }) }, async ({ id }) => ({ content: [], structuredContent: { id } }));
   return server;
 }
 
@@ -20,7 +19,7 @@ const identity = { name: "checkout", version: "1" };
 test("an explicit binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
-  const { endpoint } = await serve(t, () => orders(), req => authorization.add(req.headers.authorization));
+  const { endpoint } = await serve(t, orders, req => authorization.add(req.headers.authorization));
   // Each new connection starts by discovering the server.
   let connections = 0;
   const capabilities: unknown[] = [];
@@ -68,23 +67,6 @@ test("an environment-bound call reaches a 2026-07-28 server that refuses discove
     const result = await app.callTool({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
     assert.deepEqual(result.structuredContent, { id: "a" });
   }
-});
-
-// https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#credentials
-test("an environment-bound call acts for its subject, and a file whose target omits credentials is fetched without one", { timeout: 10000 }, async t => {
-  const handler = createMcpHandler(() => orders(labelled), { legacy: "reject" });
-  const dispatch = toNodeHandler(handler);
-  const subjects: Record<string, unknown> = {};
-  environment(t, { ORDERS_MCP_URL: await listen(t, createServer((req, res) => {
-    subjects[req.url!] = req.headers["x-holon-subject"];
-    if (req.url === "/mcp/label.txt") return void res.end("l");
-    void dispatch(req, res);
-  }), () => handler.close()) });
-  const { orders: app } = createApps(identity, { orders: contract });
-  const result = await app.actAs("bob").callTool({ name: "get_order", arguments: { id: "a" } });
-  const label = result.resultType === "complete" ? await result.downloads?.[0]?.blob() : undefined;
-  assert.equal(await label?.text(), "l");
-  assert.deepEqual(subjects, { "/mcp": "bob", "/mcp/label.txt": undefined });
 });
 
 test("an environment-bound call follows no redirect, not even within its origin", { timeout: 10000 }, async t => {

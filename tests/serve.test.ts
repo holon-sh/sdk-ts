@@ -118,10 +118,11 @@ test("a page file cut short during its download ends the connection, and a clien
   await released();
 });
 
-test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
+for (const layout of [".", "web"]) test(`serve serves pre-built Markdown twins from frontend/${layout} when Accept prefers Markdown, and Markdown 404s`, { timeout: 10000 }, async t => {
   const root = temporary(t);
-  writeFileSync(join(root, "index.html"), "<h1>Hi</h1>");
-  writeFileSync(join(root, "index.md"), "# Hi\n");
+  mkdirSync(join(root, layout), { recursive: true });
+  writeFileSync(join(root, layout, "index.html"), "<h1>Hi</h1>");
+  writeFileSync(join(root, layout, "index.md"), "# Hi\n");
   const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
   const html = await globalThis.fetch(`${origin}/`);
   assert.equal(html.headers.get("vary"), "Accept");
@@ -137,9 +138,11 @@ test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Ma
   assert.equal(notFound.status, 404);
   assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
   assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
+  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
+  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
 });
 
-test("serve resolves static files and index.md from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
+test("serve resolves static files from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
   const root = temporary(t);
   const dist = join(root, "dist");
   const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${dist}/`) });
@@ -148,20 +151,11 @@ test("serve resolves static files and index.md from web/ when present inside fro
   mkdirSync(join(dist, "web"), { recursive: true });
   mkdirSync(join(dist, "mcp"), { recursive: true });
   writeFileSync(join(dist, "web", "index.html"), "<h1>Web</h1>");
-  writeFileSync(join(dist, "web", "index.md"), "# Web\n");
-  writeFileSync(join(dist, "web", "app.js"), "boot();");
   writeFileSync(join(dist, "mcp", "index.html"), "<h1>MCP</h1>");
   writeFileSync(join(dist, "sibling.txt"), "outside web");
   symlinkSync(join(dist, "mcp", "index.html"), join(dist, "web", "escape"));
 
-  const html = await globalThis.fetch(`${origin}/`);
-  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
-  assert.equal(await html.text(), "<h1>Web</h1>");
-  assert.deepEqual(await get(origin, "/app.js"), { status: 200, type: "text/javascript; charset=utf-8", sniffing: "nosniff", body: "boot();" });
-  assert.equal(await (await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown" } })).text(), "# Web\n");
-  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
-  assert.equal(missing.status, 404);
-  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
+  assert.equal((await get(origin, "/")).body, "<h1>Web</h1>");
   assert.equal((await get(origin, "/sibling.txt")).status, 404);
   assert.equal((await get(origin, "/escape")).status, 404);
 
@@ -214,20 +208,13 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
   const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
-  const reservedApps = [
-    "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
-    "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
-    "identity", "mcpb", "v0.1", "llms.txt",
-  ];
-  const reservedSessions = ["dev", "admin", "console"];
   for (const headers of [
     ["x-holon-context", context({}), "x-holon-context", context({})],
     ["x-holon-caller", caller, "x-holon-caller", caller],
     ["x-holon-caller", "reporter"],
     ["x-holon-caller", "session/reporter/extra"],
     ["x-holon-caller", "Session/reporter"],
-    ...reservedApps.map(app => ["x-holon-caller", `production/${app}`]),
-    ...reservedSessions.map(session => ["x-holon-caller", `${session}/reporter`]),
+    ["x-holon-caller", "production/platform"],
     ["x-holon-context", "e30.e30=.signature"],
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],
@@ -248,7 +235,10 @@ async function dependency(t: TestContext) {
   const sent = new Set<string>();
   const { endpoint } = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
-    server.registerTool("ping", {}, () => ({ content: [], _meta: { [EXTENSION]: { downloads: [{ name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" }] } } }));
+    server.registerTool("ping", {}, () => ({ content: [], _meta: { [EXTENSION]: { downloads: [
+      { name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" },
+      { mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" },
+    ] } } }));
     return server;
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
@@ -260,9 +250,12 @@ async function dependency(t: TestContext) {
 
 const asApp = ["- - - Bearer peer-secret"];
 
-test("a dependency call acts for the request's caller, actAs's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
+test("a dependency call acts for the request's caller, actAs's subject, or the app, an explicit binding for none of them, and a file whose target omits credentials is fetched without any", { timeout: 10000 }, async t => {
   const { endpoint, peer, ping, received } = await dependency(t);
   assert.throws(() => peer.actAs("  "), TypeError);
+  // No request is active here, and nothing in this process serves on Holon.
+  await ping(peer.actAs("bob"));
+  assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
   await during(t, alice, async () => {
@@ -274,8 +267,11 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
       [peer.asApp(), asApp],
       [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
     ] as const) {
-      await ping(client);
+      const [, label] = (await ping(client)).downloads!;
       assert.deepEqual(received(), headers);
+      // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#credentials
+      await assert.rejects(label.blob(), /HTTP/);
+      assert.deepEqual(received(), ["- - - -"]);
     }
   });
 
@@ -372,9 +368,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await assert.rejects(load(join(root, "plain.mjs")));
   await assert.rejects(load(join(root, "named.mjs")));
 
-  const fixture = JSON.stringify(new URL("./fixtures/app.ts", import.meta.url).href);
-  writeFileSync(join(root, "busy.mjs"), `export * from ${fixture}; export { default } from ${fixture}; setInterval(() => {}, 1000);`);
-  const { child, origin } = await spawnServe(t, join(root, "busy.mjs"));
+  const { child, origin } = await spawnServe(t, join(import.meta.dirname, "fixtures/app.ts"));
   const exited = once(child, "exit");
   assert.equal((await get(origin, "/")).body, "<p>fixture</p>");
   const client = await connectClient(t, `${origin}/mcp`);

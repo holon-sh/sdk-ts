@@ -208,6 +208,7 @@ test("downloads are fetched through handles that check their target, size and di
     tool: () => ({ ...text("Exported."), _meta: { [EXTENSION]: { downloads: [
       target("good.csv", 7, sha256("a,b\n1,2")), target("long.csv", 6), target("forged.csv", 7, sha256("other")),
       { ...target("elsewhere.csv", 7), url: "https://storage.example/d" },
+      { ...target("beside.csv", 7), url: undefined, path: "/beside.csv" },
       { ...target("sizeless.csv", 7), size: "7" },
       { ...target("undigested.csv", 7), digest: { algorithm: "md5", value: "x" } },
     ] }, kept: true } }),
@@ -215,12 +216,18 @@ test("downloads are fetched through handles that check their target, size and di
   const result = await server.app().save({});
   assert.deepEqual([EXTENSION in (result._meta ?? {}), result._meta?.kept], [false, true]);
   const [good, long, forged, elsewhere] = result.downloads ?? [];
-  assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7]]);
+  assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7], ["beside.csv", 7]]);
   const blob = await good.blob();
   assert.deepEqual([await blob.text(), blob.type], ["a,b\n1,2", "text/csv"]);
   await assert.rejects(long.blob());
   await assert.rejects(forged.blob());
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
+
+  // An environment-bound client fetches files with undici's own fetch, not the global one.
+  environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
+  const { files: bound } = createApps({ name: "script", version: "1" }, { files: null });
+  const { downloads } = await bound.callTool({ name: "save", arguments: {} }) as CompleteResult<unknown>;
+  assert.equal(await (await downloads!.at(-1)!.blob()).text(), "a,b\n1,2");
 });
 
 test("a server that asks for consent at discovery gets a file's bytes only after consent, and never with state bound to the call without them", { timeout: 10000 }, async t => {
