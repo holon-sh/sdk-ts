@@ -16,18 +16,17 @@ const INCOMING = `00-${TRACE}-b7ad6b7169203331-01`;
 // The entry of an app whose relay tool calls its peer dependency.
 function relayApp(t: TestContext) {
   const entry = join(temporary(t), "app.mjs");
-  const imports = ["holon-sh/runtime", "@modelcontextprotocol/server"].map(name => JSON.stringify(import.meta.resolve(name)));
+  const imports = ["holon-sh/runtime", "holon-sh/app"].map(name => JSON.stringify(import.meta.resolve(name)));
   writeFileSync(entry, `
     import { createApps } from ${imports[0]};
-    import { createMcpHandler, McpServer } from ${imports[1]};
+    import { App } from ${imports[1]};
     const { peer } = createApps({ name: "relay-app", version: "1.0.0" }, { peer: null });
-    export default createMcpHandler(() => {
-      const server = new McpServer({ name: "relay-app", version: "1.0.0" }, { openTelemetry: true });
-      server.registerTool("relay", {}, async () => {
+    export default new App({
+      name: "relay-app", version: "1.0.0", description: "Relays",
+      setup: server => server.registerTool("relay", {}, async () => {
         await peer.callTool({ name: "echo", arguments: {} });
         return { content: [] };
-      });
-      return server;
+      }),
     });
   `);
   return entry;
