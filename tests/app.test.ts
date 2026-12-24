@@ -94,7 +94,7 @@ const visit = shop.fn.write(recorded);
 
 /** Fail without saying why. */
 const crash = shop.fn.read((): { ok: boolean } => {
-  throw new Error("SELECT key FROM credentials\nforged line", { cause: new Error("no database") });
+  throw new Error("SELECT key FROM credentials\nforged line", { cause: new Error("no database", { cause: { code: "28P01" } }) });
 });
 
 /** Say what the caller's token is. */
@@ -189,7 +189,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
     const [first, ...rest] = String(logged.mock.calls.at(-1)!.arguments[0]).split("\n");
     assert.equal(first, `crash failed (${reference})`);
     assert.ok(rest.every(line => line.startsWith("  ")), rest.join("\n"));
-    assert.match(rest.join("\n"), /SELECT key FROM credentials[^]+app\.test\.ts:\d+[^]+no database/);
+    assert.match(rest.join("\n"), /SELECT key FROM credentials[^]+app\.test\.ts:\d+[^]+no database[^]+28P01/);
     return true;
   });
 

@@ -38,16 +38,17 @@ import { app, fn } from "./app.ts";
 interface Row { flags: Record<string, boolean> }
 /** Say when the app was last restarted. */
 export const restarted = app.fn.read(async (): Promise<{ at: Date | null; by: Pick<Caller, "app">; row: Row }> => ({ at: null, by: { app: "web" }, row: { flags: {} } }));
-/** Rename a row. */
+const timed = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => run(...args);
 const rename = ({ id }: { id: string & { readonly __brand: "RowId" } }): void => {};
-export const renaming = app.fn.write(Object.freeze(rename));
+/** Rename a row. */
+export const renaming = app.fn.write(timed(rename));
 type Handler = (input: { id: string }) => void;
 /** Remove a row. */
 const remove: Handler = () => {};
 const removing = fn.write(remove);
 function wipe(input?: { all: boolean }): void {}
 /** Wipe every row. */
-export const wiping = app.fn.destructive(wipe, { confirm: false }), /** Say hello. */ hello = app.fn.read((): string => "hello");
+export const wiping = app.fn.destructive(wipe, { confirm: false }), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
 `,
     "server.ts": `${imports}
 import "./tools.ts";
@@ -209,7 +210,7 @@ const then = app.fn.read((): void => {});
 ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn.read(${declared});`).join("\n")}
 `,
   });
-  assert.throws(() => derive(join(root, "endless.ts")), /^Error: endless input(\.next)+: nested too deeply$/);
+  assert.throws(() => derive(join(root, "endless.ts")), /endless\.ts:4: endless input: a type in it nests without end; use Json/);
   for (const [file, expected] of [
     ["tools.ts", [
       `${join(root, "tools.ts")}:8: peek is declared read and called each, which is declared write`,

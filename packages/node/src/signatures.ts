@@ -153,7 +153,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const { flags } = type;
       const inside = depth + 1;
       if (isJson(type)) return {};
-      if (depth > DEEPEST) throw new Error(`${where}: nested too deeply`);
+      if (depth > DEEPEST) throw new Error(`${lineOf(reading)}: ${place}: a type in it nests without end; use Json of ${HOME} for free-form JSON`);
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
       if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
       if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
@@ -277,7 +277,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (!description) refuse(name, "needs a doc comment directly above it");
     const signature: Signature = { description: description ?? "" };
 
-    const parameters = callable.getParameters().map((_, index) => checker.getParameterType(callable, index));
+    const parameters = callable.getParameters().flatMap((parameter, index) => {
+      const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(callable, index)];
+      return held !== at && checker.isTupleType(held) ? checker.getTypeArguments(held as Api.TypeReference) : [at];
+    });
     const last = parameters.at(-1);
     if (last && isContext(last)) {
       parameters.pop();

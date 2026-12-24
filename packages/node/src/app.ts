@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getCallSites, isDeepStrictEqual } from "node:util";
+import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
 import type {
   ContentBlock,
@@ -299,7 +299,7 @@ const readable = (message: string): string =>
   message
     .split(/; (?=#[/:])/)
     .filter(part => !/((does|did) not match (additional properties )?schema|A subschema had errors)\.$/.test(part))
-    .map(part => part.replace(/\/([^/]*): False boolean schema\.$/, (_, name: string) => `: Unexpected argument "${decodeURI(name).replaceAll("~1", "/").replaceAll("~0", "~")}"`).replace(/^#(\/|: )/, ""))
+    .map(part => part.replace(/^#[^:]*/, decodeURI).replace(/\/([^/]*): False boolean schema\.$/, (_, name: string) => `: Unexpected argument "${name.replaceAll("~1", "/").replaceAll("~0", "~")}"`).replace(/^#(\/|: )/, ""))
     .join("; ");
 
 const explaining: jsonSchemaValidator = {
@@ -360,9 +360,6 @@ const failure = (message: string): ToolErrorResult => ({ isError: true, content:
 const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
 
-const traced = (error: unknown): string =>
-  error instanceof Error ? [error, error.cause].filter(each => each instanceof Error).map(({ stack }) => stack).join("\ncaused by ") : String(error);
-
 function failed(name: string, error: unknown): ToolErrorResult {
   try {
     if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
@@ -370,7 +367,7 @@ function failed(name: string, error: unknown): ToolErrorResult {
     error = unsent;
   }
   const reference = crypto.randomUUID();
-  console.error(`${name} failed (${reference})\n  ${indented(traced(error))}`);
+  console.error(`${name} failed (${reference})\n  ${indented(inspect(error))}`);
   return failure(`${name} failed. The app's logs have the cause, under ${reference}.`);
 }
 
@@ -464,7 +461,7 @@ export class App implements McpHttpHandler {
    * `idempotent` says that repeating a call changes nothing more.
    *
    * While a function runs, calling a function or another app's tool of a stronger effect is refused, in work that it
-   * started too. A tool without MCP annotations is let through. Work that goes on after the function returned, and a
+   * started in its own thread too. A tool without MCP annotations is let through. Work that goes on after the function returned, and a
    * function that changes data itself or through an ordinary function, are not noticed: only its author can keep that
    * promise.
    *
@@ -530,7 +527,7 @@ export class App implements McpHttpHandler {
       return Object.defineProperty(declared, "name", { value: name });
     };
     this.fn = { read: declare.bind(undefined, "read"), write: declare.bind(undefined, "write"), destructive: declare.bind(undefined, "destructive") } as Fn;
-    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(traced(error))}`), ...serving });
+    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving });
     ({ close: this.close, notify: this.notify, bus: this.bus } = handler);
     this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }
