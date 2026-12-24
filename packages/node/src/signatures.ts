@@ -265,13 +265,78 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (!callable || others.length) return void refuse(name, `${declarator} takes one function of (input: { ... }, ctx: Context), with both types written`);
 
     const declared = callable.declaration?.resolve(project);
-    for (const [{ expression }, callee] of declared ? callsIn(declared) : []) {
-      const called = effectOf(callee);
-      const why = called && refusal({ name, effect }, expression.getText(), called);
-      if (why) refused.add(`${lineOf(expression)}: ${why}`);
-    }
     const argument = call.arguments[0]!;
-    if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass ${declarator} an ordinary function`);
+    const alreadyDeclared = Boolean(effectOf(checker.getTypeAtLocation(argument)));
+    if (alreadyDeclared) refuse(name, `${argument.getText()} is already declared; pass ${declarator} an ordinary function`);
+    const isStableReceiver = (expr: Ast.Node): boolean => {
+      const visited = new Set<Ast.Node>();
+      let node: Ast.Node | undefined = expr;
+      while (node && !visited.has(node)) {
+        visited.add(node);
+        if (ast.isParenthesizedExpression(node) || ast.isAsExpression(node) || ast.isSatisfiesExpression(node) || ast.isNonNullExpression(node)) {
+          node = node.expression;
+        } else if (ast.isVariableDeclaration(node) && Boolean(node.parent.flags & ast.NodeFlags.Const) && node.initializer) {
+          node = node.initializer;
+        } else if (ast.isIdentifier(node)) {
+          const symbol = checker.getSymbolAtLocation(node);
+          node = declarationOf(symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+        } else {
+          return ast.isObjectLiteralExpression(node) || (ast.isCallExpression(node) && node.expression.getText() === "Object.freeze");
+        }
+      }
+      return false;
+    };
+    const implementations = (node: Ast.Node | undefined): Ast.Node[] => {
+      const seen = new Set<Ast.Node>();
+      const bodies: Ast.Node[] = [];
+      const visit = (current: Ast.Node | undefined): void => {
+        while (current && !seen.has(current)) {
+          seen.add(current);
+          if (ast.isParenthesizedExpression(current) || ast.isAsExpression(current) || ast.isSatisfiesExpression(current) || ast.isNonNullExpression(current)) {
+            current = current.expression;
+          } else if (ast.isConditionalExpression(current)) {
+            const cond = checker.getTypeAtLocation(current.condition);
+            if (cond.isBooleanLiteralType()) {
+              current = cond.value ? current.whenTrue : current.whenFalse;
+              continue;
+            }
+            visit(current.whenTrue);
+            visit(current.whenFalse);
+            return;
+          } else if (ast.isVariableDeclaration(current) && Boolean(current.parent.flags & ast.NodeFlags.Const) && current.initializer) {
+            current = current.initializer;
+          } else if (ast.isIdentifier(current)) {
+            const symbol = checker.getSymbolAtLocation(current);
+            const target = declarationOf(symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+            if (!target) return;
+            current = target;
+          } else if (ast.isPropertyAccessExpression(current)) {
+            if (!isStableReceiver(current.expression)) return;
+            const symbol = checker.getSymbolAtLocation(current);
+            const target = declarationOf(symbol);
+            if (!target || !ast.isPropertyAssignment(target)) return;
+            const owner = target.parent.parent;
+            const frozen =
+              (ast.isAsExpression(owner) && owner.type.getText() === "const") ||
+              (ast.isCallExpression(owner) && owner.expression.getText() === "Object.freeze");
+            if (!frozen) return;
+            current = target.initializer;
+          } else {
+            break;
+          }
+        }
+        if (current && ast.isFunctionLike(current) && "body" in current && current.body) bodies.push(current);
+      };
+      visit(node);
+      return bodies;
+    };
+    for (const body of new Set([declared, ...(alreadyDeclared ? [] : implementations(argument))])) {
+      for (const [{ expression }, callee] of body ? callsIn(body) : []) {
+        const called = effectOf(callee);
+        const why = called && refusal({ name, effect }, expression.getText(), called);
+        if (why) refused.add(`${lineOf(expression)}: ${why}`);
+      }
+    }
     const passed = checker.getSymbolAtLocation(argument);
     const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
     const description = [call.parent, named, declared].map(node => docOf(documented(node))).find(Boolean);

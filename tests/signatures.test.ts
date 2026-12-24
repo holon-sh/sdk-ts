@@ -157,7 +157,15 @@ const refusals: [declared: string, ...why: string[]][] = [
 test("derive refuses, by place, everything that it cannot describe", t => {
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
+    "helper.ts": `import { change } from "./tools.ts";
+type Reader = () => void;
+/** Imported typed reader calling write. */
+export const importedSneaky: Reader = () => {
+  change();
+};
+`,
     "tools.ts": `import { app } from "./app.ts";
+import { importedSneaky } from "./helper.ts";
 /** Change a row. */
 export const change = app.fn.write((): void => {});
 /** Change it again. */
@@ -169,6 +177,46 @@ export const peek = app.fn.read((): void => {
 });
 /** Add a row. */
 export const add = app.fn.write((): void => change(), { destructive: false });
+type Reader = () => void;
+const sneaky: Reader = () => {
+  change();
+};
+/** Call write through a type-annotated variable. */
+export const typed = app.fn.read(sneaky);
+/** Call destructive through app.fn shorthand with destructive: false. */
+export const shorthand = app.fn(sneaky, { destructive: false });
+/** Call write through a type assertion. */
+export const cast = app.fn.read((() => {
+  change();
+}) as Reader);
+/** Call write through an imported type-annotated variable. */
+export const imported = app.fn.read(importedSneaky);
+const makeReader = (_setup: void): (() => string) => () => "ready";
+/** Build a read handler after a setup-time write. */
+export const fromFactory = app.fn.read(makeReader(change()));
+let reassigned: Reader = () => {
+  change();
+};
+reassigned = () => {};
+/** Register a mutable handler reassigned before registration. */
+export const replaced = app.fn.read(reassigned);
+const handlers = {
+  run: (() => {
+    change();
+  }) as Reader,
+} as const;
+/** Call write through a readonly property handler. */
+export const propHandler = app.fn.read(handlers.run);
+const flag = Boolean(handlers);
+/** Call write in a conditional handler branch. */
+export const branched = app.fn.read((flag ? () => {
+  change();
+} : () => {}) as Reader);
+const useLegacy = false;
+/** Skip a disabled conditional handler branch. */
+export const disabled = app.fn.read((useLegacy ? () => {
+  change();
+} : () => {}) as Reader);
 `,
     "misplaced.ts": `import { app } from "./app.ts";
 const run = (): void => {};
@@ -215,9 +263,15 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
   assert.throws(() => derive(join(root, "endless.ts")), /endless\.ts:4: endless input: a type in it nests without end; use Json/);
   for (const [file, expected] of [
     ["tools.ts", [
-      `${join(root, "tools.ts")}:8: peek is declared read and called each, which may be destructive`,
-      `${join(root, "tools.ts")}:9: peek is declared read and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:9: peek is declared read and called each, which may be destructive`,
+      `${join(root, "tools.ts")}:10: peek is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:13: add is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:16: typed is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:16: shorthand is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:24: cast is declared read and called change, which may be destructive`,
+      `${join(root, "helper.ts")}:5: imported is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:39: propHandler is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:47: branched is declared read and called change, which may be destructive`,
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
