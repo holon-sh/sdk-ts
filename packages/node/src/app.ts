@@ -378,7 +378,7 @@ function failed(name: string, error: unknown): ToolErrorResult {
 }
 
 function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm): (server: McpServer) => void {
-  const { title, content, idempotent, confirm, page: shown, ...unknown } = options;
+  const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
   const { description, inputSchema, outputSchema, text } = signature;
   if (Boolean(confirm) !== Boolean(signature.confirmed)) throw new TypeError(`${name}: a confirm callback and a Confirmed<T> parameter go together`);
@@ -518,8 +518,8 @@ export class App implements McpHttpHandler {
       if (!tools.length && !setup && !page && !extensions.length) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
       return serve(request);
     };
-    const declare = (read: boolean, run: Run, { destructive, ...options }: Declaration = {}): Run => {
-      const effect: Effect = read ? "read" : destructive === false ? "write" : "destructive";
+    const declare = (read: boolean, run: Run, options: Declaration = {}): Run => {
+      const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       const register = tool(name, effect, run, options, signature, page, confirmed);
       register(first);
