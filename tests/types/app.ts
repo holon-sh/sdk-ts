@@ -29,11 +29,11 @@ app.fn.write(remove);
 // @ts-expect-error
 app.fn.write(count, { confirm: () => "Sure?" });
 // @ts-expect-error
-app.fn.destructive(count, { idempotent: true });
+app.fn.read(count, { destructive: false });
 // @ts-expect-error
-app.fn.destructive(remove, { confirm: ({ id }) => `Remove ${id}?` });
+app.fn(remove, { confirm: ({ id }) => `Remove ${id}?` });
 // @ts-expect-error
-app.fn.destructive(remove, { confirm: ({ id }) => ask(`Remove ${id}?`, 123) });
+app.fn.write(remove, { confirm: ({ id }) => ask(`Remove ${id}?`, 123) });
 // @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
@@ -43,9 +43,12 @@ export const forged: Confirmed<Order> = { ...({} as Context), value: order };
 const greeting = app.fn.read(greet);
 const counting = app.fn.write(count, { idempotent: true });
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
-const removing = app.fn.destructive(remove, { confirm: ({ id }, { principal }) => ask(`Remove ${id} of ${principal?.subject}?`, order) });
+const removing = app.fn(remove, { confirm: ({ id }, { principal }) => ask(`Remove ${id} of ${principal?.subject}?`, order) });
 const purging = app.fn.write(purge, { confirm: () => "Purge everything?" });
-export const wiping: () => { n: number } = app.fn.destructive(count, { confirm: false });
+export const wiping: (() => { n: number }) & { "~holon.fn": { effect: "destructive" } } = app.fn(count);
+export const adding: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: false });
+// @ts-expect-error
+export const destroying: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
 // @ts-expect-error
 removing({ id: "1" });
 export const fromManifest = new App();

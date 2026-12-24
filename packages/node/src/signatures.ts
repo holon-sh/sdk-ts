@@ -258,19 +258,20 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   };
 
   function signatureOf(name: string, effect: Effect, call: Ast.CallExpression): Signature | undefined {
+    const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
     const run = brandOf(checker.getTypeAtLocation(call), "run");
     const [callable, ...others] = run && !run.isUnionType() ? checker.getSignaturesOfType(run, SignatureKind.Call) : [];
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
-    if (!callable || others.length) return void refuse(name, `app.fn.${effect} takes one function of (input: { ... }, ctx: Context), with both types written`);
+    if (!callable || others.length) return void refuse(name, `${declarator} takes one function of (input: { ... }, ctx: Context), with both types written`);
 
     const declared = callable.declaration?.resolve(project);
     for (const [{ expression }, callee] of declared ? callsIn(declared) : []) {
       const called = effectOf(callee);
-      const why = called && refusal({ name, effect }, `${expression.getText()}, which is declared ${called}`, called);
+      const why = called && refusal({ name, effect }, expression.getText(), called);
       if (why) refused.add(`${lineOf(expression)}: ${why}`);
     }
     const argument = call.arguments[0]!;
-    if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass app.fn.${effect} an ordinary function`);
+    if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass ${declarator} an ordinary function`);
     const passed = checker.getSymbolAtLocation(argument);
     const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
     const description = [call.parent, named, declared].map(node => docOf(documented(node))).find(Boolean);
@@ -307,11 +308,11 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   }
 
   const { strict = true, strictNullChecks = strict } = program.getCompilerOptions();
-  const declaring = EFFECTS.map(effect => checker.getTypeOfPropertyOfType(fn, effect));
+  const [reads, writes] = ["read", "write"].map(declarator => checker.getTypeOfPropertyOfType(fn, declarator));
   const found: Record<string, Signature> = {};
   for (const [call, callee] of callsIn(source)) {
-    const effect = EFFECTS[declaring.indexOf(callee)];
-    if (!effect) continue;
+    if (![reads, writes, fn].includes(callee)) continue;
+    const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     reading = call;
     const { parent: held } = call;
