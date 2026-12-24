@@ -580,7 +580,7 @@ export class App implements McpHttpHandler {
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
   constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
-    const needsDefaults = [name, version, description, title, websiteUrl].some(value => value === undefined);
+    const needsDefaults = [name, version, description, title, websiteUrl].some(value => value == null);
     const written = !needsDefaults
       ? undefined
       : (() => {
