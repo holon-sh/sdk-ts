@@ -6,6 +6,9 @@ import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./app.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
+import { readServerDefaults, type ServerDefaults } from "./manifest.js";
+
+export type { ServerDefaults } from "./manifest.js";
 
 /** The app's functions cannot be read from their types, because the app has no TypeScript 7.1 or later. */
 export class MissingTypeScript extends Error {
@@ -16,6 +19,7 @@ export class MissingTypeScript extends Error {
 export interface DerivedBundle {
   version: 1;
   files: Record<string, Signatures>;
+  servers?: Record<string, ServerDefaults>;
 }
 
 interface TypeScript {
@@ -374,14 +378,19 @@ export function derive(file: string): Signatures {
 /** Reads every file of the project at `root` that calls `new App(...)`, as `.holon/signatures.json` holds them. */
 export function deriveAll(root: string): DerivedBundle {
   const files: Record<string, Signatures> = {};
+  const servers: Record<string, ServerDefaults> = {};
   const config = resolve(root, "tsconfig.json");
   for (const { program, read } of projects(config, config)) {
     for (const name of program.getSourceFileNames()) {
       const path = relative(dirname(config), name).split(sep).join("/");
       const source = files[path] || path.startsWith("../") || path.includes("node_modules/") ? undefined : program.getSourceFile(name);
       const found = source && read(source);
-      if (found) files[path] = found;
+      if (found) {
+        files[path] = found;
+        const server = readServerDefaults(resolve(dirname(config), name));
+        if (server) servers[path] = server;
+      }
     }
   }
-  return { version: 1, files };
+  return { version: 1, files, ...(Object.keys(servers).length && { servers }) };
 }

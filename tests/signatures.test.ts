@@ -253,3 +253,20 @@ export default new App({ ${about}, page: new URL("./dist/", import.meta.url), fu
 test("derive says when the app has no TypeScript to read types with", t => {
   assert.throws(() => derive(join(temporary(t), "server.ts")), MissingTypeScript);
 });
+
+test("deriveAll captures server.json defaults beside each app module or above src/", t => {
+  const manifest = { name: "com.example/orders", version: "1.0.0", description: "Orders", title: "Orders App", websiteUrl: "https://orders.example" };
+  const root = project(t, {
+    "server.json": manifest,
+    "src/server.ts": `${imports}
+/** Ping. */
+const ping = fn.read((): string => "pong");
+export default new App({ functions: { ping } });
+`,
+  });
+  assert.deepEqual(deriveAll(root), {
+    version: 1,
+    files: { "src/server.ts": { ping: { description: "Ping.", text: true } } },
+    servers: { "src/server.ts": manifest },
+  });
+});

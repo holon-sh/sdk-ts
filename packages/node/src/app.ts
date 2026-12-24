@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
@@ -21,6 +21,7 @@ import type {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
 import { checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { extractServerDefaults, readServerDefaults, type ServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
 import { derive, type DerivedBundle } from "./signatures.js";
 
@@ -251,40 +252,13 @@ function callerFile(): string | undefined {
   return frame.scriptName.startsWith("file:") ? fileURLToPath(frame.scriptName) : frame.scriptName;
 }
 
-interface ServerDefaults {
-  name?: string;
-  version?: string;
-  description?: string;
-  title?: string;
-  websiteUrl?: string;
-}
-
-function readServerDefaults(file: string | undefined): ServerDefaults {
-  if (!file || !isAbsolute(file)) return {};
-  const dir = dirname(file);
-  const candidates = [join(dir, "server.json"), ...(basename(dir) === "src" ? [join(dirname(dir), "server.json")] : [])];
-  for (const candidate of candidates) {
-    let raw: string;
-    try {
-      raw = readFileSync(candidate, "utf8");
-    } catch {
-      continue;
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new TypeError(`${candidate} must contain a JSON object`);
-    }
-    const data = parsed as Record<string, unknown>;
-    const text = (key: string) => (Object.hasOwn(data, key) && typeof data[key] === "string" ? data[key] : undefined);
-    return {
-      name: text("name"),
-      version: text("version"),
-      description: text("description"),
-      title: text("title"),
-      websiteUrl: text("websiteUrl"),
-    };
+function serverDefaultsOf(file: string | undefined): ServerDefaults {
+  if (file) {
+    const bundled = Reflect.get(globalThis, Symbol.for("holon.signatures")) as DerivedBundle | undefined;
+    const key = relative(process.cwd(), file).split(sep).join("/");
+    if (bundled?.servers && Object.hasOwn(bundled.servers, key)) return extractServerDefaults(bundled.servers[key]) ?? {};
   }
-  return {};
+  return readServerDefaults(file) ?? {};
 }
 
 const derived = new Map<string, Signatures>();
@@ -520,7 +494,7 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
     const hasFunctions = Object.keys(functions).length > 0;
     const needsDefaults = name === undefined || version === undefined || description === undefined || title === undefined || websiteUrl === undefined;
     const caller = hasFunctions || needsDefaults ? callerFile() : undefined;
-    const defaults = needsDefaults ? readServerDefaults(caller) : {};
+    const defaults = needsDefaults ? serverDefaultsOf(caller) : {};
     const appName = name ?? defaults.name;
     const appVersion = version ?? defaults.version;
     const appDescription = description ?? defaults.description;

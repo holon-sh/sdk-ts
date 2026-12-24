@@ -747,23 +747,53 @@ await server.namespace.default.createServer().close();`;
 
 test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
   const script = `
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { SourceTextModule, SyntheticModule } from "node:vm";
 import { pathToFileURL } from "node:url";
 import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
 const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
-globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": { ping: { description: "Ping.", outputSchema }, drop: { description: "Drop.", confirmed: true } } } };
+globalThis[Symbol.for("holon.signatures")] = {
+  version: 1,
+  files: {
+    "server.ts": { ping: { description: "Ping.", outputSchema }, drop: { description: "Drop.", confirmed: true } },
+    "manifest.ts": { ping: { description: "Ping.", outputSchema } },
+  },
+  servers: {
+    "manifest.ts": { name: "com.example/manifest", version: "2.0.0", description: "From manifest", title: "Manifest", websiteUrl: "https://manifest.example" },
+  },
+};
 const server = new SourceTextModule(\`
   import { App, fn } from "holon-sh/app";
   export default new App({ name: "a", version: "1", description: "a", functions: { ping: fn.read(() => ({ ok: true })), drop: fn.destructive(() => {}, { confirm: () => "Drop?" }) } });
 \`, { identifier: pathToFileURL("server.ts").href });
-await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
+const fromManifest = new SourceTextModule(\`
+  import { App, fn } from "holon-sh/app";
+  export const plain = new App({ functions: { ping: fn.read(() => ({ ok: true })) } });
+  export const overridden = new App({ name: "com.example/override", functions: {} });
+\`, { identifier: pathToFileURL("manifest.ts").href });
+const link = () => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); });
+await server.link(link);
+await fromManifest.link(link);
+const savedCrypto = globalThis.crypto;
 delete globalThis.crypto;
 delete globalThis.structuredClone;
 for (const name in fs) if (typeof fs[name] === "function") Object.defineProperty(fs, name, { value: () => { throw new Error("no files"); } });
 syncBuiltinESMExports();
 await server.evaluate();
-await server.namespace.default.createServer().close();`;
+await server.namespace.default.createServer().close();
+await fromManifest.evaluate();
+await fromManifest.namespace.plain.createServer().close();
+await fromManifest.namespace.overridden.createServer().close();
+globalThis.crypto = savedCrypto;
+const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+const infoOf = async instance => {
+  const payload = await (await instance.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) }))).text();
+  return JSON.parse((/^data: (.+)$/m.exec(payload)?.[1] ?? payload)).result.serverInfo;
+};
+assert.deepEqual(await infoOf(fromManifest.namespace.plain), { name: "com.example/manifest", version: "2.0.0", description: "From manifest", title: "Manifest", websiteUrl: "https://manifest.example" });
+assert.deepEqual(await infoOf(fromManifest.namespace.overridden), { name: "com.example/override", version: "2.0.0", description: "From manifest", title: "Manifest", websiteUrl: "https://manifest.example" });`;
   execFileSync(process.execPath, ["--enable-source-maps", "--disallow-code-generation-from-strings", "--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", script], { cwd: temporary(t) });
 });
