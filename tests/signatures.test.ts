@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -329,4 +330,115 @@ test("a file that is evaluated again declares what it says then", async t => {
 
 test("derive says when the app has no TypeScript to read types with", t => {
   assert.throws(() => derive(join(temporary(t), "server.ts")), MissingTypeScript);
+});
+
+test("compiled JavaScript apps load frozen signatures with and without TypeScript sources or source maps", async t => {
+  const tsc = join(import.meta.dirname, "../node_modules/.bin/tsc");
+  const buildCompilerOptions = {
+    target: "es2024",
+    lib: ["es2024"],
+    module: "nodenext",
+    types: ["node"],
+    strict: true,
+    rewriteRelativeImportExtensions: true,
+    rootDir: "src",
+    outDir: "dist",
+  };
+  const root = project(t, {
+    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
+    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = ${made};\n`,
+    "src/tools/echo.ts": `import { app } from "../app.ts";
+/** Echo text. */
+export const echo = app.fn.read(({ text }: { text: string }): string => text);
+/** Shout text. */
+export const shout = app.fn.read(({ text }: { text: string }): string => text.toUpperCase());
+`,
+    "src/server.ts": `import "./tools/echo.ts";
+import { app } from "./app.ts";
+/** Say hello. */
+export const hello = app.fn.read((): string => "hello");
+export default app;
+`,
+  });
+  const bundle = deriveAll(root);
+  mkdirSync(join(root, ".holon"));
+  writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
+  execFileSync(tsc, ["-p", join(root, "tsconfig.json")]);
+
+  // 1. Compiled dist/server.js without source maps, with src/ still present
+  const { default: withSource } = await load(join(root, "dist/server.js"));
+  const client1 = await testApp(withSource);
+  t.after(() => client1.close());
+  assert.deepEqual((await client1.listTools()).tools.map(({ name, description }) => [name, description]), [
+    ["echo", "Echo text."],
+    ["shout", "Shout text."],
+    ["hello", "Say hello."],
+  ]);
+
+  // 2. Compiled dist/server.js in a production copy with src/, tsconfig.json, and typescript removed
+  const prod = temporary(t);
+  mkdirSync(join(prod, "node_modules"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, "../packages/node"), join(prod, "node_modules/holon-sh"));
+  symlinkSync(join(import.meta.dirname, "../node_modules/@modelcontextprotocol"), join(prod, "node_modules/@modelcontextprotocol"));
+  cpSync(join(root, "package.json"), join(prod, "package.json"));
+  cpSync(join(root, "dist"), join(prod, "dist"), { recursive: true });
+  cpSync(join(root, ".holon"), join(prod, ".holon"), { recursive: true });
+  const { default: prodApp } = await load(join(prod, "dist/server.js"));
+  const client2 = await testApp(prodApp);
+  t.after(() => client2.close());
+  assert.deepEqual((await client2.listTools()).tools.map(({ name }) => name), ["echo", "shout", "hello"]);
+
+  // 3. Stale hash when src/ is edited falls back to live derive of the .ts source
+  const staleRoot = project(t, {
+    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
+    "src/server.ts": `import { App } from "holon-sh/app";
+const app = ${made};
+/** Original. */
+export const ping = app.fn.read((): string => "pong");
+export default app;
+`,
+  });
+  mkdirSync(join(staleRoot, ".holon"));
+  writeFileSync(join(staleRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(staleRoot)));
+  execFileSync(tsc, ["-p", join(staleRoot, "tsconfig.json")]);
+  writeFileSync(join(staleRoot, "src/server.ts"), readFileSync(join(staleRoot, "src/server.ts"), "utf8").replace("Original.", "Refreshed."));
+  const { default: refreshed } = await load(join(staleRoot, "dist/server.js"));
+  const client3 = await testApp(refreshed);
+  t.after(() => client3.close());
+  assert.equal((await client3.listTools()).tools[0]!.description, "Refreshed.");
+
+  // 4. Custom outDir and rootDir resolved via source map (both with and without --enable-source-maps) after sources are removed
+  const mappedRoot = project(t, {
+    "tsconfig.json": {
+      compilerOptions: { ...buildCompilerOptions, rootDir: "lib", outDir: "build/out", sourceMap: true },
+      include: ["lib/**/*.ts"],
+    },
+    "lib/server.ts": `import { App } from "holon-sh/app";
+const app = ${made};
+/** Ping via map. */
+export const ping = app.fn.read((): string => "pong");
+/** Pong via map. */
+export const pong = app.fn.read((): string => "ping");
+export default app;
+`,
+  });
+  mkdirSync(join(mappedRoot, ".holon"));
+  writeFileSync(join(mappedRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(mappedRoot)));
+  execFileSync(tsc, ["-p", join(mappedRoot, "tsconfig.json")]);
+  rmSync(join(mappedRoot, "lib"), { recursive: true, force: true });
+  rmSync(join(mappedRoot, "tsconfig.json"));
+  const { default: mappedApp } = await load(join(mappedRoot, "build/out/server.js"));
+  const client4 = await testApp(mappedApp);
+  t.after(() => client4.close());
+  assert.deepEqual((await client4.listTools()).tools.map(({ name }) => name), ["ping", "pong"]);
+  execFileSync(process.execPath, [
+    "--enable-source-maps",
+    "--input-type=module",
+    "-e",
+    `import assert from "node:assert/strict";
+import { load } from ${JSON.stringify(import.meta.resolve("holon-sh/serve"))};
+const { default: app } = await load(${JSON.stringify(join(mappedRoot, "build/out/server.js"))});
+const server = app.createServer();
+await server.close();`,
+  ]);
 });
