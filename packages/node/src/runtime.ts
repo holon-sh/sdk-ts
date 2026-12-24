@@ -5,10 +5,10 @@ import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { RESERVED, ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, Returns, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, Returned, Returns, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -33,6 +33,8 @@ export interface Contract {
   readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
   /** The tools' MCP annotations, by tool name. */
   readonly annotations?: Readonly<Record<string, ToolAnnotations>>;
+  /** What the server's functions return, by tool name, for those that return no object. */
+  readonly returns?: Readonly<Record<string, Returns>>;
   readonly resources?: ReadonlyArray<Listed>;
   readonly events?: ReadonlyArray<Listed>;
 }
@@ -223,7 +225,12 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
   for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
     const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => callTool({ name: toolName, arguments: input }, options).then(result => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
-      return definition.outputSchema ? result.structuredContent : result;
+      switch (contract?.returns?.[toolName]) {
+        case "text": return result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
+        case "void": return undefined;
+        case "value": return (result.structuredContent as { result: unknown }).result;
+        default: return definition.outputSchema ? result.structuredContent : result;
+      }
     });
     tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
