@@ -713,6 +713,9 @@ test("an app reads omitted metadata from server.json beside its module or above 
   writeFileSync(join(broken, "server.json"), "[]");
   writeFileSync(join(broken, "server.mjs"), `import { App } from ${appModule}; export default new App({ functions: {} });`);
   await assert.rejects(import(pathToFileURL(join(broken, "server.mjs")).href), { name: "TypeError", message: /must contain a JSON object/ });
+  writeFileSync(join(broken, "explicit.mjs"), `import { App } from ${appModule}; export default new App(${JSON.stringify({ ...manifest, functions: {} })});`);
+  const explicitMod = await import(pathToFileURL(join(broken, "explicit.mjs")).href) as { default: App };
+  assert.deepEqual(await infoOf(explicitMod.default), manifest);
 
   assert.throws(() => new App({ functions: {} }), { name: "TypeError", message: /App requires name, version, description/ });
   assert.throws(() => new App({ ...about, version: "  ", functions: {} }), { name: "TypeError", message: /App requires version/ });

@@ -269,4 +269,10 @@ export default new App({ functions: { ping } });
     files: { "src/server.ts": { ping: { description: "Ping.", text: true } } },
     servers: { "src/server.ts": manifest },
   });
+
+  writeFileSync(join(root, "server.json"), "[]");
+  assert.deepEqual(deriveAll(root), {
+    version: 1,
+    files: { "src/server.ts": { ping: { description: "Ping.", text: true } } },
+  });
 });

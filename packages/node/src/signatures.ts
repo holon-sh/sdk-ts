@@ -387,8 +387,10 @@ export function deriveAll(root: string): DerivedBundle {
       const found = source && read(source);
       if (found) {
         files[path] = found;
-        const server = readServerDefaults(resolve(dirname(config), name));
-        if (server) servers[path] = server;
+        try {
+          const server = readServerDefaults(resolve(dirname(config), name));
+          if (server) servers[path] = server;
+        } catch {}
       }
     }
   }
