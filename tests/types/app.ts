@@ -1,4 +1,4 @@
-import { App, ask, fn, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
+import { App, ask, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
 import { testApp } from "holon-sh/testing";
 
 interface Order {
@@ -12,60 +12,57 @@ const count = (): { n: number } => ({ n: 1 });
 const mine = (_: { limit?: number & Integer & Maximum<50> } = {}, _ctx: Context): { orders: Order[] } => ({ orders: [] });
 const remove = ({ id }: { id: string }, { value }: Confirmed<Order>): { ok: true; removed: string } => ({ ok: true, removed: value.id || id });
 const purge = (_ctx: Confirmed): void => {};
-const about = { name: "com.example/orders", version: "0.1.0", description: "Customer orders" };
+const app = new App({ name: "com.example/orders", version: "0.1.0", description: "Customer orders" });
 
 declare const order: Order;
 
 // @ts-expect-error
-fn.read(remove);
+app.fn.read(remove);
 // @ts-expect-error
-fn.read(count, { confirm: () => "Sure?" });
+app.fn.read(count, { confirm: () => "Sure?" });
 // @ts-expect-error
-fn.read(count, { idempotent: true });
+app.fn.read(count, { idempotent: true });
 // @ts-expect-error
-fn.read(greet, { content: (text: string) => text });
+app.fn.read(greet, { content: (text: string) => text });
 // @ts-expect-error
-fn.write(remove);
+app.fn.write(remove);
 // @ts-expect-error
-fn.write(count, { confirm: () => "Sure?" });
+app.fn.write(count, { confirm: () => "Sure?" });
 // @ts-expect-error
-fn.destructive(count, { idempotent: true });
+app.fn.destructive(count, { idempotent: true });
 // @ts-expect-error
-fn.destructive(remove, { confirm: ({ id }) => `Remove ${id}?` });
+app.fn.destructive(remove, { confirm: ({ id }) => `Remove ${id}?` });
 // @ts-expect-error
-fn.destructive(remove, { confirm: ({ id }) => ask(`Remove ${id}?`, 123) });
+app.fn.destructive(remove, { confirm: ({ id }) => ask(`Remove ${id}?`, 123) });
 // @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
 // @ts-expect-error
 export const forged: Confirmed<Order> = { ...({} as Context), value: order };
 
-const functions = {
-  greet: fn.read(greet),
-  count: fn.write(count, { idempotent: true }),
-  mine: fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" }),
-  remove: fn.destructive(remove, { confirm: ({ id }, { principal }) => ask(`Remove ${id} of ${principal?.subject}?`, order) }),
-  purge: fn.write(purge, { confirm: () => "Purge everything?" }),
-  wipe: fn.destructive(count, { confirm: false }),
-};
+const greeting = app.fn.read(greet);
+const counting = app.fn.write(count, { idempotent: true });
+const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
+const removing = app.fn.destructive(remove, { confirm: ({ id }, { principal }) => ask(`Remove ${id} of ${principal?.subject}?`, order) });
+const purging = app.fn.write(purge, { confirm: () => "Purge everything?" });
+export const wiping: () => { n: number } = app.fn.destructive(count, { confirm: false });
 // @ts-expect-error
-export const bare = new App({ ...about, functions: { ...functions, plain: greet } });
-export const fromManifest = new App({ functions });
-export const partialManifest = new App({ name: "com.example/orders", functions });
+removing({ id: "1" });
+export const fromManifest = new App();
 // @ts-expect-error
-export const badName = new App({ name: 123, functions });
-// @ts-expect-error
-export const badDescription = new App({ description: 123, functions });
+export const badName = new App({ name: 123 });
 
-const { functions: called } = await testApp(new App({ ...about, functions }));
-await called.greet({ name: "Ada", email: "ada@example.com" });
+const client = await testApp(app);
 // @ts-expect-error
-await called.greet();
+await client.call(greet, { name: "Ada" });
+await client.call(greeting, { name: "Ada", email: "ada@example.com" });
 // @ts-expect-error
-await called.greet({});
-await called.count();
-await called.mine({ limit: 5 });
-export const { orders }: { orders: { id: string; placedAt: string; totalCents: number }[] } = await called.mine();
-export const { ok }: { ok: true } = await called.remove({ id: "1" }, { confirm: "Remove 1?" });
-export const nothing: void = await called.purge({}, { confirm: "Purge everything?" });
+await client.call(greeting);
+// @ts-expect-error
+await client.call(greeting, {});
+await client.call(counting);
+await client.call(mining, { limit: 5 });
+export const { orders }: { orders: { id: string; placedAt: string; totalCents: number }[] } = await client.call(mining);
+export const { ok }: { ok: true } = await client.call(removing, { id: "1" }, { confirm: "Remove 1?" });
+export const nothing: void = await client.call(purging, {}, { confirm: "Purge everything?" });
 export const json: Json = [1, "x", null, { a: true }] as Sent<Json>;

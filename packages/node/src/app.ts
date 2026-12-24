@@ -21,9 +21,9 @@ import type {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
 import { checkCall, refuse, runAs, type Effect } from "./holder.js";
-import { extractServerDefaults, readServerDefaults, type ServerDefaults } from "./manifest.js";
+import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { derive, type DerivedBundle } from "./signatures.js";
+import { derive, hashOf, type DerivedBundle } from "./signatures.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -118,8 +118,10 @@ export function relay(error: unknown): never {
   throw new ToolError(error.text, { data, cause: error });
 }
 
-/** A function declared with `fn.read`, `fn.write`, or `fn.destructive`. */
+/** A function declared with `app.fn.read`, `app.fn.write`, or `app.fn.destructive`. */
 export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect, Run = unknown> {
+  /** The name of its tool. */
+  readonly name: string;
   readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly run: Run };
 }
 
@@ -127,7 +129,7 @@ type AppFunction = (() => unknown) | ((input: never, ctx: Confirmed<never>) => u
 
 type ConfirmedPayload<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [...unknown[], Confirmed<infer T>] ? [T] : false) : false;
 
-type Unconfirmed<F> = ConfirmedPayload<F> extends false ? unknown : "a function of (input, ctx: Context); one that takes Confirmed<T> needs fn.write or fn.destructive with a confirm option";
+type Unconfirmed<F> = ConfirmedPayload<F> extends false ? unknown : "a function of (input: { ... }, ctx: Context), with both types written; one that takes Confirmed<T> needs app.fn.write or app.fn.destructive with a confirm option";
 
 type FunctionInput<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [] | [Context] ? undefined : P[0]) : never;
 
@@ -176,16 +178,11 @@ export interface Signature {
   confirmed?: boolean;
 }
 
-/** The signatures of one file's functions, by name. */
+/** The signatures of one file's functions, by name, in the order it declares them. */
 export type Signatures = Readonly<Record<string, Signature>>;
 
-type Functions = Readonly<Record<string, HolonFn>>;
-
-/** An app's identity, its functions, the options of its MCP server, and what else that server offers. */
-export interface AppConfig<F extends Functions = Functions> extends Omit<Implementation, "name" | "version" | "description">, McpServerOptions {
-  name?: string;
-  version?: string;
-  description?: string;
+/** An app's identity, the options of its MCP server, and what that server offers besides functions. */
+export interface AppConfig extends Partial<Implementation>, McpServerOptions {
   /** The app's page: the directory of its files or its one HTML file, as a file URL, or a `Page` of `createPage`. */
   page?: Page | URL;
   /**
@@ -197,82 +194,57 @@ export interface AppConfig<F extends Functions = Functions> extends Omit<Impleme
   setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
   /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. */
   handler?: CreateMcpHandlerOptions;
-  functions: F;
 }
 
+type Run = (...args: unknown[]) => unknown;
+
 interface Declaration extends WriteOptions<() => unknown> {
-  name: string;
-  effect: Effect;
-  run: (...args: unknown[]) => unknown;
   confirm?: false | ((...args: unknown[]) => Awaitable<string | Prompt<unknown>>);
 }
 
-const declarations = new WeakMap<object, Declaration>();
-
-function declare(effect: Effect, run: Declaration["run"], options: Omit<Declaration, "name" | "effect" | "run"> = {}): Declaration["run"] {
-  const already = declarations.get(run);
-  if (already) throw new TypeError(`${already.name} is already declared with fn.${already.effect}`);
-  const guarded = (...args: unknown[]): unknown => {
-    checkCall(`${declaration.name}, which is declared ${effect}`, effect);
-    return runAs(declaration.name, effect, () => run(...args));
-  };
-  const declaration: Declaration = { ...options, name: run.name || "a function", effect, run: guarded };
-  const declared = options.confirm ? () => refuse(`${declaration.name} asks its caller first, so it runs only as a tool call`) : guarded;
-  declarations.set(declared, declaration);
-  return declared;
+interface Place {
+  file: string;
+  line?: string;
 }
 
-/**
- * Declares an app's functions: `fn.read` one that changes nothing, `fn.write` one that changes something, and
- * `fn.destructive` one that can destroy something. Callers see which as MCP's `readOnlyHint` and `destructiveHint`, where
- * a write counts as only adding. The doc comment above a function is its description, its written types are its schemas,
- * and one that takes `Confirmed<T>` needs `confirm`, which returns the question to ask first.
- *
- * `content` replaces the JSON text that a caller reads beside the result, `page` shows the app's page with it, and
- * `idempotent` says that repeating a call changes nothing more.
- *
- * While a function runs, calling a function or another app's tool of a stronger effect is refused, in work that it
- * started too: a queue's worker that a function starts runs every job as that function, so start one with the app. A
- * tool without MCP annotations is let through, and a function that changes data itself, or through an ordinary function,
- * is not noticed: only its author can keep that promise.
- *
- * `confirm` and `content` run as read functions. `confirm` may run again once the caller accepts, and the function
- * receives the latest value, so name in the question whatever must not change in between. A function with `confirm` runs
- * only as a tool call; code it shares goes in an ordinary function.
- */
-export const fn: Fn = {
-  read: declare.bind(undefined, "read"),
-  write: declare.bind(undefined, "write"),
-  destructive: declare.bind(undefined, "destructive"),
-} as Fn;
-
-function callerFile(): string | undefined {
-  const frame = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url);
-  if (!frame) return undefined;
-  return frame.scriptName.startsWith("file:") ? fileURLToPath(frame.scriptName) : frame.scriptName;
+function calledFrom(): Place {
+  const site = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url);
+  const { scriptName = "", lineNumber, columnNumber } = site ?? {};
+  return { file: scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName, line: columnNumber ? `${lineNumber}:${columnNumber}` : undefined };
 }
 
-function serverDefaultsOf(file: string | undefined): ServerDefaults {
-  if (file) {
-    const bundled = Reflect.get(globalThis, Symbol.for("holon.signatures")) as DerivedBundle | undefined;
-    const key = relative(process.cwd(), file).split(sep).join("/");
-    if (bundled?.servers && Object.hasOwn(bundled.servers, key)) return extractServerDefaults(bundled.servers[key]) ?? {};
-  }
-  return readServerDefaults(file) ?? {};
-}
+const keyOf = (root: string, file: string): string => relative(root, file).split(sep).join("/");
+const givenBundle = (): DerivedBundle | undefined => Reflect.get(globalThis, Symbol.for("holon.signatures"));
 
-const derived = new Map<string, Signatures>();
+const frozen = new Map<string, { text: string; signatures: Signatures }>();
 
 function signaturesOf(file: string): Signatures {
-  const within = (bundle: DerivedBundle | undefined, root: string) => bundle?.files[relative(root, file).split(sep).join("/")];
-  const given = within(Reflect.get(globalThis, Symbol.for("holon.signatures")), process.cwd());
-  if (given) return given;
+  const given = givenBundle();
+  if (given) return given.files[keyOf(process.cwd(), file)] ?? {};
+  const text = readFileSync(file, "utf8");
+  const held = frozen.get(file);
+  if (held?.text === text) return held.signatures;
   let root = dirname(file);
-  while (!existsSync(join(root, "package.json")) && dirname(root) !== root) root = dirname(root);
+  while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
   const built = join(root, ".holon", "signatures.json");
-  const found = derived.get(file) ?? within(existsSync(built) ? JSON.parse(readFileSync(built, "utf8")) : undefined, root) ?? derive(file);
-  derived.set(file, found);
-  return found;
+  const bundle: DerivedBundle | undefined = existsSync(built) ? JSON.parse(readFileSync(built, "utf8")) : undefined;
+  if (bundle?.hashes[keyOf(root, file)] !== hashOf(text)) return derive(file);
+  const signatures = bundle.files[keyOf(root, file)]!;
+  frozen.set(file, { text, signatures });
+  return signatures;
+}
+
+const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
+
+function signatureHere(): [name: string, signature: Signature] {
+  const { file, line } = calledFrom();
+  const signatures = signaturesOf(file);
+  const places = placesOf.get(signatures) ?? [];
+  placesOf.set(signatures, places);
+  const nth = line && places.includes(line) ? places.indexOf(line) : places.push(line) - 1;
+  const read = Object.entries(signatures)[nth];
+  if (!read) throw new TypeError(`${file} declares a function that was not read from its types; write each as export const name = app.fn.read(...), at the top level of a file that the app's own tsconfig.json includes`);
+  return read;
 }
 
 const sorted = (_: string, value: unknown): unknown =>
@@ -402,16 +374,13 @@ function failed(name: string, error: unknown): ToolErrorResult {
   return failure(`${name} failed. The app's logs have the cause, under ${reference}.`);
 }
 
-function tool(name: string, declaration: Declaration | undefined, signature: Signature | undefined, page: Page | undefined, confirmed: Confirm): (server: McpServer) => void {
-  if (!declaration) throw new TypeError(`${name} must be declared with fn.read, fn.write, or fn.destructive`);
-  if (!signature) throw new TypeError(`${name} is not in the signatures read for this file; read them again`);
-  declaration.name = name;
-  const { name: _, effect, run, title, content, idempotent, confirm, page: shown, ...unknown } = declaration;
-  for (const option in unknown) throw new TypeError(`${name}: fn.${effect} has no option ${option}`);
+function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm): (server: McpServer) => void {
+  const { title, content, idempotent, confirm, page: shown, ...unknown } = options;
+  for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect} has no option ${option}`);
   const { description, inputSchema, outputSchema, text } = signature;
   if (Boolean(confirm) !== Boolean(signature.confirmed)) throw new TypeError(`${name}: a confirm callback and a Confirmed<T> parameter go together`);
   if (effect === "destructive" && confirm === undefined) throw new TypeError(`${name} is destructive: give it a confirm callback, or confirm: false`);
-  if (shown && !page) throw new TypeError(`${name} uses page, but no page was configured`);
+  if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
 
   const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
     try {
@@ -480,8 +449,30 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
  * An app: an MCP server made of typed functions. Default-export it from the app's module for `holon-serve` and Holon to run,
  * or pass it to `testApp`. What runs in it gets `authInfo` without the token.
  */
-export class App<const F extends Functions = Functions> implements McpHttpHandler {
-  readonly functions: F;
+export class App implements McpHttpHandler {
+  /**
+   * Declares the app's functions: `read` one that changes nothing, `write` one that changes something, and `destructive`
+   * one that can destroy something. Each is a `const` at the top level of its file, and its tool has the name of that
+   * `const`. Callers see its effect as MCP's `readOnlyHint` and `destructiveHint`, where a write counts as only adding. The
+   * doc comment above a function is its description, its written types are its schemas, and one that takes `Confirmed<T>`
+   * needs `confirm`, which returns the question to ask first.
+   *
+   * To declare functions in several files, make the app in a file of its own that each of them imports, and import them all
+   * where the app is default-exported: a file that is not imported offers nothing.
+   *
+   * `content` replaces the JSON text that a caller reads beside the result, `page` shows the app's page with it, and
+   * `idempotent` says that repeating a call changes nothing more.
+   *
+   * While a function runs, calling a function or another app's tool of a stronger effect is refused, in work that it
+   * started too: a queue's worker that a function starts runs every job as that function, so start one with the app. A
+   * tool without MCP annotations is let through, and a function that changes data itself, or through an ordinary function,
+   * is not noticed: only its author can keep that promise.
+   *
+   * `confirm` and `content` run as read functions. `confirm` may run again once the caller accepts, and the function
+   * receives the latest value, so name in the question whatever must not change in between. A function with `confirm` runs
+   * only as a tool call; code it shares goes in an ordinary function.
+   */
+  readonly fn: Fn;
   /** The directory of the page's files, when `page` is a file URL. */
   readonly frontend?: URL;
   readonly fetch: McpHttpHandler["fetch"];
@@ -490,34 +481,28 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
   readonly bus: McpHttpHandler["bus"];
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
-  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, functions, requestState, ...options }: AppConfig<F>) {
-    const hasFunctions = Object.keys(functions).length > 0;
-    const needsDefaults = name === undefined || version === undefined || description === undefined || title === undefined || websiteUrl === undefined;
-    const caller = hasFunctions || needsDefaults ? callerFile() : undefined;
-    const defaults = needsDefaults ? serverDefaultsOf(caller) : {};
-    const appName = name ?? defaults.name;
-    const appVersion = version ?? defaults.version;
-    const appDescription = description ?? defaults.description;
-    const appTitle = title ?? defaults.title;
-    const appWebsiteUrl = websiteUrl ?? defaults.websiteUrl;
-    if (!appName?.trim() || !appVersion?.trim() || !appDescription?.trim()) {
-      const missing = [!appName?.trim() && "name", !appVersion?.trim() && "version", !appDescription?.trim() && "description"].filter(Boolean);
-      throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
-    }
-    const signatures = hasFunctions && caller ? signaturesOf(caller) : {};
+  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
+    const { file } = calledFrom();
+    const written = givenBundle()?.servers?.[keyOf(process.cwd(), file)] ?? readServerDefaults(file);
+    const identity = {
+      name: name ?? written?.name ?? "",
+      version: version ?? written?.version ?? "",
+      description: description ?? written?.description ?? "",
+      title: title ?? written?.title,
+      websiteUrl: websiteUrl ?? written?.websiteUrl,
+      icons,
+    };
+    const missing = (["name", "version", "description"] as const).filter(key => !identity[key].trim());
+    if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
-    const tools = Object.entries(functions).map(([name, declared]) => tool(name, declarations.get(declared), signatures[name], page, confirmed));
-    const asking = new Set(Object.keys(functions).filter(name => declarations.get(functions[name]!)?.confirm));
+    const tools: ((server: McpServer) => void)[] = [];
+    const asking = new Set<string>();
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
-    this.functions = functions;
     this.frontend = frontend;
-    this.createServer = request => {
-      const server = new McpServer(
-        { name: appName, version: appVersion, description: appDescription, title: appTitle, websiteUrl: appWebsiteUrl, icons },
-        { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] },
-      );
+    const serve = (request?: McpRequestContext): McpServer => {
+      const server = new McpServer(identity, { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools) register(server);
@@ -525,8 +510,26 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
         next(call, asking.has(String(call.params?.name)) ? { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq }, { [confirming]: true }) } : ctx));
       return server;
     };
-    void this.createServer().close();
-    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${appName}: ${indented(traced(error))}`), ...serving });
+    const first = serve();
+    this.createServer = request => {
+      if (!tools.length && !setup && !page) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
+      return serve(request);
+    };
+    const declare = (effect: Effect, run: Run, options: Declaration = {}): Run => {
+      const [name, signature] = signatureHere();
+      const register = tool(name, effect, run, options, signature, page, confirmed);
+      register(first);
+      tools.push(register);
+      if (options.confirm) asking.add(name);
+      const declared: Run = (...args) => {
+        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
+        checkCall(`${name}, which is declared ${effect}`, effect);
+        return runAs(name, effect, () => run(...args));
+      };
+      return Object.defineProperty(declared, "name", { value: name });
+    };
+    this.fn = { read: declare.bind(undefined, "read"), write: declare.bind(undefined, "write"), destructive: declare.bind(undefined, "destructive") } as Fn;
+    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(traced(error))}`), ...serving });
     ({ close: this.close, notify: this.notify, bus: this.bus } = handler);
     this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }

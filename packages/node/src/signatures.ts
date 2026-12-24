@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
@@ -15,10 +16,12 @@ export class MissingTypeScript extends Error {
   override name: string = "MissingTypeScript";
 }
 
-/** What `.holon/signatures.json` holds: the signatures of each file that calls `new App(...)`, by its path in the app. */
+/** What `.holon/signatures.json` holds: the signatures of each file that declares functions, by its path in the app. */
 export interface DerivedBundle {
   version: 1;
   files: Record<string, Signatures>;
+  /** The SHA-256 of each of those files, which are read again once they change. */
+  hashes: Record<string, string>;
   servers?: Record<string, ServerDefaults>;
 }
 
@@ -59,12 +62,16 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   },
 };
 
-function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.SourceFile): Signatures | undefined {
+function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, source: Ast.SourceFile): Signatures {
   const { checker, program } = project;
   const { TypeFlags, SymbolFlags, SignatureKind } = api;
   const refused = new Set<string>();
-  const refuse = (where: string, why: string): JsonSchemaType => (refused.add(`${where}: ${why}`), {});
-  const followed = (symbol: Api.Symbol | undefined) => (symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+  const lineOf = (node: Ast.Node): string => {
+    const file = node.getSourceFile();
+    return `${file.fileName}:${file.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
+  };
+  let reading: Ast.Node = source;
+  const refuse = (where: string, why: string): JsonSchemaType => (refused.add(`${lineOf(reading)}: ${where}: ${why}`), {});
   const declarationOf = (symbol: Api.Symbol | undefined): Ast.Node | undefined => (symbol?.valueDeclaration ?? symbol?.declarations[0])?.resolve(project);
   const partsOf = (type: Api.Type): readonly Api.Type[] => (type.isUnionType() ? type.getTypes() : [type]);
   const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & TypeFlags.Undefined));
@@ -72,14 +79,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
     Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
 
-  const imported = source.statements.filter(ast.isImportDeclaration).find(({ moduleSpecifier }) => ast.isStringLiteral(moduleSpecifier) && moduleSpecifier.text === HOME);
-  const home = imported && checker.getSymbolAtLocation(imported.moduleSpecifier);
-  if (!home) return undefined;
   const typeOf = (name: string): Api.Type => checker.getDeclaredTypeOfSymbol(checker.getMemberInModuleExports(home, name)!);
   const contextType = typeOf("Context");
   const identityFile = checker.getPropertyOfType(contextType, "caller")?.declarations[0]?.path;
   const json = partsOf(typeOf("Json"));
-  const app = typeOf("App").getSymbol();
 
   const isJson = (type: Api.Type) => {
     const parts = present(type);
@@ -105,11 +108,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
   function documented(node: Ast.Node | undefined): Ast.Node | undefined {
     const holder = node && ast.isFunctionLike(node) && ast.isVariableDeclaration(node.parent) ? node.parent : node;
     return holder && ast.isVariableDeclaration(holder) && ast.isVariableDeclarationList(holder.parent) && holder.parent.declarations[0] === holder ? holder.parent.parent : holder;
-  }
-
-  function passedIn(node: Ast.Node | undefined): Ast.Node | undefined {
-    const call = node && (ast.isVariableDeclaration(node) || ast.isPropertyAssignment(node)) ? node.initializer : undefined;
-    return call && ast.isCallExpression(call) && call.arguments[0] ? declarationOf(followed(checker.getSymbolAtLocation(call.arguments[0]))) : undefined;
   }
 
   function constrained(base: JsonSchemaType, type: Api.Type, where: string): JsonSchemaType {
@@ -232,7 +230,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
     const before = refused.size;
     const schema = schemaOf(root, place, 0, true);
     if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && (part.$ref || part.type === "object"))) {
-      refuse(place, `must be an object (or union of objects)${sending ? ", string, or void" : " of named arguments"}`);
+      refuse(place, `must be an object (or union of objects)${sending ? ", string, or void; return a list in an object, such as { items: Item[] }" : " of named arguments"}`);
     }
     return { type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) };
   }
@@ -246,38 +244,33 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
     return EFFECTS.find(each => effect?.isStringLiteralType() && effect.value === each);
   };
 
-  function checkCalls(name: string, effect: Effect, body: Ast.Node): void {
-    const callees: Ast.Node[] = [];
+  const callsIn = (body: Ast.Node): [call: Ast.CallExpression, callee: Api.Type][] => {
+    const calls: Ast.CallExpression[] = [];
     (function visit(node: Ast.Node): void {
-      if (ast.isCallExpression(node)) callees.push(node.expression);
+      if (ast.isCallExpression(node)) calls.push(node);
       node.forEachChild(visit);
     })(body);
-    for (const [index, type] of checker.getTypeAtLocation(callees).entries()) {
-      const called = effectOf(type);
-      const callee = callees[index]!;
-      const file = callee.getSourceFile();
-      const why = called && refusal({ name, effect }, `${callee.getText()}, which is declared ${called}`, called);
-      if (why) refuse(`${file.fileName}:${file.getLineAndCharacterOfPosition(callee.getStart()).line + 1}`, why);
-    }
-  }
+    const callees = checker.getTypeAtLocation(calls.map(({ expression }) => expression));
+    return calls.map((call, index) => [call, callees[index]!]);
+  };
 
-  function signatureOf(entry: Api.Symbol): Signature | undefined {
-    const { name } = entry;
-    const type = checker.getTypeOfSymbol(entry);
-    const effect = effectOf(type);
-    const run = brandOf(type, "run");
+  function signatureOf(name: string, effect: Effect, call: Ast.CallExpression): Signature | undefined {
+    const run = brandOf(checker.getTypeAtLocation(call), "run");
     const [callable, ...others] = run && !run.isUnionType() ? checker.getSignaturesOfType(run, SignatureKind.Call) : [];
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
-    if (!effect || !callable || others.length) {
-      return void refuse(name, "must be one function declared with fn.read, fn.write, or fn.destructive that takes (input: { ... }, ctx: Context), with both types written");
-    }
+    if (!callable || others.length) return void refuse(name, `app.fn.${effect} takes one function of (input: { ... }, ctx: Context), with both types written`);
 
     const declared = callable.declaration?.resolve(project);
-    if (declared) checkCalls(name, effect, declared);
-    const place = declarationOf(followed(entry));
-    const value = place && (ast.isShorthandPropertyAssignment(place) ? checker.getShorthandAssignmentValueSymbol(place) : ast.isPropertyAssignment(place) ? checker.getSymbolAtLocation(place.initializer) : undefined);
-    const held = declarationOf(followed(value));
-    const description = [place, held, passedIn(held ?? place), declared].map(node => docOf(documented(node))).find(Boolean);
+    for (const [{ expression }, callee] of declared ? callsIn(declared) : []) {
+      const called = effectOf(callee);
+      const why = called && refusal({ name, effect }, `${expression.getText()}, which is declared ${called}`, called);
+      if (why) refused.add(`${lineOf(expression)}: ${why}`);
+    }
+    const argument = call.arguments[0]!;
+    if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass app.fn.${effect} an ordinary function`);
+    const passed = checker.getSymbolAtLocation(argument);
+    const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
+    const description = [call.parent, named, declared].map(node => docOf(documented(node))).find(Boolean);
     if (!description) refuse(name, "needs a doc comment directly above it");
     const signature: Signature = { description: description ?? "" };
 
@@ -307,92 +300,103 @@ function read({ api, ast }: TypeScript, project: Api.Project, source: Ast.Source
     return signature;
   }
 
-  const apps: Ast.NewExpression[] = [];
-  (function visit(node: Ast.Node): void {
-    if (ast.isNewExpression(node) && checker.getTypeAtLocation(node).getSymbol()?.id === app?.id) apps.push(node);
-    node.forEachChild(visit);
-  })(source);
-  if (!apps.length) return undefined;
   const { strict, strictNullChecks = strict } = program.getCompilerOptions();
-  if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
-
+  const fn = checker.getTypeOfPropertyOfType(typeOf("App"), "fn")!;
+  const declaring = EFFECTS.map(effect => checker.getTypeOfPropertyOfType(fn, effect));
   const found: Record<string, Signature> = {};
-  for (const { arguments: [config] = [] } of apps) {
-    const functions = config && checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(config), "functions");
-    if (!functions || functions.flags & (TypeFlags.Any | TypeFlags.Union) || checker.getIndexInfosOfType(functions).length) {
-      refuse("functions", "its type has to name each function; pass new App an object that lists them");
-      continue;
-    }
-    for (const entry of checker.getPropertiesOfType(functions)) {
-      const signature = signatureOf(entry);
-      const other = found[entry.name];
-      if (!signature) continue;
-      if (other && JSON.stringify(other) !== JSON.stringify(signature)) refuse(entry.name, "has two signatures in this file; give one of them another name, or its app its own file");
-      found[entry.name] = signature;
+  for (const [call, callee] of callsIn(source)) {
+    const effect = EFFECTS[declaring.indexOf(callee)];
+    if (!effect) continue;
+    if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
+    reading = call;
+    const { parent: held } = call;
+    const statement = held.parent.parent;
+    if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(statement) && statement.parent === source) {
+      const signature = signatureOf(held.name.text, effect, call);
+      if (signature) found[held.name.text] = signature;
+    } else {
+      refused.add(`${lineOf(call)}: a function is named by its const, so write it at the top level of the file as export const name = ${call.expression.getText()}(...)`);
     }
   }
-  if (refused.size) throw new Error(`${source.fileName}: cannot read functions from types:\n  ${[...refused].join("\n  ")}`);
+  if (refused.size) throw new Error(`cannot read functions from types:\n  ${[...refused].join("\n  ")}`);
   return found;
 }
 
-function* projects(config: string, from: string): Generator<{ program: Api.Program; read: (source: Ast.SourceFile) => Signatures | undefined }> {
-  const require = createRequire(from);
+function readProjects(root: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> {
+  const require = createRequire(join(root, "app.ts"));
   let typescript: TypeScript;
   try {
     typescript = { api: require("typescript/sync"), ast: require("typescript/ast") };
   } catch (cause) {
     throw new MissingTypeScript("reading functions from their types needs TypeScript 7.1 or later among the app's dependencies", { cause });
   }
-  const client = new typescript.api.API({ cwd: dirname(config) });
+  let directory = root;
+  while (!existsSync(join(directory, "tsconfig.json")) && dirname(directory) !== directory) directory = dirname(directory);
+  const config = join(directory, "tsconfig.json");
+  if (!existsSync(config)) throw new Error(`reading functions from their types needs a tsconfig.json in ${root}`);
+  const within = wanted ? directory : root;
+  const { ast } = typescript;
+  const files: ReturnType<typeof readProjects> = new Map();
+  const client = new typescript.api.API({ cwd: directory });
   try {
     const configs = new Set([config]);
     for (const each of configs) {
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
-      if (!project) throw new Error(`${each} is not a TypeScript project; an app needs a tsconfig.json in its directory`);
-      for (const { path } of project.program.getProjectReferences() ?? []) {
+      if (!project) throw new Error(`${each} is not a TypeScript project`);
+      const { program, checker } = project;
+      for (const { path } of program.getProjectReferences() ?? []) {
         configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       }
-      yield { program: project.program, read: source => read(typescript, project, source) };
+      const own = program.getSourceFileNames().filter(name => !/^\.\.[/\\]|node_modules[/\\]/.test(relative(within, name))).map(name => ({ path: resolve(name), text: readFileSync(name, "utf8") }));
+      const home = program.getSourceFileNames()
+        .filter(name => !/node_modules[/\\]/.test(name))
+        .flatMap(name => program.getSourceFile(name)!.statements.filter(ast.isImportDeclaration))
+        .filter(({ moduleSpecifier }) => ast.isStringLiteral(moduleSpecifier) && moduleSpecifier.text === HOME)
+        .map(({ moduleSpecifier }) => checker.getSymbolAtLocation(moduleSpecifier))
+        .find(Boolean);
+      for (const { path, text } of own) {
+        if (files.has(path)) continue;
+        try {
+          files.set(path, { text, signatures: home && /\bfn\b/.test(text) ? read(typescript, project, home, program.getSourceFile(path)!) : {} });
+        } catch (error) {
+          if (!wanted || path === wanted) throw error;
+        }
+      }
+      if (wanted && files.has(wanted)) return files;
     }
+    if (wanted) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
+    return files;
   } finally {
     client.close();
   }
 }
 
-/** Reads the signatures of the functions of every `new App(...)` in `file`, which its nearest tsconfig.json has to include. */
+const known: ReturnType<typeof readProjects> = new Map();
+
+export const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** Reads the signatures of the functions that `file` declares, in the order it declares them. Its nearest tsconfig.json has to include it. */
 export function derive(file: string): Signatures {
   const path = resolve(file);
-  let root = dirname(path);
-  while (!existsSync(join(root, "tsconfig.json")) && dirname(root) !== root) root = dirname(root);
-  const config = join(root, "tsconfig.json");
-  for (const { program, read } of projects(config, path)) {
-    const source = program.getSourceFile(path);
-    if (!source) continue;
-    const found = read(source);
-    if (!found) throw new Error(`${path} has no new App(...) from ${HOME}`);
-    return found;
+  let read = known.get(path);
+  if (!read || read.text !== readFileSync(path, "utf8")) {
+    const files = readProjects(dirname(path), path);
+    for (const [each, read] of files) known.set(each, read);
+    read = files.get(path)!;
   }
-  throw new Error(`${path} is not among the files of ${config}`);
+  return read.signatures;
 }
 
-/** Reads every file of the project at `root` that calls `new App(...)`, as `.holon/signatures.json` holds them. */
+/** Reads every file in `root` that declares an app or functions, as `.holon/signatures.json` holds them. */
 export function deriveAll(root: string): DerivedBundle {
   const files: Record<string, Signatures> = {};
+  const hashes: Record<string, string> = {};
   const servers: Record<string, ServerDefaults> = {};
-  const config = resolve(root, "tsconfig.json");
-  for (const { program, read } of projects(config, config)) {
-    for (const name of program.getSourceFileNames()) {
-      const path = relative(dirname(config), name).split(sep).join("/");
-      const source = files[path] || path.startsWith("../") || path.includes("node_modules/") ? undefined : program.getSourceFile(name);
-      const found = source && read(source);
-      if (found) {
-        files[path] = found;
-        try {
-          const server = readServerDefaults(resolve(dirname(config), name));
-          if (server) servers[path] = server;
-        } catch {}
-      }
-    }
+  for (const [path, { text, signatures }] of readProjects(resolve(root))) {
+    const key = relative(root, path).split(sep).join("/");
+    const server = text.includes(HOME) ? readServerDefaults(path) : undefined;
+    if (Object.keys(signatures).length) [files[key], hashes[key]] = [signatures, hashOf(text)];
+    if (server) servers[key] = server;
   }
-  return { version: 1, files, ...(Object.keys(servers).length && { servers }) };
+  return { version: 1, files, hashes, ...(Object.keys(servers).length && { servers }) };
 }

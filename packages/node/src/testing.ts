@@ -24,20 +24,18 @@ export type TestCallOptions = ToolCallOptions & {
 
 type Input<In> = [In] extends [undefined] ? Record<string, never> : Exclude<In, undefined>;
 
-type Call<F> = F extends HolonFn<infer In, infer Out>
-  ? [Extract<Record<string, never> | undefined, In>] extends [never]
-    ? (input: Input<In>, options?: TestCallOptions) => Promise<Sent<Out>>
-    : (input?: Input<In>, options?: TestCallOptions) => Promise<Sent<Out>>
-  : never;
+type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [never]
+  ? [input: Input<In>, options?: TestCallOptions]
+  : [input?: Input<In>, options?: TestCallOptions];
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
-export interface TestApp<F> extends Pick<RuntimeClient, "callTool" | "listTools" | "close">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
-  /** The app's functions, called over MCP: each returns what the function sent, and throws a `ToolCallError` when it failed. */
-  readonly functions: { readonly [K in keyof F]: Call<F[K]> };
+export interface TestApp extends Pick<RuntimeClient, "callTool" | "listTools" | "close">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
+  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
+  call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
 }
 
 /** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
-export async function testApp<F = {}>(app: App["default"] & { readonly functions?: F }, { principal, caller }: TestOptions = {}): Promise<TestApp<F>> {
+export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
   if (caller) callerIdentifier(caller.app, caller.session);
   const http = createServer({ maxHeaderSize: 65536 }, handle({ default: app }, { platform: true }));
   http.listen(0, "127.0.0.1").unref();
@@ -64,7 +62,7 @@ export async function testApp<F = {}>(app: App["default"] & { readonly functions
   const client = bindApps(identity, { app: null }, { app: binding }).app;
   const link = endpointLink(identity, "app", () => binding);
 
-  const call = async (name: string, input: Record<string, unknown> = {}, { confirm, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const result = await client.callTool({ name, arguments: input }, {
       ...options,
@@ -89,7 +87,7 @@ export async function testApp<F = {}>(app: App["default"] & { readonly functions
     await new Promise(resolve => http.close(resolve));
   };
   return {
-    functions: Object.fromEntries(Object.keys(app.functions ?? {}).map(name => [name, call.bind(undefined, name)])) as TestApp<F>["functions"],
+    call: call as TestApp["call"],
     callTool: client.callTool,
     listTools: client.listTools,
     readResource: (params, options) => link.connected(options, ({ client }) => client.readResource(params, options)),
