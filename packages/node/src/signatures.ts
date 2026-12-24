@@ -342,7 +342,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   const excluded = (path: string): boolean => {
     if (wanted) return false;
     const rel = relative(root, path);
-    return isAbsolute(rel) || /^\.\.(?:[/\\]|$)/.test(rel) || /\.(?:test|spec)\.[cm]?tsx?$/.test(path) || /(?:^|[/\\])(?:__tests__|tests?)[/\\]/.test(rel);
+    return isAbsolute(rel) || /^\.\.(?:[/\\]|$)/.test(rel) || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path) || /(?:^|[/\\])(?:__tests__|tests?)[/\\]/.test(rel);
   };
   const failing = (path: string) => !wanted || path === wanted;
   const { ast } = typescript;

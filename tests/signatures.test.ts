@@ -285,7 +285,7 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
 
 test("deriveAll excludes test files and out-of-root sibling files while derive still reads test files directly", t => {
   const root = project(t, {
-    "tsconfig.json": { compilerOptions, include: ["apps/**/*.ts"] },
+    "tsconfig.json": { compilerOptions: { ...compilerOptions, allowJs: true }, include: ["apps/**/*.ts", "apps/**/*.js"] },
     "apps/orders/server.ts": `import { App } from "holon-sh/app";
 const app = ${made};
 /** Greet someone. */
@@ -300,6 +300,10 @@ export const ping = fixture.fn.read((): string => "ok");
     "apps/orders/broken.spec.ts": `import { App } from "holon-sh/app";
 const fixture = ${made};
 export const undocumented = fixture.fn.read((input: any): void => {});
+`,
+    "apps/orders/server.test.js": `import { App } from "holon-sh/app";
+const fixture = ${made};
+export const jsFixture = fixture.fn.read(() => {});
 `,
     "apps/orders/tests/helper.ts": `import { App } from "holon-sh/app";
 const fixture = ${made};
