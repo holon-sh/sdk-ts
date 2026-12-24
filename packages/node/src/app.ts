@@ -21,6 +21,7 @@ import type {
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
 import { checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { extractServerDefaults, readServerDefaults, type ServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
 import { derive, type DerivedBundle } from "./signatures.js";
 
@@ -181,8 +182,10 @@ export type Signatures = Readonly<Record<string, Signature>>;
 type Functions = Readonly<Record<string, HolonFn>>;
 
 /** An app's identity, its functions, the options of its MCP server, and what else that server offers. */
-export interface AppConfig<F extends Functions = Functions> extends Implementation, McpServerOptions {
-  description: string;
+export interface AppConfig<F extends Functions = Functions> extends Omit<Implementation, "name" | "version" | "description">, McpServerOptions {
+  name?: string;
+  version?: string;
+  description?: string;
   /** The app's page: the directory of its files or its one HTML file, as a file URL, or a `Page` of `createPage`. */
   page?: Page | URL;
   /**
@@ -243,9 +246,19 @@ export const fn: Fn = {
   destructive: declare.bind(undefined, "destructive"),
 } as Fn;
 
-function callerFile(): string {
-  const { scriptName } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName !== import.meta.url)!;
-  return scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName;
+function callerFile(): string | undefined {
+  const frame = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url);
+  if (!frame) return undefined;
+  return frame.scriptName.startsWith("file:") ? fileURLToPath(frame.scriptName) : frame.scriptName;
+}
+
+function serverDefaultsOf(file: string | undefined): ServerDefaults {
+  if (file) {
+    const bundled = Reflect.get(globalThis, Symbol.for("holon.signatures")) as DerivedBundle | undefined;
+    const key = relative(process.cwd(), file).split(sep).join("/");
+    if (bundled?.servers && Object.hasOwn(bundled.servers, key)) return extractServerDefaults(bundled.servers[key]) ?? {};
+  }
+  return readServerDefaults(file) ?? {};
 }
 
 const derived = new Map<string, Signatures>();
@@ -478,7 +491,20 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
   constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, functions, requestState, ...options }: AppConfig<F>) {
-    const signatures = Object.keys(functions).length ? signaturesOf(callerFile()) : {};
+    const hasFunctions = Object.keys(functions).length > 0;
+    const needsDefaults = name === undefined || version === undefined || description === undefined || title === undefined || websiteUrl === undefined;
+    const caller = hasFunctions || needsDefaults ? callerFile() : undefined;
+    const defaults = needsDefaults ? serverDefaultsOf(caller) : {};
+    const appName = name ?? defaults.name;
+    const appVersion = version ?? defaults.version;
+    const appDescription = description ?? defaults.description;
+    const appTitle = title ?? defaults.title;
+    const appWebsiteUrl = websiteUrl ?? defaults.websiteUrl;
+    if (!appName?.trim() || !appVersion?.trim() || !appDescription?.trim()) {
+      const missing = [!appName?.trim() && "name", !appVersion?.trim() && "version", !appDescription?.trim() && "description"].filter(Boolean);
+      throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
+    }
+    const signatures = hasFunctions && caller ? signaturesOf(caller) : {};
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
     const tools = Object.entries(functions).map(([name, declared]) => tool(name, declarations.get(declared), signatures[name], page, confirmed));
@@ -488,7 +514,10 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
     this.functions = functions;
     this.frontend = frontend;
     this.createServer = request => {
-      const server = new McpServer({ name, version, description, title, websiteUrl, icons }, { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] });
+      const server = new McpServer(
+        { name: appName, version: appVersion, description: appDescription, title: appTitle, websiteUrl: appWebsiteUrl, icons },
+        { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] },
+      );
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools) register(server);
@@ -497,7 +526,7 @@ export class App<const F extends Functions = Functions> implements McpHttpHandle
       return server;
     };
     void this.createServer().close();
-    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${name}: ${indented(traced(error))}`), ...serving });
+    const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${appName}: ${indented(traced(error))}`), ...serving });
     ({ close: this.close, notify: this.notify, bus: this.bus } = handler);
     this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }
