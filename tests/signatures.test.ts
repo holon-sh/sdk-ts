@@ -82,6 +82,8 @@ function file(input: {
 const filing = app.fn.write(file);
 /** Say goodbye. */
 const goodbye = ${made}.fn.read((): string & MaxLength<80> => "goodbye");
+/** Report status. */
+const status = ${made}.fn.read((): "ok" | "queued" => "ok");
 export default app;
 `,
   });
@@ -120,7 +122,8 @@ export default app;
       },
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
-    goodbye: { description: "Say goodbye.", text: true },
+    goodbye: { description: "Say goodbye.", text: { type: "string", maxLength: 80 } },
+    status: { description: "Report status.", text: { type: "string", enum: ["ok", "queued"] } },
   });
 });
 
@@ -150,6 +153,9 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(): { user: User } => ({ user: new User() })", "result.user.key: only a plain public property", "result.user.hash: only a plain public property", "result.user.#salt: only a plain public property", "result.user.salt: only a plain public property", "result.user.name: only a plain public property"],
   ["() => ({ hash: '' })", "result: write an explicit return type"],
   ["(): { a: string } | undefined => undefined", "result: cannot be undefined"],
+  ["(): string | undefined => undefined", "result: cannot be undefined"],
+  ['(): string & Minimum<5> & Pattern<"["> => ""', "result: minimum only applies to number", "result: Invalid regular expression"],
+  ["(): `x-${string}` => 'x-1'", "result: template literal type is not checked"],
   ["(): any => ''", "result: any says nothing"],
   ["(): string[] => []", "result: must be an object"],
 ];

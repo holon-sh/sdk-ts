@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { App, ask, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
+import { App, ask, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type MaxLength, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
@@ -86,7 +86,7 @@ const remove = shop.fn.destructive(({ id }: { id: string }, { value: order }: Co
 const clearCache = shop.fn.destructive((): { cleared: number } => ({ cleared: 7 }), { idempotent: true, confirm: false });
 
 /** Say who is calling. */
-const whoami = shop.fn.read(async ({ principal }: Context): Promise<string | undefined> => principal?.subject);
+const whoami = shop.fn.read(async ({ principal }: Context): Promise<string> => principal?.subject ?? "anonymous");
 
 const recorded: () => void = () => orders.size;
 /** Record a visit. */
@@ -202,7 +202,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   await eve.close();
   await eve[Symbol.asyncDispose]();
   assert.equal(await ada.call(whoami), "ada");
-  assert.equal(await anonymous.call(whoami), undefined);
+  assert.equal(await anonymous.call(whoami), "anonymous");
 });
 
 interface Public { id: string; name: string }
@@ -232,6 +232,16 @@ const nested = strange.fn.read((): { value: { row: Public | Detailed } | null } 
 const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as never }));
 /** Nor is this one. */
 const wrongText = strange.fn.read((): string => [{ type: "text", text: "SELECT" }] as never);
+/** Required text returning undefined. */
+const missingText = strange.fn.read((): string => undefined as never);
+/** Literal text returning a disallowed string. */
+const wrongStatus = strange.fn.read((): "ok" | "queued" => "SELECT * FROM secrets" as never);
+/** Constrained text returning an invalid string. */
+const wrongToken = strange.fn.read((): string & MaxLength<3> & Pattern<"^[a-z]+$"> => "SECRET_TOKEN_999");
+/** Literal text returning an allowed string. */
+const goodStatus = strange.fn.read((): "ok" | "queued" => "ok");
+/** Constrained text returning a valid string. */
+const goodToken = strange.fn.read((): string & MaxLength<3> & Pattern<"^[a-z]+$"> => "abc");
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
 /** Its data is not JSON. */
@@ -251,14 +261,21 @@ const ruledOut = strange.fn.read((): { kind: "row"; value: { id: string } } | { 
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, close } = await testApp(strange);
+  const { call, listTools, close } = await testApp(strange);
   t.after(close);
 
-  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, wrongText, told, unsent]) {
+  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, wrongText, missingText, wrongStatus, wrongToken, told, unsent]) {
     await assert.rejects(call(failing), { name: "ToolCallError", text: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
   assert.ok(reasons.some(line => line.includes('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".\n')), reasons.join("\n"));
+  assert.equal(await call(goodStatus), "ok");
+  assert.equal(await call(goodToken), "abc");
+  const listed = Object.fromEntries((await listTools()).tools.map(item => [item.name, item]));
+  assert.equal(listed.goodStatus!.outputSchema, undefined);
+  assert.deepEqual(listed.goodStatus!._meta, { "sh.holon/fn": { effect: "read", output: "text", confirm: false } });
+  assert.equal(listed.goodToken!.outputSchema, undefined);
+  assert.deepEqual(listed.goodToken!._meta, { "sh.holon/fn": { effect: "read", output: "text", confirm: false } });
   assert.deepEqual(await call(exact), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(alike), { value: { id: "u1" } });
   assert.deepEqual(await call(list), { value: [{ id: "u1" }] });

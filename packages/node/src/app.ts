@@ -174,7 +174,7 @@ export interface Signature {
   description: string;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
-  text?: boolean;
+  text?: boolean | JsonSchemaType;
   confirmed?: boolean;
 }
 
@@ -415,9 +415,12 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     },
   };
   if (!outputSchema) {
+    if (!text) return server => void server.registerTool(name, config, answering(() => ({ content: [] }))(server));
+    const check = typeof text === "object" ? explaining.getValidator<string>(text) : undefined;
     const answer = answering(returned => {
-      if (!text || returned === undefined) return { content: [] };
       if (typeof returned !== "string") throw new Error(`${name} returned a ${typeof returned}, and its signature says string`);
+      const checked = check?.(returned);
+      if (checked && !checked.valid) throw new Error(`${name} returned a value its signature does not describe: ${checked.errorMessage}`);
       return { content: blocks(returned) };
     });
     return server => void server.registerTool(name, config, answer(server));
