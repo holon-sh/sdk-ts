@@ -1,9 +1,11 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, fstatSync, mkdirSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { Agent, request, type IncomingMessage } from "node:http";
+import { connect } from "node:net";
 import { join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
@@ -60,6 +62,60 @@ test("serve runs an app without Holon: its MCP endpoint and its page", { timeout
   assert.equal((await globalThis.fetch(`${origin}/data`)).headers.get("content-length"), "5");
   const missing = [["/", "POST"], ["/.env"], ["/%2Eenv"], ["/escape"]];
   for (const [path, method] of missing) assert.equal((await get(origin, path!, method)).status, 404, `${method ?? "GET"} ${path}`);
+});
+
+test("serve answers a HEAD and a byte range of a page file too large to hold in memory", { timeout: 10000 }, async t => {
+  const root = temporary(t);
+  const size = 3 * 1024 ** 3;
+  writeFileSync(join(root, "video.mp4"), "");
+  truncateSync(join(root, "video.mp4"), size - 3); // A hole, which takes no space on disk.
+  appendFileSync(join(root, "video.mp4"), "end");
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
+  const head = await fetch(`${origin}/video.mp4`, { method: "HEAD" });
+  assert.deepEqual([head.status, head.headers.get("content-length")], [200, `${size}`]);
+  const range = await fetch(`${origin}/video.mp4`, { headers: { range: "bytes=-3" } });
+  assert.deepEqual([range.status, range.headers.get("content-range"), await range.text()], [206, `bytes ${size - 3}-${size - 1}/${size}`, "end"]);
+});
+
+test("a page file cut short during its download ends the connection, and a client that leaves releases the file", { timeout: 10000 }, async t => {
+  const root = temporary(t);
+  const file = join(root, "video.mp4");
+  const size = 64 * 1024 ** 2; // More than the sockets hold, so the server is still sending while the client does not read.
+  writeFileSync(file, "");
+  truncateSync(file, size);
+  const { dev, ino } = statSync(file);
+  const open = () => readdirSync("/dev/fd").some(fd => {
+    try {
+      const held = fstatSync(Number(fd));
+      return held.dev === dev && held.ino === ino;
+    } catch {
+      return false; // The descriptor that listed the directory.
+    }
+  });
+  // Node closes a forgotten file when it collects the handle, and warns.
+  const forgotten: Error[] = [];
+  const warned = (warning: Error) => { if (/garbage collection/.test(warning.message)) forgotten.push(warning); };
+  process.on("warning", warned);
+  t.after(() => process.off("warning", warned));
+  const released = async () => {
+    while (open()) await turn();
+    for (let i = 0; i < 3; i++) await turn();
+    assert.deepEqual(forgotten, []);
+  };
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
+
+  const leaving = connect(Number(new URL(origin).port), "127.0.0.1");
+  leaving.write("GET /video.mp4 HTTP/1.1\r\nHost: app\r\n\r\n".repeat(2));
+  await once(leaving, "readable");
+  assert.ok(open());
+  leaving.destroy();
+  await released();
+
+  const response = await new Promise<IncomingMessage>(resolve => request(`${origin}/video.mp4`, resolve).end());
+  assert.equal(response.headers["content-length"], `${size}`);
+  truncateSync(file, 0);
+  await assert.rejects(readBody(response), { code: "ECONNRESET" });
+  await released();
 });
 
 test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {

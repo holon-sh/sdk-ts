@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -153,39 +153,61 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
   }
   const root = directory && (await webRoot(directory));
   if (!root || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(root, url.pathname, req, res));
-  const file = await page(root, url.pathname);
-  if (!file) return void (await missing(root, url.pathname, req, res));
-  const type = mime.getType(file.name) ?? "application/octet-stream";
-  const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
-  const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
-  const { contents } = file;
-  if (type === "text/html") {
-    const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
-    const own = await page(root, twin);
-    const authored = own?.index === false ? own.contents : undefined;
-    if (authored) {
-      const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
-      Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
-      if (prefersMarkdown(req.headers.accept)) {
-        return void res
-          .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
-          .end(authored);
+  const found = await locate(root, url.pathname);
+  // A pipelined request has no socket until its turn, and is never told if the client leaves before then.
+  if (found && !res.socket) await once(res, "socket");
+  const file = found && (await open(found.name).catch(() => undefined));
+  if (!found || !file) return void (await missing(root, url.pathname, req, res));
+  try {
+    const type = mime.getType(found.name) ?? "application/octet-stream";
+    const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
+    const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+    if (type === "text/html") {
+      const twin = found.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
+      const own = await page(root, twin);
+      const authored = own?.index === false ? own.contents : undefined;
+      if (authored) {
+        const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
+        Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
+        if (prefersMarkdown(req.headers.accept)) {
+          return void res
+            .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
+            .end(authored);
+        }
       }
     }
-  }
-  const size = contents.length;
-  const asked = req.headers["if-range"] === undefined && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
-  if (asked && (asked[1] || asked[2])) {
-    const [first, last] = asked[1] ? [Number(asked[1]), asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1] : [size - Number(asked[2]), size - 1];
-    if (first >= size || last < 0) return void res.writeHead(416, { ...headers, "content-range": `bytes */${size}` }).end();
-    if (first <= last) {
-      const start = Math.max(first, 0);
-      const part = contents.subarray(start, last + 1);
-      res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${last}/${size}`, "content-length": part.length });
-      return void res.end(part);
+    const { size } = await file.stat();
+    let [status, start, end] = [200, 0, size - 1];
+    const asked = req.headers["if-range"] === undefined && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+    if (asked && (asked[1] || asked[2])) {
+      const [first, last] = asked[1] ? [Number(asked[1]), asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1] : [size - Number(asked[2]), size - 1];
+      if (first >= size || last < 0) return void res.writeHead(416, { ...headers, "content-range": `bytes */${size}` }).end();
+      if (first <= last) {
+        [status, start, end] = [206, Math.max(first, 0), last];
+        headers["content-range"] = `bytes ${start}-${end}/${size}`;
+      }
     }
+    res.writeHead(status, { ...headers, "content-length": end + 1 - start });
+    if (req.method === "HEAD" || end < start) return void res.end();
+    let closed: (() => void) | undefined;
+    res.once("close", () => closed?.());
+    const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, end + 1 - start));
+    for (let at = start; ; ) {
+      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end + 1 - at), at).catch(() => ({ bytesRead: 0 }));
+      // Ending a response short of its content-length would let the next one on the connection pass for its body.
+      if (!bytesRead || res.destroyed) return void res.destroy();
+      at += bytesRead;
+      const part = buffer.subarray(0, bytesRead);
+      if (at > end) return void res.end(part);
+      // The socket sends from the buffer itself, and a write to a closed connection may never call back.
+      await new Promise<void>((sent) => {
+        closed = sent;
+        res.write(part, () => sent());
+      });
+    }
+  } finally {
+    await file.close();
   }
-  res.writeHead(200, { ...headers, "content-length": size }).end(contents);
 }
 
 const markdownType = "text/markdown; charset=utf-8";
