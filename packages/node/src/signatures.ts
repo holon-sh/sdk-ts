@@ -65,6 +65,9 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
 function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, source: Ast.SourceFile): Signatures {
   const { checker, program } = project;
   const { TypeFlags, SymbolFlags, SignatureKind } = api;
+  const app = checker.getMemberInModuleExports(home, "App");
+  const fn = app && checker.getTypeOfPropertyOfType(checker.getDeclaredTypeOfSymbol(app), "fn");
+  if (!fn) return {};
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node): string => {
     const file = node.getSourceFile();
@@ -300,8 +303,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return signature;
   }
 
-  const { strict, strictNullChecks = strict } = program.getCompilerOptions();
-  const fn = checker.getTypeOfPropertyOfType(typeOf("App"), "fn")!;
+  const { strict = true, strictNullChecks = strict } = program.getCompilerOptions();
   const declaring = EFFECTS.map(effect => checker.getTypeOfPropertyOfType(fn, effect));
   const found: Record<string, Signature> = {};
   for (const [call, callee] of callsIn(source)) {
@@ -334,7 +336,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   while (!existsSync(join(directory, "tsconfig.json")) && dirname(directory) !== directory) directory = dirname(directory);
   const config = join(directory, "tsconfig.json");
   if (!existsSync(config)) throw new Error(`reading functions from their types needs a tsconfig.json in ${root}`);
-  const within = wanted ? directory : root;
+  const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
   const files: ReturnType<typeof readProjects> = new Map();
   const client = new typescript.api.API({ cwd: directory });
@@ -347,19 +349,20 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
       for (const { path } of program.getProjectReferences() ?? []) {
         configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       }
-      const own = program.getSourceFileNames().filter(name => !/^\.\.[/\\]|node_modules[/\\]/.test(relative(within, name))).map(name => ({ path: resolve(name), text: readFileSync(name, "utf8") }));
-      const home = program.getSourceFileNames()
+      const own = program.getSourceFileNames().filter(name => !/node_modules[/\\]/.test(relative(directory, name))).map(name => ({ path: resolve(name), text: readFileSync(name, "utf8") }));
+      const homes = new Set(program.getSourceFileNames()
         .filter(name => !/node_modules[/\\]/.test(name))
         .flatMap(name => program.getSourceFile(name)!.statements.filter(ast.isImportDeclaration))
         .filter(({ moduleSpecifier }) => ast.isStringLiteral(moduleSpecifier) && moduleSpecifier.text === HOME)
         .map(({ moduleSpecifier }) => checker.getSymbolAtLocation(moduleSpecifier))
-        .find(Boolean);
+        .filter(home => home !== undefined));
       for (const { path, text } of own) {
         if (files.has(path)) continue;
         try {
-          files.set(path, { text, signatures: home && /\bfn\b/.test(text) ? read(typescript, project, home, program.getSourceFile(path)!) : {} });
+          const found = /\bfn\b/.test(text) ? [...homes].map(home => read(typescript, project, home, program.getSourceFile(path)!)) : [];
+          files.set(path, { text, signatures: Object.assign({}, ...found) });
         } catch (error) {
-          if (!wanted || path === wanted) throw error;
+          if (failing(path)) throw error;
         }
       }
       if (wanted && files.has(wanted)) return files;

@@ -604,12 +604,12 @@ test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even 
   assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
 });
 
-test("an app reads omitted metadata from server.json beside its module or above src/ and rejects missing identity", async t => {
+test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
   const root = temporary(t);
   const manifest = { name: "com.example/from-manifest", version: "1.2.3", description: "Manifest description", title: "Manifest Title", websiteUrl: "https://manifest.example" };
   const made = async (directory: string, options = "", written: unknown = manifest) => {
     mkdirSync(join(root, directory), { recursive: true });
-    writeFileSync(join(root, directory.replace(/\/src$/, ""), "server.json"), JSON.stringify(written));
+    writeFileSync(join(root, directory.split("/")[0]!, "server.json"), JSON.stringify(written));
     const module = join(root, directory, "server.mjs");
     writeFileSync(module, `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh/app"))}; export default new App({ ${options} setup() {} });`);
     const { default: app } = (await import(pathToFileURL(module).href)) as { default: App };
@@ -617,7 +617,7 @@ test("an app reads omitted metadata from server.json beside its module or above 
     return client.getServerVersion();
   };
   assert.deepEqual(await made("beside"), manifest);
-  assert.deepEqual(await made("above/src", 'name: "com.example/override", title: "Custom",'), { ...manifest, name: "com.example/override", title: "Custom" });
+  assert.deepEqual(await made("above/src/tools", 'name: "com.example/override", title: "Custom",'), { ...manifest, name: "com.example/override", title: "Custom" });
   await assert.rejects(made("blank", 'name: "   ",'), { name: "TypeError", message: /App requires name/ });
   await assert.rejects(made("broken", "", []), { name: "TypeError", message: /must contain a JSON object/ });
   assert.throws(() => new App(), { name: "TypeError", message: /App requires name, version, description/ });

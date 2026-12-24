@@ -464,9 +464,9 @@ export class App implements McpHttpHandler {
    * `idempotent` says that repeating a call changes nothing more.
    *
    * While a function runs, calling a function or another app's tool of a stronger effect is refused, in work that it
-   * started too: a queue's worker that a function starts runs every job as that function, so start one with the app. A
-   * tool without MCP annotations is let through, and a function that changes data itself, or through an ordinary function,
-   * is not noticed: only its author can keep that promise.
+   * started too. A tool without MCP annotations is let through. Work that goes on after the function returned, and a
+   * function that changes data itself or through an ordinary function, are not noticed: only its author can keep that
+   * promise.
    *
    * `confirm` and `content` run as read functions. `confirm` may run again once the caller accepts, and the function
    * receives the latest value, so name in the question whatever must not change in between. A function with `confirm` runs
@@ -483,7 +483,8 @@ export class App implements McpHttpHandler {
 
   constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
     const { file } = calledFrom();
-    const written = givenBundle()?.servers?.[keyOf(process.cwd(), file)] ?? readServerDefaults(file);
+    const given = givenBundle();
+    const written = given ? given.servers?.[keyOf(process.cwd(), file)] : readServerDefaults(file);
     const identity = {
       name: name ?? written?.name ?? "",
       version: version ?? written?.version ?? "",

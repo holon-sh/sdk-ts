@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -8,7 +8,7 @@ import { derive, deriveAll, MissingTypeScript } from "holon-sh/signatures";
 import { testApp } from "holon-sh/testing";
 import { temporary } from "./helpers.ts";
 
-const compilerOptions = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], strict: true, noEmit: true, allowImportingTsExtensions: true };
+const compilerOptions = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], noEmit: true, allowImportingTsExtensions: true };
 
 function project(t: TestContext, files: Record<string, string | object>): string {
   const root = temporary(t);
@@ -239,12 +239,13 @@ test("an app starts from its frozen signatures, which are those of every project
     "tsconfig.json": `{\n  // A solution has no files of its own.\n  "files": [],\n  "references": [{ "path": "./tsconfig.server.json" }, { "path": "./web" }],\n}\n`,
     "tsconfig.server.json": { ...strict, compilerOptions: { ...compilerOptions, strict: false } },
     "web/tsconfig.json": { compilerOptions: { ...compilerOptions, strict: false }, include: ["*.ts"] },
-    "web/main.ts": `export type { default } from "../server.ts";\n`,
+    "web/main.ts": `import type { Integer } from "holon-sh/app";\nexport type { default } from "../server.ts";\nexport type Cents = number & Integer;\n`,
     "app.ts": `import { App } from "holon-sh/app";\nexport const app = ${made};\n`,
     "server.ts": `import "./tools/echo.ts";
 import { app } from "./app.ts";
+import type { Cents } from "./web/main.ts";
 /** Say hello. */
-export const hello = app.fn.read((): string => "hello");
+export const hello = app.fn.read((input: { cents: Cents }): string => "hello");
 export default app;
 `,
     "tools/echo.ts": `import { app } from "../app.ts";
@@ -255,6 +256,7 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
 `,
     "stray.ts": `import { App } from "holon-sh/app";\nconst app = ${made};\n/** Be alone. */\nexport const alone = app.fn.read((): void => {});\n`,
   });
+  cpSync(join(import.meta.dirname, "../packages/node"), join(root, "web/node_modules/holon-sh"), { recursive: true, filter: path => !/node_modules$|src$/.test(path) || path.endsWith("holon-sh") });
   const server = join(root, "server.ts");
   assert.throws(() => derive(server), /strict or strictNullChecks is required in .*tsconfig\.server\.json/);
   writeFileSync(join(root, "tsconfig.server.json"), JSON.stringify(strict));
@@ -262,12 +264,12 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
   const bundle = deriveAll(root);
   const text = object({ text: { type: "string" } });
   assert.deepEqual(bundle.files, {
-    "server.ts": { hello: { description: "Say hello.", text: true } },
+    "server.ts": { hello: { description: "Say hello.", inputSchema: object({ cents: { type: "integer" } }), text: true } },
     "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, text: true }, shout: { description: "Shout text.", inputSchema: text, text: true } },
   });
-  assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"] });
+  assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"], "../server.ts": bundle.files["server.ts"] });
   writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/orders", $schema: "https://example.com" }));
-  assert.deepEqual(deriveAll(root), { ...bundle, servers: { "app.ts": { name: "com.example/orders" } } });
+  assert.deepEqual(deriveAll(root), { ...bundle, servers: { "app.ts": { name: "com.example/orders" }, "web/main.ts": { name: "com.example/orders" } } });
   mkdirSync(join(root, ".holon"));
   writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
   rmSync(join(root, "tsconfig.json"));
