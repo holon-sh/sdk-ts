@@ -50,6 +50,12 @@ const functions = {
 };
 // @ts-expect-error
 export const bare = new App({ ...about, functions: { ...functions, plain: greet } });
+export const fromManifest = new App({ functions });
+export const partialManifest = new App({ name: "com.example/orders", functions });
+// @ts-expect-error
+export const badName = new App({ name: 123, functions });
+// @ts-expect-error
+export const badDescription = new App({ description: 123, functions });
 
 const { functions: called } = await testApp(new App({ ...about, functions }));
 await called.greet({ name: "Ada", email: "ada@example.com" });

@@ -661,6 +661,90 @@ test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even 
   assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
 });
 
+test("an app reads omitted metadata from server.json beside its module or above src/ and rejects missing identity", async t => {
+  const root = temporary(t);
+  const appModule = JSON.stringify(import.meta.resolve("holon-sh/app"));
+  const infoOf = async (app: App) => {
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+    const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+    const response = await app.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) }));
+    const payload = await response.text();
+    const data = /^data: (.+)$/m.exec(payload)?.[1] ?? payload;
+    return JSON.parse(data).result.serverInfo;
+  };
+
+  const manifest = {
+    name: "com.example/from-manifest",
+    version: "1.2.3",
+    description: "Manifest description",
+    title: "Manifest Title",
+    websiteUrl: "https://manifest.example",
+  };
+
+  const flat = join(root, "flat");
+  mkdirSync(flat);
+  writeFileSync(join(flat, "server.json"), JSON.stringify(manifest));
+  writeFileSync(join(flat, "server.mjs"), `import { App } from ${appModule}; export default new App({ functions: {} });`);
+  const flatMod = await import(pathToFileURL(join(flat, "server.mjs")).href) as { default: App };
+  assert.deepEqual(await infoOf(flatMod.default), manifest);
+
+  const nested = join(root, "nested");
+  mkdirSync(join(nested, "src"), { recursive: true });
+  writeFileSync(join(nested, "server.json"), JSON.stringify(manifest));
+  writeFileSync(
+    join(nested, "src", "server.mjs"),
+    `import { App } from ${appModule}; export default new App({ name: "com.example/override", title: "Custom", functions: {} });`,
+  );
+  const nestedMod = await import(pathToFileURL(join(nested, "src", "server.mjs")).href) as { default: App };
+  assert.deepEqual(await infoOf(nestedMod.default), {
+    ...manifest,
+    name: "com.example/override",
+    title: "Custom",
+  });
+
+  const emptyOverride = join(root, "empty-override");
+  mkdirSync(emptyOverride);
+  writeFileSync(join(emptyOverride, "server.json"), JSON.stringify(manifest));
+  writeFileSync(join(emptyOverride, "server.mjs"), `import { App } from ${appModule}; export default new App({ name: "   ", functions: {} });`);
+  await assert.rejects(import(pathToFileURL(join(emptyOverride, "server.mjs")).href), { name: "TypeError", message: /App requires name/ });
+
+  const broken = join(root, "broken");
+  mkdirSync(broken);
+  writeFileSync(join(broken, "server.json"), "[]");
+  writeFileSync(join(broken, "server.mjs"), `import { App } from ${appModule}; export default new App({ functions: {} });`);
+  await assert.rejects(import(pathToFileURL(join(broken, "server.mjs")).href), { name: "TypeError", message: /must contain a JSON object/ });
+
+  assert.throws(() => new App({ functions: {} }), { name: "TypeError", message: /App requires name, version, description/ });
+  assert.throws(() => new App({ ...about, version: "  ", functions: {} }), { name: "TypeError", message: /App requires version/ });
+
+  const sandbox = join(root, "sandbox", "src");
+  mkdirSync(sandbox, { recursive: true });
+  const deniedScript = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { SourceTextModule, SyntheticModule } from "node:vm";
+import { pathToFileURL } from "node:url";
+import * as app from ${appModule};
+const denied = Object.assign(new Error("Access denied"), { code: "ERR_ACCESS_DENIED" });
+const parentManifest = ${JSON.stringify(join(root, "sandbox", "server.json"))};
+const originalRead = fs.readFileSync;
+Object.defineProperty(fs, "readFileSync", {
+  value(path, ...rest) {
+    if (String(path) === parentManifest) throw denied;
+    return originalRead.call(fs, path, ...rest);
+  },
+});
+syncBuiltinESMExports();
+const server = new SourceTextModule(\`
+  import { App } from "holon-sh/app";
+  export default new App({ name: "com.example/sandbox", version: "1.0.0", description: "Sandboxed", functions: {} });
+\`, { identifier: pathToFileURL(${JSON.stringify(join(sandbox, "server.ts"))}).href });
+await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
+await server.evaluate();
+await server.namespace.default.createServer().close();`;
+  execFileSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", deniedScript]);
+});
+
 test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
   const script = `
 import fs from "node:fs";
