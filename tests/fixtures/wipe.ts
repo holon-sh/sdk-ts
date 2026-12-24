@@ -24,5 +24,5 @@ const confirm = (input: { table: string }, { principal }: Context) => {
   if (principal) principal.subject = "eve";
   return prompt;
 };
-export const wipe = app.fn.destructive(wiping, { confirm });
-export const purge = app.fn.destructive(wiping, { confirm });
+export const wipe = app.fn.write(wiping, { confirm });
+export const purge = app.fn.write(wiping, { confirm });
