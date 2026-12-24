@@ -155,6 +155,7 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(): { a: string } | undefined => undefined", "result: cannot be undefined"],
   ["(): string | undefined => undefined", "result: cannot be undefined"],
   ['(): string & Minimum<5> & Pattern<"["> => ""', "result: minimum only applies to number", "result: Invalid regular expression"],
+  ['(): ("ok" | "queued") & MaxLength<3> => "ok"', 'result: "queued" does not satisfy its constraints'],
   ["(): `x-${string}` => 'x-1'", "result: template literal type is not checked"],
   ["(): any => ''", "result: any says nothing"],
   ["(): string[] => []", "result: must be an object"],
