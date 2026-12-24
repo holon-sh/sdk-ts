@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
@@ -339,7 +339,12 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   while (!existsSync(join(directory, "tsconfig.json")) && dirname(directory) !== directory) directory = dirname(directory);
   const config = join(directory, "tsconfig.json");
   if (!existsSync(config)) throw new Error(`reading functions from their types needs a tsconfig.json in ${root}`);
-  const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
+  const excluded = (path: string): boolean => {
+    if (wanted) return false;
+    const rel = relative(root, path);
+    return isAbsolute(rel) || /^\.\.(?:[/\\]|$)/.test(rel) || /\.(?:test|spec)\.[cm]?tsx?$/.test(path) || /(?:^|[/\\])(?:__tests__|tests?)[/\\]/.test(rel);
+  };
+  const failing = (path: string) => !wanted || path === wanted;
   const { ast } = typescript;
   const files: ReturnType<typeof readProjects> = new Map();
   const client = new typescript.api.API({ cwd: directory });
@@ -352,7 +357,11 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
       for (const { path } of program.getProjectReferences() ?? []) {
         configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       }
-      const own = program.getSourceFileNames().filter(name => !/node_modules[/\\]/.test(relative(directory, name))).map(name => ({ path: resolve(name), text: readFileSync(name, "utf8") }));
+      const own = program.getSourceFileNames()
+        .filter(name => !/node_modules[/\\]/.test(relative(directory, name)))
+        .map(name => resolve(name))
+        .filter(path => !excluded(path))
+        .map(path => ({ path, text: readFileSync(path, "utf8") }));
       const homes = new Set(program.getSourceFileNames()
         .filter(name => !/node_modules[/\\]/.test(name))
         .flatMap(name => program.getSourceFile(name)!.statements.filter(ast.isImportDeclaration))
@@ -395,11 +404,12 @@ export function derive(file: string): Signatures {
 
 /** Reads every file in `root` that declares an app or functions, as `.holon/signatures.json` holds them. */
 export function deriveAll(root: string): DerivedBundle {
+  const base = resolve(root);
   const files: Record<string, Signatures> = {};
   const hashes: Record<string, string> = {};
   const servers: Record<string, ServerDefaults> = {};
-  for (const [path, { text, signatures }] of readProjects(resolve(root))) {
-    const key = relative(root, path).split(sep).join("/");
+  for (const [path, { text, signatures }] of readProjects(base)) {
+    const key = relative(base, path).split(sep).join("/");
     const server = /\bnew App\b/.test(text) ? readServerDefaults(path) : undefined;
     if (Object.keys(signatures).length) [files[key], hashes[key]] = [signatures, hashOf(text)];
     if (server) servers[key] = server;

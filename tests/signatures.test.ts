@@ -268,7 +268,7 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
     "server.ts": { hello: { description: "Say hello.", inputSchema: object({ cents: { type: "integer" } }), text: true } },
     "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, text: true }, shout: { description: "Shout text.", inputSchema: text, text: true } },
   });
-  assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"], "../server.ts": bundle.files["server.ts"] });
+  assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"] });
   writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/orders", $schema: "https://example.com" }));
   assert.deepEqual(deriveAll(root), { ...bundle, servers: { "app.ts": { name: "com.example/orders" } } });
   mkdirSync(join(root, ".holon"));
@@ -281,6 +281,50 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
   assert.deepEqual((await client.listTools()).tools.map(({ name, description }) => [name, description]), [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]]);
   writeFileSync(join(root, "tools/echo.ts"), readFileSync(join(root, "tools/echo.ts"), "utf8").replace("const echo", "const repeat"));
   await assert.rejects(import(`${pathToFileURL(join(root, "tools/echo.ts"))}?changed`), /needs a tsconfig\.json in /);
+});
+
+test("deriveAll excludes test files and out-of-root sibling files while derive still reads test files directly", t => {
+  const root = project(t, {
+    "tsconfig.json": { compilerOptions, include: ["apps/**/*.ts"] },
+    "apps/orders/server.ts": `import { App } from "holon-sh/app";
+const app = ${made};
+/** Greet someone. */
+export const greet = app.fn.read(({ name }: { name: string }): string => name);
+export default app;
+`,
+    "apps/orders/server.test.ts": `import { App } from "holon-sh/app";
+const fixture = ${made};
+/** Fixture ping. */
+export const ping = fixture.fn.read((): string => "ok");
+`,
+    "apps/orders/broken.spec.ts": `import { App } from "holon-sh/app";
+const fixture = ${made};
+export const undocumented = fixture.fn.read((input: any): void => {});
+`,
+    "apps/orders/tests/helper.ts": `import { App } from "holon-sh/app";
+const fixture = ${made};
+export const bad = fixture.fn.read((input: any): void => {});
+`,
+    "apps/orders/__tests__/cases.ts": `import { App } from "holon-sh/app";
+const fixture = ${made};
+export const bad2 = fixture.fn.read((input: any): void => {});
+`,
+    "apps/billing/server.ts": `import { App } from "holon-sh/app";
+const app = ${made};
+/** Charge customer. */
+export const charge = app.fn.read((): string => "charged");
+export const broken = app.fn.read((input: any): void => {});
+`,
+  });
+  const orders = join(root, "apps/orders");
+  const bundle = deriveAll(orders);
+  assert.deepEqual(Object.keys(bundle.files), ["server.ts"]);
+  assert.deepEqual(bundle.files["server.ts"], {
+    greet: { description: "Greet someone.", inputSchema: object({ name: { type: "string" } }), text: true },
+  });
+  assert.deepEqual(derive(join(orders, "server.test.ts")), {
+    ping: { description: "Fixture ping.", text: true },
+  });
 });
 
 test("a function that its app cannot run is refused at its line", async t => {
