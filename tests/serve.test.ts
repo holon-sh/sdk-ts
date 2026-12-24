@@ -83,6 +83,42 @@ test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Ma
   assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
 });
 
+test("serve resolves static files and index.md from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
+  const root = temporary(t);
+  const dist = join(root, "dist");
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${dist}/`) });
+  assert.equal((await get(origin, "/")).status, 404);
+
+  mkdirSync(join(dist, "web"), { recursive: true });
+  mkdirSync(join(dist, "mcp"), { recursive: true });
+  writeFileSync(join(dist, "web", "index.html"), "<h1>Web</h1>");
+  writeFileSync(join(dist, "web", "index.md"), "# Web\n");
+  writeFileSync(join(dist, "web", "app.js"), "boot();");
+  writeFileSync(join(dist, "mcp", "index.html"), "<h1>MCP</h1>");
+  writeFileSync(join(dist, "sibling.txt"), "outside web");
+  symlinkSync(join(dist, "mcp", "index.html"), join(dist, "web", "escape"));
+
+  const html = await globalThis.fetch(`${origin}/`);
+  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
+  assert.equal(await html.text(), "<h1>Web</h1>");
+  assert.deepEqual(await get(origin, "/app.js"), { status: 200, type: "text/javascript; charset=utf-8", sniffing: "nosniff", body: "boot();" });
+  assert.equal(await (await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown" } })).text(), "# Web\n");
+  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
+  assert.equal(missing.status, 404);
+  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
+  assert.equal((await get(origin, "/sibling.txt")).status, 404);
+  assert.equal((await get(origin, "/escape")).status, 404);
+
+  const outside = join(root, "outside");
+  const linked = join(root, "linked");
+  mkdirSync(outside);
+  mkdirSync(linked);
+  writeFileSync(join(outside, "index.html"), "<h1>Secret</h1>");
+  symlinkSync(outside, join(linked, "web"));
+  const safeOrigin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
+  assert.equal((await get(safeOrigin, "/")).status, 404);
+});
+
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });

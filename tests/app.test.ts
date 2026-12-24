@@ -638,6 +638,29 @@ test("an app serves the page that its directory, file or Page is, and what setup
   await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes(dist));
 });
 
+test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even when built after construction", async t => {
+  const root = temporary(t);
+  const dist = join(root, "dist");
+  const app = new App({ ...about, page: new URL("./dist/", pathToFileURL(`${root}/`)), functions: {} });
+  const origin = await start(t, { default: app });
+  const client = await connectClient(t, `${origin}/mcp`);
+
+  assert.equal((await fetch(origin)).status, 404);
+  await assert.rejects(client.readResource({ uri: "ui://page" }), ({ message }: Error) => /page has not been built/.test(message) && !message.includes(root));
+
+  mkdirSync(join(dist, "mcp"), { recursive: true });
+  mkdirSync(join(dist, "web"), { recursive: true });
+  writeFileSync(join(dist, "mcp", "index.html"), "<h1>MCP</h1>");
+  writeFileSync(join(dist, "web", "index.html"), "<h1>Web</h1>");
+  writeFileSync(join(dist, "web", "app.js"), "console.log('web');");
+  writeFileSync(join(dist, "sibling.txt"), "outside web");
+
+  assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), { contents: [{ text: "<h1>MCP</h1>" }] });
+  assert.equal(await (await fetch(origin)).text(), "<h1>Web</h1>");
+  assert.equal(await (await fetch(`${origin}/app.js`)).text(), "console.log('web');");
+  assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
+});
+
 test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
   const script = `
 import fs from "node:fs";
