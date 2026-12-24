@@ -326,6 +326,7 @@ function signaturesOf(file: string, mapped?: string): Signatures {
 }
 
 function frozenServerDefaults(file: string, mapped?: string) {
+  if (!Object.hasOwn(JS_TO_TS, extname(file))) return undefined;
   const found = findDiskBundle(file);
   if (!found?.bundle.servers) return undefined;
   const text = existsSync(file) ? readFileSync(file, "utf8") : undefined;
@@ -579,14 +580,19 @@ export class App implements McpHttpHandler {
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
   constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
-    const { file, mapped } = calledFrom();
-    const given = givenBundle();
-    const written = given
-      ? (() => {
-          const key = resolveBundleKey(given.servers, process.cwd(), file, mapped, "holon.signatures");
-          return key ? given.servers?.[key] : undefined;
-        })()
-      : readServerDefaults(file) ?? frozenServerDefaults(file, mapped);
+    const needsDefaults = [name, version, description, title, websiteUrl].some(value => value === undefined);
+    const written = !needsDefaults
+      ? undefined
+      : (() => {
+          const { file, mapped } = calledFrom();
+          const given = givenBundle();
+          return given
+            ? (() => {
+                const key = resolveBundleKey(given.servers, process.cwd(), file, mapped, "holon.signatures");
+                return key ? given.servers?.[key] : undefined;
+              })()
+            : readServerDefaults(file) ?? frozenServerDefaults(file, mapped);
+        })();
     const identity = {
       name: name ?? written?.name ?? "",
       version: version ?? written?.version ?? "",

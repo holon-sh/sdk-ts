@@ -451,6 +451,37 @@ export default app;
   t.after(() => client3.close());
   assert.deepEqual((await client3.listTools()).tools.map(({ name }) => name), ["ping"]);
 
+  // 5b. Fully configured compiled app skips ambiguous frozen server defaults, and deleted server.json is not resurrected on .ts runs
+  const explicitRoot = project(t, {
+    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
+    "src/app.ts": `import { App } from "holon-sh/app";
+export const app = new App({ name: "com.example/explicit", version: "1.0.0", description: "Explicit", title: "Explicit", websiteUrl: "https://example.com" });
+/** Ping. */
+export const ping = app.fn.read((): string => "pong");
+export default app;
+`,
+  });
+  const explicitBundle = deriveAll(explicitRoot);
+  explicitBundle.servers = { "app.ts": { name: "a" }, "src/app.ts": { name: "b" } };
+  mkdirSync(join(explicitRoot, ".holon"));
+  writeFileSync(join(explicitRoot, ".holon/signatures.json"), JSON.stringify(explicitBundle));
+  execFileSync(tsc, ["-p", join(explicitRoot, "tsconfig.json")]);
+  rmSync(join(explicitRoot, "src"), { recursive: true, force: true });
+  rmSync(join(explicitRoot, "tsconfig.json"));
+  const { default: explicitApp } = await load(join(explicitRoot, "dist/app.js"));
+  const client3b = await testApp(explicitApp);
+  t.after(() => client3b.close());
+  assert.deepEqual((await client3b.listTools()).tools.map(({ name }) => name), ["ping"]);
+
+  const deletedManifestRoot = project(t, {
+    "server.json": { name: "com.example/temp", version: "0.1.0", description: "Temp" },
+    "server.ts": `import { App } from "holon-sh/app";\nexport default new App({ setup() {} });\n`,
+  });
+  mkdirSync(join(deletedManifestRoot, ".holon"));
+  writeFileSync(join(deletedManifestRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(deletedManifestRoot)));
+  rmSync(join(deletedManifestRoot, "server.json"));
+  await assert.rejects(load(join(deletedManifestRoot, "server.ts")), /App requires name, version, description/);
+
   // 6. Custom outDir and rootDir resolved via source map (both with and without --enable-source-maps) after sources are removed
   const mappedRoot = project(t, {
     "tsconfig.json": {
