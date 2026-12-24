@@ -234,6 +234,56 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
   }
 });
 
+test("derive rejects invalid constraint bounds, unsatisfiable constrained literals, and non-optional Json | undefined, and preserves array intersections", async t => {
+  const cases: [declared: string, ...why: string[]][] = [
+    ["(input: { a: string & MinLength<-1>; b: string & MinLength<1.5>; c: string & MaxLength<-2> }): void => {}", "input.a: minLength must be a non-negative integer, not -1", "input.b: minLength must be a non-negative integer, not 1.5", "input.c: maxLength must be a non-negative integer, not -2"],
+    ["(input: { a: string[] & MinItems<-1>; b: string[] & MaxItems<1.5> }): void => {}", "input.a: minItems must be a non-negative integer, not -1", "input.b: maxItems must be a non-negative integer, not 1.5"],
+    ["(input: { a: number & ExclusiveMinimum<5> & ExclusiveMaximum<5>; b: number & ExclusiveMinimum<10> & ExclusiveMaximum<5>; c: number & Minimum<5> & ExclusiveMaximum<5>; d: number & ExclusiveMinimum<5> & Maximum<5>; e: number & Integer & ExclusiveMinimum<0> & ExclusiveMaximum<1> }): void => {}", "input.a: unsatisfiable bounds: more than 5 and less than 5", "input.b: unsatisfiable bounds: more than 10 and less than 5", "input.c: unsatisfiable bounds: at least 5 and less than 5", "input.d: unsatisfiable bounds: more than 5 and at most 5", "input.e: unsatisfiable bounds: more than 0 and less than 1"],
+    ["(input: { a: Json | undefined }): void => {}", "input.a: undefined is not JSON"],
+    ["(): { list: (Json | undefined)[] } => ({ list: [] })", "result.list[]: undefined is not JSON"],
+    ["(input: { a: (1.5 | 2.5) & Integer }): void => {}", "input.a: 1.5 does not satisfy its constraints", "input.a: 2.5 does not satisfy its constraints"],
+    ['(input: { a: ("not-an-email" | "ada@example.com") & Format<"email"> }): void => {}', 'input.a: "not-an-email" does not satisfy its constraints'],
+    ['(input: { a: ("toolong" | "ok") & MaxLength<2> }): void => {}', 'input.a: "toolong" does not satisfy its constraints'],
+    ["(input: { a: 5 & Minimum<10> }): void => {}", "input.a: 5 does not satisfy its constraints"],
+    ["(input: { a: string[] & [string] }): void => {}", "input.a: tuple is not supported"],
+  ];
+  const root = project(t, {
+    "app.ts": `${imports}export const app = ${made};\n`,
+    "bad.ts": `${imports}
+import { app } from "./app.ts";
+${cases.map(([declared], index) => `/** Bad ${index}. */\nexport const b${index} = app.fn.read(${declared});`).join("\n")}
+`,
+    "good.ts": `${imports}
+import { app } from "./app.ts";
+/** Accept valid constrained inputs. */
+export const accept = app.fn.read((input: {
+  emails: string[] & (string & Format<"email">)[];
+  known: ("ada@example.com" | "bob@example.com") & Format<"email">;
+  optionalJson?: Json;
+}): { ok: boolean } => ({ ok: true }));
+export default app;
+`,
+  });
+  const expected = cases.flatMap(([, ...why], index) => why.map(line => `${join(root, "bad.ts")}:${7 + 2 * index}: b${index} ${line}`));
+  assert.throws(() => derive(join(root, "bad.ts")), ({ message }: Error) => {
+    const lines = message.split("\n  ").slice(1);
+    assert.deepEqual(lines.map((line, index) => (line.startsWith(expected[index]!) ? expected[index] : line)), expected);
+    return true;
+  });
+
+  const derived = derive(join(root, "good.ts"));
+  assert.deepEqual(derived.accept!.inputSchema, object({
+    emails: { type: "array", items: { allOf: [{ type: "string" }, { type: "string", format: "email" }] } },
+    known: { type: "string", enum: ["ada@example.com", "bob@example.com"] },
+    optionalJson: {},
+  }, ["emails", "known"]));
+  const { default: app } = await import(pathToFileURL(join(root, "good.ts")).href);
+  const client = await testApp(app);
+  t.after(() => client.close());
+  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["not-an-email"], known: "ada@example.com" } })).isError, true);
+  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], known: "ada@example.com" } })).structuredContent, { ok: true });
+});
+
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {
   const strict = { compilerOptions, include: ["server.ts"] };
   const root = project(t, {

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./app.js";
@@ -36,16 +37,32 @@ const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype),
 
 const DEEPEST = 64;
 
+const validator = new CfWorkerJsonSchemaValidator();
+
+const bound = (keyword: string, values: string[]): number[] =>
+  values.map(raw => {
+    const value = Number(raw);
+    if (!Number.isFinite(value)) throw new Error(`${keyword} must be a finite number, not ${raw}`);
+    return value || 0;
+  });
+
+const count = (keyword: string, values: string[]): number[] =>
+  values.map(raw => {
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${keyword} must be a non-negative integer, not ${raw}`);
+    return value || 0;
+  });
+
 const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType }> = {
   integer: { on: "number", schema: () => ({ type: "integer" }) },
-  minimum: { on: "number", schema: values => ({ minimum: Math.max(...values.map(Number)) }) },
-  maximum: { on: "number", schema: values => ({ maximum: Math.min(...values.map(Number)) }) },
-  exclusiveMinimum: { on: "number", schema: values => ({ exclusiveMinimum: Math.max(...values.map(Number)) }) },
-  exclusiveMaximum: { on: "number", schema: values => ({ exclusiveMaximum: Math.min(...values.map(Number)) }) },
-  minLength: { on: "string", schema: values => ({ minLength: Math.max(...values.map(Number)) }) },
-  maxLength: { on: "string", schema: values => ({ maxLength: Math.min(...values.map(Number)) }) },
-  minItems: { on: "array", schema: values => ({ minItems: Math.max(...values.map(Number)) }) },
-  maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...values.map(Number)) }) },
+  minimum: { on: "number", schema: values => ({ minimum: Math.max(...bound("minimum", values)) }) },
+  maximum: { on: "number", schema: values => ({ maximum: Math.min(...bound("maximum", values)) }) },
+  exclusiveMinimum: { on: "number", schema: values => ({ exclusiveMinimum: Math.max(...bound("exclusiveMinimum", values)) }) },
+  exclusiveMaximum: { on: "number", schema: values => ({ exclusiveMaximum: Math.min(...bound("exclusiveMaximum", values)) }) },
+  minLength: { on: "string", schema: values => ({ minLength: Math.max(...count("minLength", values)) }) },
+  maxLength: { on: "string", schema: values => ({ maxLength: Math.min(...count("maxLength", values)) }) },
+  minItems: { on: "array", schema: values => ({ minItems: Math.max(...count("minItems", values)) }) },
+  maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...count("maxItems", values)) }) },
   format: {
     on: "string",
     schema: ([format, ...others]) => {
@@ -116,6 +133,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   function constrained(base: JsonSchemaType, type: Api.Type, where: string): JsonSchemaType {
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     if (!constraints) return base;
+    let valid = true;
     const schema: JsonSchemaType = { ...base };
     for (const keyword of membersOf(constraints)) {
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
@@ -125,15 +143,48 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
         if (!values.length) throw new Error(`${keyword.name} needs a literal type; add \`as const\` to the value it comes from`);
         Object.assign(schema, described(values));
       } catch (error) {
+        valid = false;
         refuse(where, error instanceof Error ? error.message : String(error));
       }
     }
+    const lower =
+      schema.minimum !== undefined && (schema.exclusiveMinimum === undefined || schema.minimum > schema.exclusiveMinimum)
+        ? { value: schema.minimum, exclusive: false }
+        : schema.exclusiveMinimum !== undefined
+          ? { value: schema.exclusiveMinimum, exclusive: true }
+          : undefined;
+    const upper =
+      schema.maximum !== undefined && (schema.exclusiveMaximum === undefined || schema.maximum < schema.exclusiveMaximum)
+        ? { value: schema.maximum, exclusive: false }
+        : schema.exclusiveMaximum !== undefined
+          ? { value: schema.exclusiveMaximum, exclusive: true }
+          : undefined;
+    if (lower && upper) {
+      const empty =
+        lower.value > upper.value ||
+        ((lower.exclusive || upper.exclusive) && lower.value === upper.value) ||
+        (schema.type === "integer" &&
+          (lower.exclusive ? Math.floor(lower.value) + 1 : Math.ceil(lower.value)) >
+            (upper.exclusive ? Math.ceil(upper.value) - 1 : Math.floor(upper.value)));
+      if (empty) {
+        valid = false;
+        refuse(where, `unsatisfiable bounds: ${lower.exclusive ? "more than" : "at least"} ${lower.value} and ${upper.exclusive ? "less than" : "at most"} ${upper.value}`);
+      }
+    }
     for (const [least = -Infinity, most = Infinity] of [
-      [schema.minimum, schema.maximum],
       [schema.minLength, schema.maxLength],
       [schema.minItems, schema.maxItems],
     ]) {
-      if (least > most) refuse(where, `unsatisfiable bounds: at least ${least} and at most ${most}`);
+      if (least > most) {
+        valid = false;
+        refuse(where, `unsatisfiable bounds: at least ${least} and at most ${most}`);
+      }
+    }
+    if (valid && "const" in base) {
+      if (!validator.getValidator(schema)(base.const).valid) {
+        refuse(where, `${JSON.stringify(base.const)} does not satisfy its constraints`);
+      }
+      return base;
     }
     return schema;
   }
@@ -152,6 +203,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     function schemaOf(type: Api.Type, where: string, depth: number, optional = false): JsonSchemaType {
       const { flags } = type;
       const inside = depth + 1;
+      if (type.isUnionType() && !optional && present(type).length < type.getTypes().length) {
+        return refuse(where, "undefined is not JSON; use an optional property (`?`) or `| null`");
+      }
       if (isJson(type)) return {};
       if (depth > DEEPEST) throw new Error(`${lineOf(reading)}: ${place}: a type in it nests without end; use Json of ${HOME} for free-form JSON`);
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
@@ -165,15 +219,26 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (flags & TypeFlags.Null) return { type: "null" };
 
       if (type.isIntersectionType()) {
-        const base = type.getTypes().find(part => !(part.flags & TypeFlags.Object) || checker.isArrayType(part));
+        const parts = type.getTypes();
+        if (parts.some(part => checker.isTupleType(part))) return refuse(where, "tuple is not supported; use an object with named members");
+        const arrays = parts.filter(part => checker.isArrayType(part));
+        if (arrays.length) {
+          const items = arrays.map(array => schemaOf(checker.getTypeArguments(array as Api.TypeReference)[0]!, `${where}[]`, inside));
+          const seen = new Set<string>();
+          const unique = items.filter(item => {
+            const key = JSON.stringify(item);
+            return seen.has(key) ? false : (seen.add(key), true);
+          });
+          return constrained({ type: "array", items: unique.length === 1 ? unique[0]! : { allOf: unique } }, type, where);
+        }
+        const base = parts.find(part => !(part.flags & TypeFlags.Object));
         if (base) return constrained(schemaOf(base, where, inside), type, where);
       }
 
       if (type.isUnionType()) {
         const parts = present(type);
-        if (!optional && parts.length < type.getTypes().length) return refuse(where, "undefined is not JSON; use an optional property (`?`) or `| null`");
         const schemas = parts.map(part => schemaOf(part, where, inside));
-        const literals = schemas.filter(schema => "const" in schema).map(schema => schema.const);
+        const literals = [...new Set(schemas.filter(schema => "const" in schema).map(schema => schema.const))];
         const kinds = new Set(literals.map(value => typeof value));
         const named: JsonSchemaType =
           kinds.size === 1 && kinds.has("boolean") && literals.length === 2
