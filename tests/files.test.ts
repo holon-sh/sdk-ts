@@ -16,6 +16,7 @@ const schema = {
     more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
     bag: { type: "object", properties: { named: { type: "string" } }, additionalProperties: { $ref: "#/$defs/file" } },
     checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] },
+    bucket: { type: "string", "x-mcp-header": "Bucket" },
   },
   $defs: { file: fileInput },
 };
@@ -25,13 +26,13 @@ interface Call { args: { file: FileArgument; more: FileArgument[] }; requestStat
 interface Stored { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }
 type Reply = CallToolResult | InputRequiredResult;
 
-async function files(t: TestContext, { settings, tool, storage = () => [200], inputSchema = schema }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?]; inputSchema?: Record<string, unknown> }) {
+async function files(t: TestContext, { settings, tool, storage = () => [200] }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?] }) {
   const calls: Call[] = [];
   const stored: Stored[] = [];
   const callHeaders: IncomingHttpHeaders[] = [];
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: settings } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(inputSchema) }, async (args, ctx) => {
+    server.registerTool("save", { inputSchema: fromJsonSchema(schema) }, async (args, ctx) => {
       const call = { args: args as Call["args"], requestState: ctx.mcpReq.requestState() as string | undefined, inputResponses: ctx.mcpReq.inputResponses };
       calls.push(call);
       return tool(call);
@@ -55,7 +56,7 @@ async function files(t: TestContext, { settings, tool, storage = () => [200], in
   const endpoint = await listen(t, http, () => handler.close());
   const origin = endpoint.slice(0, -"/mcp".length);
   const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
+    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
     t.after(() => client.close());
     return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
   };
@@ -100,11 +101,20 @@ test("small files travel inline with their digest when the schema requires it, a
   assert.equal(server.calls.length, 1);
 });
 
+test("a file argument is found behind a chain of schema references too long to follow by recursion", { timeout: 10000 }, async t => {
+  const { origin, calls } = await files(t, { settings: { maxInlineBytes: 8 }, tool: () => text("saved") });
+  const length = 20000;
+  const $defs = Object.fromEntries(Array.from({ length }, (_, index) => [index, index + 1 < length ? { $ref: `#/$defs/${index + 1}` } : fileInput]));
+  const inputSchema = { type: "object", properties: { file: { $ref: "#/$defs/0" } }, $defs };
+  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint: `${origin}/mcp` } });
+  t.after(() => client.close());
+  await client.tools.save({ file: new Blob(["hello"]) });
+  assert.partialDeepStrictEqual(calls, [{ args: { file: { size: 5, data: Buffer.from("hello").toString("base64") } } }]);
+});
+
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
-  const routedSchema = { ...schema, properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } } };
   const server = await files(t, {
     settings: { upload: {} },
-    inputSchema: routedSchema,
     tool: ({ args, requestState }) => requestState === "state"
       ? text("saved")
       : uploadRequired([
@@ -209,6 +219,7 @@ test("downloads are fetched through handles that check their target, size and di
     tool: () => ({ ...text("Exported."), _meta: { [EXTENSION]: { downloads: [
       target("good.csv", 7, sha256("a,b\n1,2")), target("long.csv", 6), target("forged.csv", 7, sha256("other")),
       { ...target("elsewhere.csv", 7), url: "https://storage.example/d" },
+      { ...target("beside.csv", 7), url: undefined, path: "/beside.csv" },
       { ...target("sizeless.csv", 7), size: "7" },
       { ...target("undigested.csv", 7), digest: { algorithm: "md5", value: "x" } },
     ] }, kept: true } }),
@@ -216,12 +227,18 @@ test("downloads are fetched through handles that check their target, size and di
   const result = await server.app().save({});
   assert.deepEqual([EXTENSION in (result._meta ?? {}), result._meta?.kept], [false, true]);
   const [good, long, forged, elsewhere] = result.downloads ?? [];
-  assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7]]);
+  assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7], ["beside.csv", 7]]);
   const blob = await good.blob();
   assert.deepEqual([await blob.text(), blob.type], ["a,b\n1,2", "text/csv"]);
   await assert.rejects(long.blob());
   await assert.rejects(forged.blob());
   await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
+
+  // An environment-bound client fetches files with undici's own fetch, not the global one.
+  environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
+  const { files: bound } = createApps({ name: "script", version: "1" }, { files: null });
+  const { downloads } = await bound.callTool({ name: "save", arguments: {} }) as CompleteResult<unknown>;
+  assert.equal(await (await downloads!.at(-1)!.blob()).text(), "a,b\n1,2");
 });
 
 test("a server that asks for consent at discovery gets a file's bytes only after consent, and never with state bound to the call without them", { timeout: 10000 }, async t => {
@@ -239,7 +256,7 @@ test("a server that asks for consent at discovery gets a file's bytes only after
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: () => { discovery = then; return { action: "accept" }; }, ...options });
+    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);

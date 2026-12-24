@@ -15,9 +15,6 @@
   "bin": {
     "holon-serve": "./dist/holon-serve.js"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "exports": {
     "./runtime": {
       "types": "./dist/runtime.d.ts",
@@ -82,7 +79,7 @@
     "src"
   ],
   "scripts": {
-    "build": "node scripts/build.ts && tsc",
+    "build": "rm -rf dist && cp ../../LICENSE ../../README.md . && tsc",
     "prepack": "npm run build"
   },
   "dependencies": {

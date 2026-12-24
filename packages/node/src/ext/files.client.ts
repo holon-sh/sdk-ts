@@ -28,6 +28,7 @@ type Json = Record<string, unknown>;
 interface FileInput { id: string; name?: string; mimeType: string; size: number; digest?: { algorithm: "sha-256"; value: string }; data?: string }
 interface Attachment { blob: Blob; input: FileInput }
 type Files = Map<string, Attachment>;
+type Settings = Json | "deferred";
 
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -39,7 +40,7 @@ function refuse(reason: string): never {
   throw new Error(reason);
 }
 
-async function discoverSettings(connection: Connection, options?: CallOptions): Promise<Json | undefined | "deferred"> {
+async function discoverSettings(connection: Connection, options?: CallOptions): Promise<Settings | undefined> {
   options?.signal?.throwIfAborted();
   try {
     const advertised = (await connection.capabilities(options))?.extensions?.[EXTENSION];
@@ -61,26 +62,27 @@ const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
 
 function expand(schemas: unknown[], root: unknown): Json[] {
   const seen = new Set<Json>();
-  const pending = schemas.slice().reverse();
+  // A stack of its own, because a long chain of references would overflow the call stack.
+  const pending = schemas.toReversed();
   while (pending.length) {
     const schema = pending.pop();
     if (!isObject(schema) || seen.has(schema)) continue;
     seen.add(schema);
     const target = typeof schema.$ref === "string" && schema.$ref.startsWith("#") ? resolve(root, schema.$ref) : undefined;
-    const children = [target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)];
-    // Push in reverse so the reference and alternatives are visited in their original order.
-    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    // Pushed in reverse, so the reference and then the alternatives are visited in their order.
+    for (const child of [target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)].reverse()) pending.push(child);
   }
   return [...seen];
 }
 
-interface Found { blob: Blob; schema: Json; input: FileInput }
+interface Found extends Attachment { schema: Json }
 
 function replace(value: unknown, schemas: unknown[], root: unknown, path: string, found: Found[], label: string): unknown {
   if (value instanceof Blob) {
     const schema = expand(schemas, root).find(schema => "x-mcp-file" in schema);
     if (!schema) throw new Error(`${label}: the Blob at ${path || "/"} is not a file argument of the tool; the tool was not called.`);
-    const input = {} as FileInput;
+    const name = baseName((value as { name?: unknown }).name);
+    const input: FileInput = { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: value.type || "application/octet-stream", size: value.size };
     found.push({ blob: value, schema, input });
     return input;
   }
@@ -124,25 +126,22 @@ function baseName(name: unknown): string | undefined {
 type DeferredFiles = () => Promise<DeferredFiles | undefined>;
 
 export async function prepare(args: Json | undefined, { label, connection, schema, options }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown>; options?: CallOptions }): Promise<{ arguments: Json | undefined; files: Files; finish?: DeferredFiles }> {
-  const files: Files = new Map();
-  if (!contains(args)) return { arguments: args, files };
+  if (!contains(args)) return { arguments: args, files: new Map() };
   if (!connection) throw new Error(`${label}: file arguments need an endpoint binding; the tool was not called.`);
-  const server = await discoverSettings(connection, options);
-  if (!server) throw new Error(`${label}: the server does not accept files; the tool was not called.`);
+  const discover = async () => await discoverSettings(connection, options) ?? refuse(`${label}: the server does not accept files; the tool was not called.`);
+  const server = await discover();
   const root = await schema(connection);
   const found: Found[] = [];
   const replaced = replace(args, [root], root, "", found, label) as Json;
   await Promise.all(found.map(async ({ blob, schema, input }) => {
     const descriptor = present(schema["x-mcp-file"]) ?? {};
-    const name = baseName((blob as { name?: unknown }).name);
-    if (typeof descriptor.maxSize === "number" && blob.size > descriptor.maxSize) throw new Error(`${label}: ${quoted(name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
-    Object.assign(input, { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: blob.type || "application/octet-stream", size: blob.size });
+    if (typeof descriptor.maxSize === "number" && blob.size > descriptor.maxSize) throw new Error(`${label}: ${quoted(input.name)} is ${blob.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
     if (list(schema.required).includes("digest")) input.digest = { algorithm: "sha-256", value: await sha256(blob) };
-    files.set(input.id, { blob, input });
   }));
-  const encodeInline = async (advertised: Json) => {
+  const encodeInline = async (advertised: Settings): Promise<DeferredFiles | undefined> => {
+    if (advertised === "deferred") return async () => encodeInline(await discover());
     let budget = typeof advertised.maxInlineBytes === "number" && Number.isSafeInteger(advertised.maxInlineBytes) && advertised.maxInlineBytes > 0 ? advertised.maxInlineBytes : 0;
-    for (const { blob, input } of [...files.values()].sort((a, b) => a.blob.size - b.blob.size)) {
+    for (const { blob, input } of found.toSorted((a, b) => a.blob.size - b.blob.size)) {
       if (blob.size === 0) continue;
       if (blob.size <= budget) {
         budget -= blob.size;
@@ -152,18 +151,7 @@ export async function prepare(args: Json | undefined, { label, connection, schem
       }
     }
   };
-  if (server !== "deferred") {
-    await encodeInline(server);
-    return { arguments: replaced, files };
-  }
-  const finish: DeferredFiles = async () => {
-    const resolved = await discoverSettings(connection, options);
-    if (resolved === "deferred") return finish;
-    if (!resolved) throw new Error(`${label}: the server does not accept files; the tool was not called.`);
-    await encodeInline(resolved);
-    return undefined;
-  };
-  return { arguments: replaced, files, finish };
+  return { arguments: replaced, files: new Map(found.map(file => [file.input.id, file])), finish: await encodeInline(server) };
 }
 
 interface Form { fileField: string; fields: Array<{ name: string; value: string }> }
@@ -272,7 +260,7 @@ const TYPE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:[ \t]*
 // encoding names and the filename as the WHATWG multipart/form-data algorithm does.
 function multipart({ fields, fileField }: Form, { blob, input }: Attachment): { body: Blob; type: string } {
   const boundary = `----holon${Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")}`;
-  const filename = (baseName(input.name) ?? "file").replaceAll('"', "%22").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  const filename = (input.name ?? "file").replaceAll('"', "%22").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
   const parts: Array<string | Blob> = fields.map(({ name, value }) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
   parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${fileField}"; filename="${filename}"\r\nContent-Type: ${TYPE.test(input.mimeType) ? input.mimeType : "application/octet-stream"}\r\n\r\n`, blob, `\r\n--${boundary}--\r\n`);
   return { body: new Blob(parts), type: `multipart/form-data; boundary=${boundary}` };
@@ -372,6 +360,6 @@ export async function downloads<R extends { resultType?: string; _meta?: object 
   if (result.resultType === "input_required" || !isObject(result._meta) || !(EXTENSION in result._meta)) return result;
   const { [EXTENSION]: meta, ...rest } = result._meta;
   const discovered = await discoverSettings(connection).catch(() => undefined);
-  const handles = discovered && discovered !== "deferred" ? list((meta as { downloads?: unknown } | null | undefined)?.downloads).flatMap(target => download(target, connection) ?? []) : [];
+  const handles = isObject(discovered) && isObject(meta) ? list(meta.downloads).flatMap(target => download(target, connection) ?? []) : [];
   return { ...result, _meta: rest, ...(handles.length > 0 && { downloads: handles }) };
 }
