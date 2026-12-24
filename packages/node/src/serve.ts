@@ -17,8 +17,8 @@ import { enterPlatformServe, holder, type Answering } from "./holder.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
-  default: { fetch(request: Request, options?: { authInfo?: AuthInfo }): Promise<Response>; close?(): Promise<void> };
-  /** The directory of the page's files, as a file URL. */
+  default: { fetch(request: Request, options?: { authInfo?: AuthInfo }): Promise<Response>; close?(): Promise<void>; frontend?: URL };
+  /** The directory of the page's files, as a file URL. Without it, the handler's own `frontend`. */
   frontend?: URL;
 }
 
@@ -37,18 +37,14 @@ export async function load(entry: string): Promise<App> {
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
  * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM.
  */
-export async function serve({ default: handler, frontend }: App): Promise<Server> {
+export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   const platform = HOLON_PLATFORM === "1";
   const shutdownTelemetry = await setupTelemetry();
-  const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
+  const answer = handle(app, { platform });
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
     res.on("close", () => server.listening || server.closeIdleConnections());
-    respond(handler, platform, directory, req, res).catch((error: unknown) => {
-      console.error(error);
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    });
+    answer(req, res);
   });
   server.listen(Number(PORT), HOST);
   await once(server, "listening");
@@ -57,7 +53,7 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
     const closing = new Promise(resolve => server.close(resolve));
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
-    await Promise.race([handler.close?.().catch((error: unknown) => console.error(error)), deadline]);
+    await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
     await closing;
     await shutdownTelemetry();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
@@ -72,6 +68,21 @@ export async function serve({ default: handler, frontend }: App): Promise<Server
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
   console.log(`Serving ${origin}/ with the MCP endpoint at ${origin}/mcp`);
   return server;
+}
+
+/**
+ * Answers a Node HTTP server's requests with an app, as `serve` does: the MCP endpoint at `/mcp` and `/mcp/<app>`, and
+ * the page's files everywhere else. With `platform`, the caller is read from the headers Holon sets, so only Holon may
+ * sit in front.
+ */
+export function handle({ default: handler, frontend = handler.frontend }: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
+  const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
+  return (req, res) =>
+    void respond(handler, platform, directory, req, res).catch((error: unknown) => {
+      console.error(error);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
 }
 
 const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {

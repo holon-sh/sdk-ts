@@ -4,6 +4,8 @@ import { isIP, type LookupFunction } from "node:net";
 import type * as undici from "undici";
 import { holder, isServingOnPlatform, type Answering } from "../holder.js";
 
+export { checkCall } from "../holder.js";
+
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
 export async function base64(blob: Blob): Promise<string> {
