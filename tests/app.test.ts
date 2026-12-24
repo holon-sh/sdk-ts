@@ -364,6 +364,29 @@ const drain: () => Promise<void> = shelf.fn.read(async (): Promise<void> => {
 const wait = shelf.fn.read(async (): Promise<void> => { watch(); await left; });
 /** Start only when awaited. */
 const query = shelf.fn.read((): PromiseLike<void> => ({ then: (...then) => Promise.resolve().then(raise).then(...then) }));
+/** Resolve through a custom thenable. */
+const queryOk = shelf.fn.read((): PromiseLike<{ cents: number }> & { cancel(): string; tag(): PromiseLike<{ cents: number }> } => {
+  let cancelled = false;
+  return {
+    cancel() { cancelled = true; return "cancelled"; },
+    tag() { return this; },
+    then(...then) { return Promise.resolve({ cents: cancelled ? 0 : 450 }).then(...then); },
+  };
+});
+/** Reject through a custom thenable. */
+const queryFail = shelf.fn.read((): PromiseLike<void> => ({ then: (...then) => Promise.reject(new Error("boom")).then(...then) }));
+/** Call a thenable read from a destructive function. */
+const outerQuery = shelf.fn(async (): Promise<void> => { await query(); });
+/** Write after a thenable read finishes. */
+const afterQuery = shelf.fn.write(async (): Promise<{ cents: number }> => {
+  const result = await queryOk();
+  reprice();
+  return result;
+});
+/** Confirm through a thenable that tries to write. */
+const withdrawThenable = shelf.fn.write((_: Confirmed): void => void changed.push("item"), {
+  confirm: () => ({ then: (...then: Parameters<PromiseLike<string>["then"]>) => Promise.resolve().then(() => (raise(), "Withdraw?")).then(...then) }) as Promise<string>,
+});
 /** Hide a refusal. */
 const hide = shelf.fn.read((): void => { try { raise(); } catch {} });
 /** Call a function that calls one too many. */
@@ -394,8 +417,10 @@ test("a function calls only functions of its own effect or weaker", async t => {
     [() => call(outer), `peek ${priceChanged}`],
     [() => call(wait), `wait ${priceChanged}`],
     [() => call(withdraw), `withdraw's confirm ${priceChanged}`],
+    [() => call(withdrawThenable), `withdrawThenable's confirm ${priceChanged}`],
     [() => call(show), `show's content ${priceChanged}`],
     [() => call(query), `query ${priceChanged}`],
+    [() => call(outerQuery), `query ${priceChanged}`],
     [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared destructive: false and called discard, which may be destructive"],
     [() => call(retire), "withdraw asks its caller first, so it runs only as a tool call"],
   ] as const) {
@@ -406,7 +431,24 @@ test("a function calls only functions of its own effect or weaker", async t => {
   await call(hide);
   assert.deepEqual(logged.mock.calls.map(({ arguments: [line] }) => line), [`hide ${priceChanged}`]);
   await assert.rejects(peek(), { message: `peek ${priceChanged}` });
+  await assert.rejects(async () => query(), { message: `query ${priceChanged}` });
+  await assert.rejects(outerQuery(), { message: `query ${priceChanged}` });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  await assert.rejects(async () => queryFail(), { message: "boom" });
+  await setTimeout(10);
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(await queryOk(), { cents: 450 });
+  const pending = queryOk();
+  assert.equal(pending.cancel(), "cancelled");
+  assert.deepEqual(await pending.tag(), { cents: 0 });
+  assert.deepEqual(await call(queryOk), { cents: 450 });
   assert.deepEqual(changed, []);
+  assert.deepEqual(await call(afterQuery), { cents: 450 });
+  assert.deepEqual(changed, ["price"]);
+  changed.length = 0;
 
   await call(watch);
   await left;
