@@ -38,7 +38,10 @@ export function createPage(file: URL, ui: ViewMeta = {}): Page {
 }
 
 async function readPage(file: URL): Promise<string> {
-  const candidates = file.pathname.endsWith("/") ? [new URL("mcp/index.html", file), new URL("index.html", file)] : [file];
+  const directory = new URL(file.href.replace(/\/?$/, "/"));
+  const candidates = /\.html?$/i.test(file.pathname)
+    ? [file]
+    : [new URL("mcp/index.html", directory), new URL("index.html", directory), ...(file.pathname.endsWith("/") ? [] : [file])];
   for (const candidate of candidates) {
     try {
       return await readFile(candidate, "utf8");
