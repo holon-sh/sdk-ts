@@ -42,6 +42,6 @@ test("answering a server that keeps asking stops, and the question reaches the c
 test("a URL question is declared for, and names its URL when no handler answers it", { timeout: 10000 }, async t => {
   const app = await orders(t);
   const elicit = t.mock.fn(() => undefined);
-  for (const options of [{}, { elicit }]) await assert.rejects(app.tools.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes("Connect your account.") && thrown.message.includes("https://orders.example/connect"));
+  for (const options of [{}, { elicit }]) await assert.rejects(app.tools.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");
   assert.equal(elicit.mock.callCount(), 1);
 });
