@@ -38,8 +38,12 @@ function json(text: string | undefined): unknown {
   try { return text === undefined ? undefined : JSON.parse(text); } catch { return undefined; }
 }
 
-/** Error thrown by the tools convenience methods for error or input_required results. A failure's message carries its text; `data` is what the server said in a form to branch on. Pass elicit to answer questions in place, or continue later through callTool. */
+/** Error thrown by the tools convenience methods for error or input_required results. A failure's message is its text, when it has some; `data` is what the server said in a form to branch on. Pass elicit to answer questions in place, or continue later through callTool. */
 export class ToolCallError extends Error {
+  /** The app that was called. */
+  readonly app: string;
+  /** The tool that was called. */
+  readonly tool: string;
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
   /** The failure's text content, its text blocks joined by newlines. Undefined for questions left unanswered. */
   readonly text?: string;
@@ -48,13 +52,15 @@ export class ToolCallError extends Error {
   constructor(app: string, tool: string, result: ToolCallError["result"]) {
     const asking = result.resultType === "input_required";
     const text = (asking ? undefined : result.content.filter(part => part.type === "text").map(part => part.text).join("\n")) || undefined;
-    const detail = asking
+    const asked = asking
       ? Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
         ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
         : []).filter(Boolean).join(" ")
-      : text;
-    super(`${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${detail ? `: ${detail}` : ""}`);
+      : "";
+    super(text ?? `${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${asked && `: ${asked}`}`);
     this.name = "ToolCallError";
+    this.app = app;
+    this.tool = tool;
     this.result = result;
     this.text = text;
     this.data = result.structuredContent ?? json(text);

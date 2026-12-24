@@ -19,6 +19,7 @@ test("callTool sends its app's identity, returns error results, and rejects outp
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
       if (args.id === "conflict") return { isError: true, content: [{ type: "text", text: '{"status":409}' }] };
+      if (args.id === "silent") return { isError: true, content: [] };
       if (args.id === "unstructured") return { content: [{ type: "text", text: "Order" }] };
       return { content: [{ type: "text", text: "Order" }], structuredContent: args.id === "bad" ? "invalid" : args.limit };
     });
@@ -32,7 +33,8 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  await assert.rejects(first.orders.tools.get_order({ id: "conflict" }), { name: "ToolCallError", text: '{"status":409}', data: { status: 409 } });
+  await assert.rejects(first.orders.tools.get_order({ id: "conflict" }), { name: "ToolCallError", message: '{"status":409}', app: "orders", tool: "get_order", text: '{"status":409}', data: { status: 409 } });
+  await assert.rejects(first.orders.tools.get_order({ id: "silent" }), { message: /orders\.get_order/, text: undefined });
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
     await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
   }
