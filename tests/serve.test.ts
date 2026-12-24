@@ -253,6 +253,9 @@ const asApp = ["- - - Bearer peer-secret"];
 test("a dependency call acts for the request's caller, actAs's subject, or the app, an explicit binding for none of them, and a file whose target omits credentials is fetched without any", { timeout: 10000 }, async t => {
   const { endpoint, peer, ping, received } = await dependency(t);
   assert.throws(() => peer.actAs("  "), TypeError);
+  // No request is active here, and nothing in this process serves on Holon.
+  await ping(peer.actAs("bob"));
+  assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
   await during(t, alice, async () => {
