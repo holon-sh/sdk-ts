@@ -151,16 +151,17 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     }
     return;
   }
-  if (!directory || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(directory, url.pathname, req, res));
-  const file = await page(directory, url.pathname);
-  if (!file) return void (await missing(directory, url.pathname, req, res));
+  const root = directory && (await webRoot(directory));
+  if (!root || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(root, url.pathname, req, res));
+  const file = await page(root, url.pathname);
+  if (!file) return void (await missing(root, url.pathname, req, res));
   const type = mime.getType(file.name) ?? "application/octet-stream";
   const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
   const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
   const { contents } = file;
   if (type === "text/html") {
     const twin = file.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
-    const own = await page(directory, twin);
+    const own = await page(root, twin);
     const authored = own?.index === false ? own.contents : undefined;
     if (authored) {
       const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
@@ -297,6 +298,21 @@ async function setupTelemetry(): Promise<() => Promise<void>> {
   return () => provider.shutdown().catch((error: unknown) => console.error(error));
 }
 
+function inside(root: string, candidate: string): boolean {
+  const path = relative(root, candidate);
+  return !isAbsolute(path) && path.split(sep)[0] !== "..";
+}
+
+async function webRoot(directory: URL): Promise<URL> {
+  const web = new URL("web/", directory);
+  try {
+    const base = await realpath(fileURLToPath(directory));
+    const target = await realpath(fileURLToPath(web));
+    if (inside(base, target) && (await stat(target)).isDirectory()) return web;
+  } catch {}
+  return directory;
+}
+
 async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
   const found = await locate(directory, pathname);
   return found && readFile(found.name).then(contents => ({ ...found, contents }), () => undefined);
@@ -313,8 +329,7 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
       name = await realpath(join(name, "index.html"));
       info = await stat(name);
     }
-    const path = relative(root, name);
-    if (isAbsolute(path) || path.split(sep)[0] === ".." || !info.isFile()) return;
+    if (!inside(root, name) || !info.isFile()) return;
     return { name, index };
   } catch {
     return undefined;

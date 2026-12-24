@@ -460,7 +460,7 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
   if (page.protocol !== "file:") throw new TypeError("page URL must use the file: protocol");
   if (/\.html?$/i.test(page.pathname)) return { page: createPage(page), frontend: new URL("./", page) };
   const frontend = new URL(page.href.replace(/\/?$/, "/"));
-  return { page: createPage(new URL("index.html", frontend)), frontend };
+  return { page: createPage(frontend), frontend };
 }
 
 /**

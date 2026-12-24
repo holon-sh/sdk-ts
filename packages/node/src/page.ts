@@ -17,7 +17,7 @@ export interface Page extends ServerExtension {
 }
 
 /**
- * Makes an app's page a view extension: `file` is the page built as one HTML file, and `ui` the view's `_meta.ui`, such as its
+ * Makes an app's page a view extension: `file` is the page built as one HTML file or its output directory, and `ui` the view's `_meta.ui`, such as its
  * `csp`.
  *
  * ```ts
@@ -32,7 +32,17 @@ export function createPage(file: URL, ui: ViewMeta = {}): Page {
     meta: { ui: { resourceUri: uri } },
     setup: ({ mcp }) =>
       void registerAppResource(mcp, "Page", uri, {}, async () => ({
-        contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(file, "utf8").catch(() => { throw new Error("The app's page has not been built."); }), _meta: { ui } }],
+        contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readPage(file), _meta: { ui } }],
       })),
   };
+}
+
+async function readPage(file: URL): Promise<string> {
+  const candidates = file.pathname.endsWith("/") ? [new URL("mcp/index.html", file), new URL("index.html", file)] : [file];
+  for (const candidate of candidates) {
+    try {
+      return await readFile(candidate, "utf8");
+    } catch {}
+  }
+  throw new Error("The app's page has not been built.");
 }
