@@ -221,15 +221,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (type.isIntersectionType()) {
         const parts = type.getTypes();
         if (parts.some(part => checker.isTupleType(part))) return refuse(where, "tuple is not supported; use an object with named members");
-        const arrays = parts.filter(part => checker.isArrayType(part));
-        if (arrays.length) {
-          const items = arrays.map(array => schemaOf(checker.getTypeArguments(array as Api.TypeReference)[0]!, `${where}[]`, inside));
-          const seen = new Set<string>();
-          const unique = items.filter(item => {
-            const key = JSON.stringify(item);
-            return seen.has(key) ? false : (seen.add(key), true);
-          });
-          return constrained({ type: "array", items: unique.length === 1 ? unique[0]! : { allOf: unique } }, type, where);
+        if (parts.some(part => checker.isArrayType(part))) {
+          const item = checker.getIndexTypeOfType(type, api.IndexKind.Number)!;
+          return constrained({ type: "array", items: schemaOf(item, `${where}[]`, inside) }, type, where);
         }
         const base = parts.find(part => !(part.flags & TypeFlags.Object));
         if (base) return constrained(schemaOf(base, where, inside), type, where);

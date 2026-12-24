@@ -246,6 +246,7 @@ test("derive rejects invalid constraint bounds, unsatisfiable constrained litera
     ['(input: { a: ("toolong" | "ok") & MaxLength<2> }): void => {}', 'input.a: "toolong" does not satisfy its constraints'],
     ["(input: { a: 5 & Minimum<10> }): void => {}", "input.a: 5 does not satisfy its constraints"],
     ["(input: { a: string[] & [string] }): void => {}", "input.a: tuple is not supported"],
+    ['(input: { a: (string & Format<"email">)[] & (string & Format<"uuid">)[] }): void => {}', "input.a[]: conflicting string formats: email, uuid"],
   ];
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
@@ -258,6 +259,7 @@ import { app } from "./app.ts";
 /** Accept valid constrained inputs. */
 export const accept = app.fn.read((input: {
   emails: string[] & (string & Format<"email">)[];
+  rows: { id: string; name: string }[] & { id: string }[];
   known: ("ada@example.com" | "bob@example.com") & Format<"email">;
   optionalJson?: Json;
 }): { ok: boolean } => ({ ok: true }));
@@ -273,15 +275,19 @@ export default app;
 
   const derived = derive(join(root, "good.ts"));
   assert.deepEqual(derived.accept!.inputSchema, object({
-    emails: { type: "array", items: { allOf: [{ type: "string" }, { type: "string", format: "email" }] } },
+    emails: { type: "array", items: { type: "string", format: "email" } },
+    rows: { type: "array", items: object({ id: { type: "string" }, name: { type: "string" } }) },
     known: { type: "string", enum: ["ada@example.com", "bob@example.com"] },
     optionalJson: {},
-  }, ["emails", "known"]));
+  }, ["emails", "rows", "known"]));
   const { default: app } = await import(pathToFileURL(join(root, "good.ts")).href);
   const client = await testApp(app);
   t.after(() => client.close());
-  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["not-an-email"], known: "ada@example.com" } })).isError, true);
-  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], known: "ada@example.com" } })).structuredContent, { ok: true });
+  const validRows = [{ id: "u1", name: "Ada" }];
+  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["not-an-email"], rows: validRows, known: "ada@example.com" } })).isError, true);
+  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1", name: "Ada", extra: 1 }], known: "ada@example.com" } })).isError, true);
+  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1" }], known: "ada@example.com" } })).isError, true);
+  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, known: "ada@example.com" } })).structuredContent, { ok: true });
 });
 
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {
