@@ -400,7 +400,7 @@ export function deriveAll(root: string): DerivedBundle {
   const servers: Record<string, ServerDefaults> = {};
   for (const [path, { text, signatures }] of readProjects(resolve(root))) {
     const key = relative(root, path).split(sep).join("/");
-    const server = text.includes(HOME) ? readServerDefaults(path) : undefined;
+    const server = /\bnew App\b/.test(text) ? readServerDefaults(path) : undefined;
     if (Object.keys(signatures).length) [files[key], hashes[key]] = [signatures, hashOf(text)];
     if (server) servers[key] = server;
   }
