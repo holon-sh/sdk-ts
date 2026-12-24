@@ -260,6 +260,7 @@ import { app } from "./app.ts";
 export const accept = app.fn.read((input: {
   emails: string[] & (string & Format<"email">)[];
   rows: { id: string; name: string }[] & { id: string }[];
+  empty?: string[] & number[];
   known: ("ada@example.com" | "bob@example.com") & Format<"email">;
   optionalJson?: Json;
 }): { ok: boolean } => ({ ok: true }));
@@ -277,6 +278,7 @@ export default app;
   assert.deepEqual(derived.accept!.inputSchema, object({
     emails: { type: "array", items: { type: "string", format: "email" } },
     rows: { type: "array", items: object({ id: { type: "string" }, name: { type: "string" } }) },
+    empty: { type: "array", items: { not: {} } },
     known: { type: "string", enum: ["ada@example.com", "bob@example.com"] },
     optionalJson: {},
   }, ["emails", "rows", "known"]));
@@ -287,7 +289,8 @@ export default app;
   assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["not-an-email"], rows: validRows, known: "ada@example.com" } })).isError, true);
   assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1", name: "Ada", extra: 1 }], known: "ada@example.com" } })).isError, true);
   assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1" }], known: "ada@example.com" } })).isError, true);
-  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, known: "ada@example.com" } })).structuredContent, { ok: true });
+  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, empty: [1], known: "ada@example.com" } })).isError, true);
+  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, empty: [], known: "ada@example.com" } })).structuredContent, { ok: true });
 });
 
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {

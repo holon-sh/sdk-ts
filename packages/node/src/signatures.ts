@@ -223,7 +223,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
         if (parts.some(part => checker.isTupleType(part))) return refuse(where, "tuple is not supported; use an object with named members");
         if (parts.some(part => checker.isArrayType(part))) {
           const item = checker.getIndexTypeOfType(type, api.IndexKind.Number)!;
-          return constrained({ type: "array", items: schemaOf(item, `${where}[]`, inside) }, type, where);
+          const items = item.flags & TypeFlags.Never ? { not: {} } : schemaOf(item, `${where}[]`, inside);
+          return constrained({ type: "array", items }, type, where);
         }
         const base = parts.find(part => !(part.flags & TypeFlags.Object));
         if (base) return constrained(schemaOf(base, where, inside), type, where);
