@@ -21,7 +21,7 @@ export interface DerivedBundle {
   version: 1;
   files: Record<string, Signatures>;
   /** The SHA-256 of each of those files, which are read again once they change. */
-  hashes: Record<string, string>;
+  hashes?: Record<string, string>;
   servers?: Record<string, ServerDefaults>;
 }
 

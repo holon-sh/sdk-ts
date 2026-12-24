@@ -228,7 +228,7 @@ function signaturesOf(file: string): Signatures {
   while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
   const built = join(root, ".holon", "signatures.json");
   const bundle: DerivedBundle | undefined = existsSync(built) ? JSON.parse(readFileSync(built, "utf8")) : undefined;
-  if (bundle?.hashes[keyOf(root, file)] !== hashOf(text)) return derive(file);
+  if (bundle?.hashes?.[keyOf(root, file)] !== hashOf(text)) return derive(file);
   const signatures = bundle.files[keyOf(root, file)]!;
   frozen.set(file, { text, signatures });
   return signatures;
@@ -512,7 +512,7 @@ export class App implements McpHttpHandler {
     };
     const first = serve();
     this.createServer = request => {
-      if (!tools.length && !setup && !page) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
+      if (!tools.length && !setup && !page && !extensions.length) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
       return serve(request);
     };
     const declare = (effect: Effect, run: Run, options: Declaration = {}): Run => {

@@ -528,6 +528,7 @@ test("an app that cannot run is refused when it is made", async t => {
   assert.throws(() => new App({ ...about, setup() { throw new Error("no database"); } }), /no database/);
   assert.throws(() => new App({ ...about, async setup() {} }), /setup cannot be async/);
   assert.throws(() => new App(about).createServer(), /has no functions/);
+  await new App({ ...about, extensions: [{ id: "com.example/more", setup() {} }] }).createServer().close();
   const logged = t.mock.method(console, "error", () => {});
   const later = new App({ ...about, handler: { maxRequestBodySize: 99 }, setup(_, { request }) { if (request) throw new Error("no database"); } });
   const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
