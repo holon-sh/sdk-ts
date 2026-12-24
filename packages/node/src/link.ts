@@ -23,6 +23,7 @@ export interface ConnectOptions {
   extensions?: ClientExtension[];
   discover?: boolean;
   tasks?: boolean;
+  call?: CallOptions;
 }
 
 interface Shared {
@@ -99,7 +100,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     await transport.close();
     throw error;
   });
-  const capabilities = prior ? async (options?: CallOptions) => (await client.discover(options)).capabilities : async () => client.getServerCapabilities();
+  const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
     resolved,
@@ -131,7 +132,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     const scoped = resolved.scoped === true;
     const slot = mode?.tasks ? "tasks" : "default";
     const active = scoped
-      ? connect(identity, resolved, undefined, mode)
+      ? connect(identity, resolved, undefined, { ...mode, call: options })
       : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, mode));
     try {
       await untilAborted(active.ready, options?.signal);
