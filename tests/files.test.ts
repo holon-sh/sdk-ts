@@ -16,6 +16,7 @@ const schema = {
     more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
     bag: { type: "object", properties: { named: { type: "string" } }, additionalProperties: { $ref: "#/$defs/file" } },
     checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] },
+    bucket: { type: "string", "x-mcp-header": "Bucket" },
   },
   $defs: { file: fileInput },
 };
@@ -25,13 +26,13 @@ interface Call { args: { file: FileArgument; more: FileArgument[] }; requestStat
 interface Stored { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }
 type Reply = CallToolResult | InputRequiredResult;
 
-async function files(t: TestContext, { settings, tool, storage = () => [200], inputSchema = schema }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?]; inputSchema?: Record<string, unknown> }) {
+async function files(t: TestContext, { settings, tool, storage = () => [200] }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?] }) {
   const calls: Call[] = [];
   const stored: Stored[] = [];
   const callHeaders: IncomingHttpHeaders[] = [];
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: settings } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(inputSchema) }, async (args, ctx) => {
+    server.registerTool("save", { inputSchema: fromJsonSchema(schema) }, async (args, ctx) => {
       const call = { args: args as Call["args"], requestState: ctx.mcpReq.requestState() as string | undefined, inputResponses: ctx.mcpReq.inputResponses };
       calls.push(call);
       return tool(call);
@@ -55,7 +56,7 @@ async function files(t: TestContext, { settings, tool, storage = () => [200], in
   const endpoint = await listen(t, http, () => handler.close());
   const origin = endpoint.slice(0, -"/mcp".length);
   const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
+    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } });
     t.after(() => client.close());
     return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
   };
@@ -101,10 +102,8 @@ test("small files travel inline with their digest when the schema requires it, a
 });
 
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
-  const routedSchema = { ...schema, properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } } };
   const server = await files(t, {
     settings: { upload: {} },
-    inputSchema: routedSchema,
     tool: ({ args, requestState }) => requestState === "state"
       ? text("saved")
       : uploadRequired([
@@ -239,7 +238,7 @@ test("a server that asks for consent at discovery gets a file's bytes only after
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: () => { discovery = then; return { action: "accept" }; }, ...options });
+    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);
