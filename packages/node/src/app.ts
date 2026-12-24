@@ -526,7 +526,7 @@ export class App implements McpHttpHandler {
       tools.push(register);
       if (options.confirm) asking.add(name);
       const declared: Run = (...args) => {
-        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
+        if (asking.has(name)) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
