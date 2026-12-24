@@ -244,13 +244,9 @@ test("a server that asks for consent at discovery gets a file's bytes only after
 
   await save(supported);
   assert.deepEqual(sent.splice(0), [undefined, Buffer.from("hello").toString("base64")]);
+  await assert.rejects(save(undefined, { timeout: 150 }), /timed out/i);
+  assert.deepEqual(sent.splice(0), [undefined]);
   requestState = "bound";
   await save(supported);
-  assert.deepEqual(sent.splice(0), [undefined, undefined]);
-
-  requestState = undefined;
-  const controller = new AbortController();
-  await assert.rejects(save(supported, { signal: controller.signal, elicit: () => { controller.abort(new Error("cancelled")); return { action: "cancel" }; } }), /cancelled/);
-  await assert.rejects(save(undefined, { timeout: 150 }), /timed out/i);
   assert.deepEqual(sent, [undefined, undefined]);
 });

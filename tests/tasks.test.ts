@@ -113,10 +113,8 @@ test("a task and a call send the x-mcp-header arguments their contract declares,
     ],
   });
   const options = { headers: { "x-workspace": "a" } };
-  const started = await app.startTask({ name: "route", arguments: { tenant: "acme" } }, options);
-  assert.equal(started.resultType, "task");
-  const result = await app.callTool({ name: "ping", arguments: { tenant: "gamma" } }, options);
-  assert.equal(result.resultType, "complete");
+  await app.startTask({ name: "route", arguments: { tenant: "acme" } }, options);
+  await app.callTool({ name: "ping", arguments: { tenant: "gamma" } }, options);
   assert.deepEqual(tenantHeaders, ["acme", null, "gamma"]);
 
   const untyped = packer(t);

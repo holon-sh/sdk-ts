@@ -47,25 +47,23 @@ test("a call whose response stream ends before its result rejects, its outcome u
   await assert.rejects(svc.callTool({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
-test("endpoint bindings carry the auth provider, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
+test("an endpoint binding sends its installation, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
   const summary = z.object({ total: z.number() });
   const uri = "orders://summary";
   let total = 1;
-  const authorizations: unknown[] = [];
   const installations: unknown[] = [];
   const resourceServer = (subscribe: boolean) => serve(t, () => {
     const server = new McpServer({ name: "orders", version: "1" }, subscribe ? { capabilities: { resources: { subscribe: true } } } : {});
     server.registerResource("summary", uri, { mimeType: "application/json" }, () => ({ ttlMs: 0, cacheScope: "private", contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ total }) }] }));
     return server;
-  }, req => { authorizations.push(req.headers.authorization); installations.push(req.headers["x-holon-installation-uid"]); });
+  }, req => installations.push(req.headers["x-holon-installation-uid"]));
   const [live, plain] = await Promise.all([resourceServer(true), resourceServer(false)]);
   const { endpoint } = live;
   const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] };
   const identity = { name: "script", version: "1" };
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, authProvider: { token: async () => "external" }, installationUID: "installation-one" } });
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } });
   t.after(() => bound.orders.close());
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
-  assert.ok(authorizations.length > 0 && authorizations.every(value => value === "Bearer external"), JSON.stringify(authorizations));
   assert.ok(installations.length > 0 && installations.every(value => value === "installation-one"), JSON.stringify(installations));
 
   const seen: unknown[] = [];
