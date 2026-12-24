@@ -321,6 +321,29 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   assert.deepEqual(state.wiped, ["users as users by ada"]);
 });
 
+const calendar = new App(about);
+/** Return a Date or a labeled object from a union. */
+const scheduleWhen = calendar.fn.read(({ kind }: { kind: "date" | "object" | "empty" | "invalid" }): { at: Date | { label?: string } } => {
+  if (kind === "date") return { at: new Date("2026-01-15T10:00:00.000Z") };
+  if (kind === "object") return { at: { label: "soon", secret: "LEAK" } as { label?: string } };
+  if (kind === "empty") return { at: {} };
+  return { at: new Date("never") };
+});
+/** Return a Date where only an object is declared. */
+const dateAsObject = calendar.fn.read((): { at: { label?: string } } => ({ at: new Date("2026-01-15T10:00:00.000Z") as never }));
+
+test("a Date in a union with an object is serialized as date-time rather than stripped to an empty object", async t => {
+  t.mock.method(console, "error", () => {});
+  const { call, close } = await testApp(calendar);
+  t.after(close);
+
+  assert.deepEqual(await call(scheduleWhen, { kind: "date" }), { at: "2026-01-15T10:00:00.000Z" });
+  assert.deepEqual(await call(scheduleWhen, { kind: "object" }), { at: { label: "soon" } });
+  assert.deepEqual(await call(scheduleWhen, { kind: "empty" }), { at: {} });
+  await assert.rejects(call(scheduleWhen, { kind: "invalid" }), /failed\. The app's logs have the cause/);
+  await assert.rejects(call(dateAsObject), /failed\. The app's logs have the cause/);
+});
+
 const shelf = new App(about);
 const changed: string[] = [];
 let left: Promise<void> | undefined;
