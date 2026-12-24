@@ -118,7 +118,7 @@ export function relay(error: unknown): never {
   throw new ToolError(error.text, { data, cause: error });
 }
 
-/** A function declared with `app.fn.read`, `app.fn.write`, or `app.fn.destructive`. */
+/** A function declared with `app.fn`, `app.fn.read`, or `app.fn.write`. */
 export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect, Run = unknown> {
   /** The name of its tool. */
   readonly name: string;
@@ -129,7 +129,7 @@ type AppFunction = (() => unknown) | ((input: never, ctx: Confirmed<never>) => u
 
 type ConfirmedPayload<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [...unknown[], Confirmed<infer T>] ? [T] : false) : false;
 
-type Unconfirmed<F> = ConfirmedPayload<F> extends false ? unknown : "a function of (input: { ... }, ctx: Context), with both types written; one that takes Confirmed<T> needs app.fn.write or app.fn.destructive with a confirm option";
+type Unconfirmed<F> = ConfirmedPayload<F> extends false ? unknown : "a function of (input: { ... }, ctx: Context), with both types written; one that takes Confirmed<T> needs app.fn.write with a confirm option";
 
 type FunctionInput<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [] | [Context] ? undefined : P[0]) : never;
 
@@ -156,17 +156,23 @@ interface Options<F extends AppFunction> {
   content?: [FunctionOutput<F>] extends [string | void | undefined] ? never : (output: Sent<FunctionOutput<F>>) => Awaitable<string | ContentBlock[]>;
 }
 
-interface WriteOptions<F extends AppFunction> extends Options<F> {
+interface WriteOptions<F extends AppFunction, D extends boolean = boolean> extends Options<F> {
+  destructive?: D;
   idempotent?: boolean;
 }
 
+type Writes<D extends boolean> = [D] extends [false] ? "write" : "destructive";
+
 type Declared<F, E extends Effect> = HolonFn<FunctionInput<F>, FunctionOutput<F>, E, F>;
 
-interface Fn {
+interface Write {
+  <F extends AppFunction, D extends boolean = true>(run: F & Unconfirmed<F>, options?: WriteOptions<F, D>): F & Declared<F, Writes<D>>;
+  <F extends AppFunction, D extends boolean = true>(run: F & (ConfirmedPayload<F> extends false ? "a function that takes Confirmed<T>, as one with a confirm option must" : unknown), options: WriteOptions<F, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
+}
+
+interface Fn extends Write {
   read<F extends AppFunction>(run: F & Unconfirmed<F>, options?: Options<F>): F & Declared<F, "read">;
-  write<F extends AppFunction>(run: F & Unconfirmed<F>, options?: WriteOptions<F>): F & Declared<F, "write">;
-  write<F extends AppFunction>(run: F & (ConfirmedPayload<F> extends false ? "a function that takes Confirmed<T>, as one with a confirm option must" : unknown), options: WriteOptions<F> & { confirm: ConfirmCallback<F> }): Declared<F, "write">;
-  destructive<F extends AppFunction>(run: F, options: WriteOptions<F> & { confirm: ConfirmedPayload<F> extends false ? false | "a callback, once the function takes Confirmed<T>" : ConfirmCallback<F> }): Declared<F, "destructive"> & (ConfirmedPayload<F> extends false ? F : unknown);
+  write: Write;
 }
 
 /** What a function's types say: its description, its schemas, and whether it returns text or takes `Confirmed<T>`. */
@@ -199,7 +205,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 type Run = (...args: unknown[]) => unknown;
 
 interface Declaration extends WriteOptions<() => unknown> {
-  confirm?: false | ((...args: unknown[]) => Awaitable<string | Prompt<unknown>>);
+  confirm?: (...args: unknown[]) => Awaitable<string | Prompt<unknown>>;
 }
 
 interface Place {
@@ -373,10 +379,9 @@ function failed(name: string, error: unknown): ToolErrorResult {
 
 function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm): (server: McpServer) => void {
   const { title, content, idempotent, confirm, page: shown, ...unknown } = options;
-  for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect} has no option ${option}`);
+  for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
   const { description, inputSchema, outputSchema, text } = signature;
   if (Boolean(confirm) !== Boolean(signature.confirmed)) throw new TypeError(`${name}: a confirm callback and a Confirmed<T> parameter go together`);
-  if (effect === "destructive" && confirm === undefined) throw new TypeError(`${name} is destructive: give it a confirm callback, or confirm: false`);
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
 
   const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
@@ -448,11 +453,11 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
  */
 export class App implements McpHttpHandler {
   /**
-   * Declares the app's functions: `read` one that changes nothing, `write` one that changes something, and `destructive`
-   * one that can destroy something. Each is a `const` at the top level of its file, and its tool has the name of that
-   * `const`. Callers see its effect as MCP's `readOnlyHint` and `destructiveHint`, where a write counts as only adding. The
-   * doc comment above a function is its description, its written types are its schemas, and one that takes `Confirmed<T>`
-   * needs `confirm`, which returns the question to ask first.
+   * Declares the app's functions: `read` one that changes nothing and `write` one that changes something, for which
+   * `app.fn(...)` is short. Each is a `const` at the top level of its file, and its tool has the name of that `const`.
+   * Callers see its effect as MCP's `readOnlyHint` and `destructiveHint`: a write may destroy something unless it says
+   * `destructive: false`. The doc comment above a function is its description, its written types are its schemas, and
+   * one that takes `Confirmed<T>` needs `confirm`, which returns the question to ask first.
    *
    * To declare functions in several files, make the app in a file of its own that each of them imports, and import them all
    * where the app is default-exported: a file that is not imported offers nothing.
@@ -513,7 +518,8 @@ export class App implements McpHttpHandler {
       if (!tools.length && !setup && !page && !extensions.length) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
       return serve(request);
     };
-    const declare = (effect: Effect, run: Run, options: Declaration = {}): Run => {
+    const declare = (read: boolean, run: Run, { destructive, ...options }: Declaration = {}): Run => {
+      const effect: Effect = read ? "read" : destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       const register = tool(name, effect, run, options, signature, page, confirmed);
       register(first);
@@ -521,12 +527,12 @@ export class App implements McpHttpHandler {
       if (options.confirm) asking.add(name);
       const declared: Run = (...args) => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
-        checkCall(`${name}, which is declared ${effect}`, effect);
+        checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
       return Object.defineProperty(declared, "name", { value: name });
     };
-    this.fn = { read: declare.bind(undefined, "read"), write: declare.bind(undefined, "write"), destructive: declare.bind(undefined, "destructive") } as Fn;
+    this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const handler = createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving });
     ({ close: this.close, notify: this.notify, bus: this.bus } = handler);
     this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });

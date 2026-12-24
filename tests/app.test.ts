@@ -74,7 +74,7 @@ const create = shop.fn.write((
 });
 
 /** Cancel one of the caller's orders. */
-const remove = shop.fn.destructive(({ id }: { id: string }, { value: order }: Confirmed<StoredOrder>): { removed: string } => {
+const remove = shop.fn.write(({ id }: { id: string }, { value: order }: Confirmed<StoredOrder>): { removed: string } => {
   orders.delete(order.id);
   return { removed: id };
 }, {
@@ -83,14 +83,14 @@ const remove = shop.fn.destructive(({ id }: { id: string }, { value: order }: Co
 });
 
 /** Clear the read cache. */
-const clearCache = shop.fn.destructive((): { cleared: number } => ({ cleared: 7 }), { idempotent: true, confirm: false });
+const clearCache = shop.fn((): { cleared: number } => ({ cleared: 7 }), { idempotent: true });
 
 /** Say who is calling. */
 const whoami = shop.fn.read(async ({ principal }: Context): Promise<string | undefined> => principal?.subject);
 
 const recorded: () => void = () => orders.size;
 /** Record a visit. */
-const visit = shop.fn.write(recorded);
+const visit = shop.fn.write(recorded, { destructive: false });
 
 /** Fail without saying why. */
 const crash = shop.fn.read((): { ok: boolean } => {
@@ -332,7 +332,7 @@ const look = () => peek();
 /** Change a price. */
 const reprice = shelf.fn.write((): void => void changed.push("price"));
 /** Discard everything. */
-const discard = shelf.fn.destructive((): void => void changed.push("everything"), { confirm: false });
+const discard = shelf.fn.write((): void => void changed.push("everything"));
 /** Read a price. */
 const priceOf = shelf.fn.read((): { cents: number } => ({ cents: 450 }));
 /** Call one function too many. */
@@ -341,7 +341,7 @@ const peek = shelf.fn.read(async (): Promise<void> => {
   for (const each of [priceOf, reprice]) each();
 });
 /** Withdraw an item. */
-const withdraw = shelf.fn.destructive((_: Confirmed): void => void changed.push("item"), {
+const withdraw = shelf.fn.write((_: Confirmed): void => void changed.push("item"), {
   async confirm() {
     raise();
     return "Withdraw?";
@@ -376,19 +376,19 @@ const show = shelf.fn.read((): { ok: boolean } => ({ ok: true }), {
   },
 });
 /** Change more than was confirmed. */
-const tidy = shelf.fn.write((_: Confirmed): void => throwAway(), { confirm: () => "Tidy?" });
+const tidy = shelf.fn.write((_: Confirmed): void => throwAway(), { destructive: false, confirm: () => "Tidy?" });
 /** Confirm for the caller. */
-const retire = shelf.fn.destructive((): void => {
+const retire = shelf.fn.write((): void => {
   // @ts-expect-error
   withdraw({ value: undefined } as Confirmed);
-}, { confirm: false });
+});
 
 test("a function calls only functions of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
   const { call, close } = await testApp(shelf);
   t.after(close);
 
-  const priceChanged = "is declared read and called reprice, which is declared write";
+  const priceChanged = "is declared read and called reprice, which may be destructive";
   for (const [refused, refusal] of [
     [() => call(peek), `peek ${priceChanged}`],
     [() => call(outer), `peek ${priceChanged}`],
@@ -396,7 +396,7 @@ test("a function calls only functions of its own effect or weaker", async t => {
     [() => call(withdraw), `withdraw's confirm ${priceChanged}`],
     [() => call(show), `show's content ${priceChanged}`],
     [() => call(query), `query ${priceChanged}`],
-    [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared write and called discard, which is declared destructive"],
+    [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared destructive: false and called discard, which may be destructive"],
     [() => call(retire), "withdraw asks its caller first, so it runs only as a tool call"],
   ] as const) {
     await assert.rejects(refused(), /failed\. The app's logs have the cause/, refusal);
@@ -430,7 +430,7 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
   stock -= quantity;
 });
 /** Clear the stock. */
-const clear = stockroom.fn.destructive((): void => { stock = 0; }, { confirm: false });
+const clear = stockroom.fn.write((): void => { stock = 0; });
 
 let catalog: RuntimeClient;
 let vague: RuntimeClient;
@@ -440,9 +440,9 @@ const preview = counter.fn.read((): void => void catalog.callTool({ name: "reser
 /** Start an order. */
 const begin = counter.fn.read(async (): Promise<void> => void (await catalog.startTask({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
-const empty = counter.fn.write(async (): Promise<void> => void (await catalog.tools.clear!()));
+const empty = counter.fn.write(async (): Promise<void> => void (await catalog.tools.clear!()), { destructive: false });
 /** Order lamps. */
-const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await catalog.tools.reserve!({ quantity }).catch(relay)));
+const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await catalog.tools.reserve!({ quantity }).catch(relay)), { destructive: false });
 /** Call what does not say that it changes anything. */
 const trust = counter.fn.read(async (): Promise<void> => {
   await vague.tools.reserve!({ quantity: 1 });
@@ -470,7 +470,7 @@ test("a function calls only tools of its own effect or weaker, and relay passes 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
-    [empty, "empty is declared write and called catalog.clear, which may be destructive"],
+    [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);
     assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
@@ -491,7 +491,7 @@ const aborted = Promise.withResolvers<void>();
 let ran = false;
 const cancelled = new App(about);
 /** Reset everything. */
-const reset = cancelled.fn.destructive((_: Confirmed): void => void (ran = true), {
+const reset = cancelled.fn.write((_: Confirmed): void => void (ran = true), {
   async confirm({ signal, mcp }) {
     if (mcp.mcpReq.inputResponses) {
       waiting.resolve();
@@ -646,7 +646,7 @@ async function evaluate(file) {
     const app = new App();
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
-    export const drop = app.fn.destructive(() => {}, { confirm: () => "Drop?" });
+    export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
   \`, { identifier: pathToFileURL(file).href });
   await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
   await server.evaluate();
