@@ -30,7 +30,9 @@ const running: AsyncLocalStorage<Running> = shared("holon.running");
 const live = (call: Running | undefined): Running | undefined => (call?.ended ? live(call.within) : call);
 
 export const refusal = (caller: Pick<Running, "name" | "effect">, called: string, effect: Effect): string | undefined =>
-  EFFECTS.indexOf(effect) > EFFECTS.indexOf(caller.effect) ? `${caller.name} is declared ${caller.effect} and called ${called}` : undefined;
+  EFFECTS.indexOf(effect) > EFFECTS.indexOf(caller.effect)
+    ? `${caller.name} is declared ${caller.effect === "read" ? "read" : "destructive: false"} and called ${called}, which ${effect === "write" ? "is not read-only" : "may be destructive"}`
+    : undefined;
 
 export function refuse(why: string): never {
   console.error(why);

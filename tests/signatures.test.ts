@@ -48,7 +48,7 @@ const remove: Handler = () => {};
 const removing = fn.write(remove);
 function wipe(input?: { all: boolean }): void {}
 /** Wipe every row. */
-export const wiping = app.fn.destructive(wipe, { confirm: false }), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
+export const wiping = app.fn(wipe), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
 `,
     "server.ts": `${imports}
 import "./tools.ts";
@@ -167,6 +167,8 @@ export const peek = app.fn.read((): void => {
   for (const each of [change, again]) each();
   change();
 });
+/** Add a row. */
+export const add = app.fn.write((): void => change(), { destructive: false });
 `,
     "misplaced.ts": `import { app } from "./app.ts";
 const run = (): void => {};
@@ -213,8 +215,9 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
   assert.throws(() => derive(join(root, "endless.ts")), /endless\.ts:4: endless input: a type in it nests without end; use Json/);
   for (const [file, expected] of [
     ["tools.ts", [
-      `${join(root, "tools.ts")}:8: peek is declared read and called each, which is declared write`,
-      `${join(root, "tools.ts")}:9: peek is declared read and called change, which is declared write`,
+      `${join(root, "tools.ts")}:8: peek is declared read and called each, which may be destructive`,
+      `${join(root, "tools.ts")}:9: peek is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
@@ -285,9 +288,8 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
 
 test("a function that its app cannot run is refused at its line", async t => {
   const cases: [declared: string, why: RegExp][] = [
-    ["it = app.fn.destructive((_: Confirmed): void => {}, { confirm: false })", /it: a confirm callback and a Confirmed<T> parameter go together/],
-    ['it = app.fn.destructive((): void => {}, { confirm: () => "Sure?" })', /it: a confirm callback and a Confirmed<T> parameter go together/],
-    ["it = app.fn.destructive((): void => {})", /it is destructive: give it a confirm callback/],
+    ["it = app.fn.write((_: Confirmed): void => {})", /it: a confirm callback and a Confirmed<T> parameter go together/],
+    ['it = app.fn.write((): void => {}, { confirm: () => "Sure?" })', /it: a confirm callback and a Confirmed<T> parameter go together/],
     ['it = app.fn.write((): void => {}, { confrim: () => "Sure?" })', /it: app\.fn\.write has no option confrim/],
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
     ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
