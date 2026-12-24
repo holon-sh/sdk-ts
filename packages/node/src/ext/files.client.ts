@@ -62,13 +62,16 @@ const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
 
 function expand(schemas: unknown[], root: unknown): Json[] {
   const seen = new Set<Json>();
-  const visit = (schema: unknown): void => {
-    if (!isObject(schema) || seen.has(schema)) return;
+  // A stack of its own, because a long chain of references would overflow the call stack.
+  const pending = schemas.toReversed();
+  while (pending.length) {
+    const schema = pending.pop();
+    if (!isObject(schema) || seen.has(schema)) continue;
     seen.add(schema);
-    if (typeof schema.$ref === "string" && schema.$ref.startsWith("#")) visit(resolve(root, schema.$ref));
-    for (const child of [...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)]) visit(child);
-  };
-  for (const schema of schemas) visit(schema);
+    const target = typeof schema.$ref === "string" && schema.$ref.startsWith("#") ? resolve(root, schema.$ref) : undefined;
+    // Pushed in reverse, so the reference and then the alternatives are visited in their order.
+    for (const child of [target, ...list(schema.anyOf), ...list(schema.oneOf), ...list(schema.allOf)].reverse()) pending.push(child);
+  }
   return [...seen];
 }
 

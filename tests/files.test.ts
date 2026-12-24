@@ -100,6 +100,17 @@ test("small files travel inline with their digest when the schema requires it, a
   assert.equal(server.calls.length, 1);
 });
 
+test("a file argument is found behind a chain of schema references too long to follow by recursion", { timeout: 10000 }, async t => {
+  const { origin, calls } = await files(t, { settings: { maxInlineBytes: 8 }, tool: () => text("saved") });
+  const length = 20000;
+  const $defs = Object.fromEntries(Array.from({ length }, (_, index) => [index, index + 1 < length ? { $ref: `#/$defs/${index + 1}` } : fileInput]));
+  const inputSchema = { type: "object", properties: { file: { $ref: "#/$defs/0" } }, $defs };
+  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint: `${origin}/mcp` } });
+  t.after(() => client.close());
+  await client.tools.save({ file: new Blob(["hello"]) });
+  assert.partialDeepStrictEqual(calls, [{ args: { file: { size: 5, data: Buffer.from("hello").toString("base64") } } }]);
+});
+
 test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
   const routedSchema = { ...schema, properties: { ...schema.properties, bucket: { type: "string", "x-mcp-header": "Bucket" } } };
   const server = await files(t, {
