@@ -500,7 +500,7 @@ export class App implements McpHttpHandler {
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
     const serve = (request?: McpRequestContext): McpServer => {
-      const server = new McpServer(identity, { ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] });
+      const server = new McpServer(identity, { openTelemetry: true, ...options, requestState: hook, extensions: [...(page ? [page] : []), ...extensions] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools) register(server);
