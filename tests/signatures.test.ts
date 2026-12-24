@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { load } from "holon-sh/serve";
 import { derive, deriveAll, MissingTypeScript } from "holon-sh/signatures";
+import { testApp } from "holon-sh/testing";
 import { temporary } from "./helpers.ts";
 
-const compilerOptions = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], strict: true, noEmit: true, allowImportingTsExtensions: true };
+const compilerOptions = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], noEmit: true, allowImportingTsExtensions: true };
 
 function project(t: TestContext, files: Record<string, string | object>): string {
   const root = temporary(t);
@@ -20,36 +21,38 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, fn, type Confirmed, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import { App, type Confirmed, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
 import type { Caller, Principal } from "holon-sh/context";
 `;
-const about = `name: "com.example/app", version: "0.1.0", description: "An app"`;
+const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
 
 const sent = (properties: object, required = Object.keys(properties)) => ({ type: "object", properties, ...(required.length && { required }) });
 const object = (properties: object, required?: string[]) => ({ ...sent(properties, required), additionalProperties: false });
 
-test("derive reads functions declared in any way from any file, with every constraint and named type", t => {
+test("derive reads the functions that a file declares, with every constraint and named type", t => {
   const root = project(t, {
-    "tools.ts": `${imports}
-export type Note = string;
+    "app.ts": `import { App } from "holon-sh/app";\nexport const app = ${made};\nexport const { fn } = app;\n`,
+    "tools.ts": `
+import type { Caller } from "holon-sh/context";
+import { app, fn } from "./app.ts";
 interface Row { flags: Record<string, boolean> }
 /** Say when the app was last restarted. */
-export const restarted = fn.read(async (): Promise<{ at: Date | null; by: Pick<Caller, "app">; row: Row }> => ({ at: null, by: { app: "web" }, row: { flags: {} } }));
-/** Rename a row. */
+export const restarted = app.fn.read(async (): Promise<{ at: Date | null; by: Pick<Caller, "app">; row: Row }> => ({ at: null, by: { app: "web" }, row: { flags: {} } }));
+const timed = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => run(...args);
 const rename = ({ id }: { id: string & { readonly __brand: "RowId" } }): void => {};
-export const renaming = fn.write(Object.freeze(rename));
+/** Rename a row. */
+export const renaming = app.fn.write(timed(rename));
 type Handler = (input: { id: string }) => void;
 /** Remove a row. */
 const remove: Handler = () => {};
-export const removing = fn.write(remove);
+const removing = fn.write(remove);
 function wipe(input?: { all: boolean }): void {}
 /** Wipe every row. */
-export const wiping = fn.destructive(wipe, { confirm: false }), /** Say hello. */ hello = fn.read((): string & MaxLength<80> => "hello");
+export const wiping = app.fn.destructive(wipe, { confirm: false }), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
 `,
-    "all.ts": `export * from "./tools.ts";\nexport { hello } from "./tools.ts";\n`,
     "server.ts": `${imports}
-import * as tools from "./all.ts";
-import { removing, wiping } from "./tools.ts";
+import "./tools.ts";
+import { app } from "./app.ts";
 interface Row { count: number & Integer }
 interface Group { all: Filter[] }
 type Filter = Group | { not: Filter };
@@ -76,26 +79,27 @@ function file(input: {
   where: Filter;
   second: Row | Elsewhere.Row;
 }, ctx?: Readonly<Context>): { id: string; error?: never } | { error: string; id?: never } { return { id: "1" }; }
-
-const functions = { ...tools, file: fn.write(file), wiping, again: removing };
-export default new App({ ${about}, functions });
+const filing = app.fn.write(file);
+/** Say goodbye. */
+const goodbye = ${made}.fn.read((): string & MaxLength<80> => "goodbye");
+export default app;
 `,
   });
-  assert.throws(() => derive(join(root, "tools.ts")), /tools\.ts has no new App\(\.\.\.\) from holon-sh\/app/);
-  const removing = { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) };
-  const row = object({ count: { type: "integer" } });
-  const filter = { anyOf: [{ $ref: "#/$defs/Group" }, { $ref: "#/$defs/__1" }] };
-  assert.deepEqual(derive(join(root, "server.ts")), {
+  assert.deepEqual(Object.entries(derive(join(root, "tools.ts"))), Object.entries({
     restarted: {
       description: "Say when the app was last restarted.",
       outputSchema: { ...sent({ at: { anyOf: [{ type: "null" }, { type: "string", format: "date-time" }] }, by: sent({ app: { type: "string" } }), row: { $ref: "#/$defs/Row" } }), $defs: { Row: sent({ flags: { type: "object", properties: {}, additionalProperties: { type: "boolean" } } }) } },
     },
-    wiping: { description: "Wipe every row.", inputSchema: object({ all: { type: "boolean" } }) },
-    again: removing,
-    removing,
-    hello: { description: "Say hello.", text: true },
     renaming: { description: "Rename a row.", inputSchema: object({ id: { type: "string" } }) },
-    file: {
+    removing: { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) },
+    wiping: { description: "Wipe every row.", inputSchema: object({ all: { type: "boolean" } }) },
+    hello: { description: "Say hello.", text: true },
+  }));
+  assert.deepEqual(derive(join(root, "app.ts")), {});
+  const row = object({ count: { type: "integer" } });
+  const filter = { anyOf: [{ $ref: "#/$defs/Group" }, { $ref: "#/$defs/__1" }] };
+  assert.deepEqual(derive(join(root, "server.ts")), {
+    filing: {
       description: "File rows.",
       inputSchema: {
         ...object({
@@ -116,11 +120,13 @@ export default new App({ ${about}, functions });
       },
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
+    goodbye: { description: "Say goodbye.", text: true },
   });
 });
 
 const noInput = "a caller cannot say who it is in an argument; take Context as the last parameter";
-const notDeclared = "must be one function declared with fn.read, fn.write, or fn.destructive that takes (input: { ... }, ctx: Context), with both types written";
+const notOne = "takes one function of (input: { ... }, ctx: Context), with both types written";
+const misplaced = "a function is named by its const, so write it at the top level of the file as export const name = app.fn.read(...)";
 
 const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: string & Minimum<1> }): void => {}", "input.a: minimum only applies to number"],
@@ -150,27 +156,40 @@ const refusals: [declared: string, ...why: string[]][] = [
 
 test("derive refuses, by place, everything that it cannot describe", t => {
   const root = project(t, {
-    "tools.ts": `${imports}export function helper(): string { return ""; }
+    "app.ts": `${imports}export const app = ${made};\n`,
+    "tools.ts": `import { app } from "./app.ts";
 /** Change a row. */
-export const change = fn.write((): void => {});
-/** Ask before changing one. */
-export const asking = fn.write((_: Confirmed): string => "", { confirm: () => "Change it?" });
+export const change = app.fn.write((): void => {});
+/** Change it again. */
+export const again = app.fn.write((): void => {});
 /** Change one by another name. */
-export const peek = fn.read((): void => {
-  for (const each of [change, asking]) each();
+export const peek = app.fn.read((): void => {
+  for (const each of [change, again]) each();
   change();
 });
 `,
-    "endless.ts": `${imports}
-interface Nest<T> { next?: Nest<T[]> }
-new App({ ${about}, functions: { /** Never end. */ endless: fn.read((input: Nest<string>): void => {}) } });
+    "misplaced.ts": `import { app } from "./app.ts";
+const run = (): void => {};
+function declare() { return app.fn.read(run); }
+if (run) { const inside = app.fn.read(run); }
+for (const each of [run]) app.fn.read(each);
+for (const held = app.fn.read(run); ; ) break;
+const listed = { run: app.fn.read(run) };
+const wrapped = Object.freeze(app.fn.read(run));
+const chosen = run ? app.fn.read(run) : undefined;
+let changing = app.fn.read(run);
+const { length } = app.fn.read(run);
+app.fn.read(run);
+namespace Inner { export const inner = app.fn.read(run); }
+export default app.fn.read(run);
 `,
-    "record.ts": `${imports}
-const functions: ConstructorParameters<typeof App>[0]["functions"] = { /** Do it. */ go: fn.write((): void => {}) };
-new App({ ${about}, functions });
+    "endless.ts": `import { app } from "./app.ts";
+interface Nest<T> { next?: Nest<T[]> }
+/** Never end. */
+export const endless = app.fn.read((input: Nest<string>): void => {});
 `,
     "server.ts": `${imports}
-import * as tools from "./tools.ts";
+import { app } from "./app.ts";
 import { z } from "zod";
 enum Status { Open = "open" }
 const limits = { title: 80 };
@@ -179,43 +198,40 @@ declare const tag: unique symbol;
 interface Named extends Caller { name: string }
 class User { constructor(private key = "") {} private hash = ""; #salt = ""; protected salt = ""; get name(): string { return this.#salt; } }
 /** Take part of the context. */
-const second = fn.read((input: { a: string }, { signal }: Pick<Context, "signal">): void => {});
+const second = app.fn.read((input: { a: string }, { signal }: Pick<Context, "signal">): void => {});
 /** Take too much. */
-const third = fn.read((input: { a: string }, ctx: Context, more: string): void => {});
-new App({ ${about}, functions: {
-  ...tools, second, third,
-  // A comment that is not for callers.
-  undocumented: fn.read((): void => {}),
-  /** Have a name that no tool can have. */
-  "two words": fn.read((): void => {}),
-  /** Be a promise. */
-  then: fn.read((): void => {}),
-  /** Return text. */
-  twice: fn.read((): string => ""),
-${refusals.map(([declared], index) => `  /** Refused. */\n  r${index}: fn.read(${declared}),`).join("\n")}
-} });
-new App({ ${about}, functions: { /** Return nothing. */ twice: fn.read((): void => {}) } });
+const third = app.fn.read((input: { a: string }, ctx: Context, more: string): void => {});
+// A comment that is not for callers.
+const undocumented = app.fn.read((): void => {});
+/** Have a name that no tool can have. */
+const $price = app.fn.read((): void => {});
+/** Be a promise. */
+const then = app.fn.read((): void => {});
+${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn.read(${declared});`).join("\n")}
 `,
   });
-  assert.throws(() => derive(join(root, "endless.ts")), /^Error: endless input(\.next)+: nested too deeply$/);
-  assert.throws(() => derive(join(root, "record.ts")), /functions: its type has to name each function/);
-  assert.throws(() => derive(join(root, "server.ts")), ({ message }: Error) => {
-    const expected = [
-      `helper: ${notDeclared}`,
-      `${join(root, "tools.ts")}:11: peek is declared read and called each, which is declared write`,
-      `${join(root, "tools.ts")}:12: peek is declared read and called change, which is declared write`,
-      "second: second parameter must be Context or Confirmed<T>",
-      `third: ${notDeclared}`,
-      "undocumented: needs a doc comment",
-      "two words: is not a name a function can have",
-      "then: is not a name a function can have",
-      ...refusals.flatMap(([, ...why], index) => why.map(line => `r${index} ${line}`)),
-      "twice: has two signatures in this file",
-    ];
-    const lines = message.split("\n  ").slice(1);
-    assert.deepEqual(lines.map((line, index) => (line.startsWith(expected[index]!) ? expected[index] : line)), expected);
-    return true;
-  });
+  assert.throws(() => derive(join(root, "endless.ts")), /endless\.ts:4: endless input: a type in it nests without end; use Json/);
+  for (const [file, expected] of [
+    ["tools.ts", [
+      `${join(root, "tools.ts")}:8: peek is declared read and called each, which is declared write`,
+      `${join(root, "tools.ts")}:9: peek is declared read and called change, which is declared write`,
+    ]],
+    ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
+    ["server.ts", [
+      "14: second: second parameter must be Context or Confirmed<T>",
+      `16: third: app.fn.read ${notOne}`,
+      "18: undocumented: needs a doc comment",
+      "20: $price: is not a name a function can have",
+      "22: then: is not a name a function can have",
+      ...refusals.flatMap(([, ...why], index) => why.map(line => `${24 + 2 * index}: r${index} ${line}`)),
+    ].map(line => `${join(root, "server.ts")}:${line}`)],
+  ] as const) {
+    assert.throws(() => derive(join(root, file)), ({ message }: Error) => {
+      const lines = message.split("\n  ").slice(1);
+      assert.deepEqual(lines.map((line, index) => (line.startsWith(expected[index]!) ? expected[index] : line)), expected);
+      return true;
+    });
+  }
 });
 
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {
@@ -224,55 +240,93 @@ test("an app starts from its frozen signatures, which are those of every project
     "tsconfig.json": `{\n  // A solution has no files of its own.\n  "files": [],\n  "references": [{ "path": "./tsconfig.server.json" }, { "path": "./web" }],\n}\n`,
     "tsconfig.server.json": { ...strict, compilerOptions: { ...compilerOptions, strict: false } },
     "web/tsconfig.json": { compilerOptions: { ...compilerOptions, strict: false }, include: ["*.ts"] },
-    "web/main.ts": `export type { default } from "../server.ts";\n`,
-    "server.ts": `${imports}
-/** Echo text. */
-const echo = fn.read(({ text }: { text: string }): string => text);
-export default new App({ ${about}, page: new URL("./dist/", import.meta.url), functions: { echo } });
+    "web/main.ts": `import type { Integer } from "holon-sh/app";\nexport type { default } from "../server.ts";\nexport type Cents = number & Integer;\n`,
+    "app.ts": `import { App } from "holon-sh/app";\nexport const app = ${made};\n`,
+    "server.ts": `import "./tools/echo.ts";
+import { app } from "./app.ts";
+import type { Cents } from "./web/main.ts";
+/** Say hello. */
+export const hello = app.fn.read((input: { cents: Cents }): string => "hello");
+export default app;
 `,
-    "stray.ts": `import { App } from "holon-sh/app";\nexport default new App({ ${about}, functions: {} });\n`,
+    "tools/echo.ts": `import { app } from "../app.ts";
+/** Echo text. */
+export const echo = app.fn.read(({ text }: { text: string }): string => text);
+/** Shout text. */
+export const shout = app.fn.read(({ text }: { text: string }): string => text.toUpperCase());
+`,
+    "stray.ts": `import { App } from "holon-sh/app";\nconst app = ${made};\n/** Be alone. */\nexport const alone = app.fn.read((): void => {});\n`,
   });
+  cpSync(join(import.meta.dirname, "../packages/node"), join(root, "web/node_modules/holon-sh"), { recursive: true, filter: path => !/node_modules$|src$/.test(path) || path.endsWith("holon-sh") });
   const server = join(root, "server.ts");
   assert.throws(() => derive(server), /strict or strictNullChecks is required in .*tsconfig\.server\.json/);
   writeFileSync(join(root, "tsconfig.server.json"), JSON.stringify(strict));
-  assert.throws(() => derive(join(root, "stray.ts")), /stray\.ts is not among the files of .*tsconfig\.json/);
+  await assert.rejects(load(join(root, "stray.ts")), /stray\.ts is not among the TypeScript files of .*tsconfig\.json/);
   const bundle = deriveAll(root);
-  assert.deepEqual(bundle, {
-    version: 1,
-    files: { "server.ts": { echo: { description: "Echo text.", inputSchema: object({ text: { type: "string" } }), text: true } } },
+  const text = object({ text: { type: "string" } });
+  assert.deepEqual(bundle.files, {
+    "server.ts": { hello: { description: "Say hello.", inputSchema: object({ cents: { type: "integer" } }), text: true } },
+    "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, text: true }, shout: { description: "Shout text.", inputSchema: text, text: true } },
   });
-
+  assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"], "../server.ts": bundle.files["server.ts"] });
+  writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/orders", $schema: "https://example.com" }));
+  assert.deepEqual(deriveAll(root), { ...bundle, servers: { "app.ts": { name: "com.example/orders" } } });
   mkdirSync(join(root, ".holon"));
   writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
   rmSync(join(root, "tsconfig.json"));
-  assert.throws(() => derive(server), /tsconfig\.json is not a TypeScript project/);
-  await load(join(root, "stray.ts"));
-  assert.equal((await load(server)).default.frontend?.href, pathToFileURL(join(root, "dist/")).href);
+  assert.throws(() => deriveAll(root), /needs a tsconfig\.json in /);
+  const { default: app } = await load(server);
+  const client = await testApp(app);
+  t.after(() => client.close());
+  assert.deepEqual((await client.listTools()).tools.map(({ name, description }) => [name, description]), [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]]);
+  writeFileSync(join(root, "tools/echo.ts"), readFileSync(join(root, "tools/echo.ts"), "utf8").replace("const echo", "const repeat"));
+  await assert.rejects(import(`${pathToFileURL(join(root, "tools/echo.ts"))}?changed`), /needs a tsconfig\.json in /);
+});
+
+test("a function that its app cannot run is refused at its line", async t => {
+  const cases: [declared: string, why: RegExp][] = [
+    ["it = app.fn.destructive((_: Confirmed): void => {}, { confirm: false })", /it: a confirm callback and a Confirmed<T> parameter go together/],
+    ['it = app.fn.destructive((): void => {}, { confirm: () => "Sure?" })', /it: a confirm callback and a Confirmed<T> parameter go together/],
+    ["it = app.fn.destructive((): void => {})", /it is destructive: give it a confirm callback/],
+    ['it = app.fn.write((): void => {}, { confrim: () => "Sure?" })', /it: app\.fn\.write has no option confrim/],
+    ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
+    ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
+    ["it = app.fn.read(before)", /it: before is already declared/],
+    ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
+    ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
+    ["raw = app.fn.read((): void => {})", /Tool raw is already registered/],
+  ];
+  const root = project(t, {
+    "app.ts": `import { App } from "holon-sh/app";
+export const app = new App({ name: "a", version: "1", description: "An app", setup: server => void server.registerTool("raw", {}, () => ({ content: [] })) });
+/** Be shared. */
+export const shared = app.fn.read((): void => {});
+`,
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Confirmed } from "holon-sh/app";
+import { app, shared as before } from "./app.ts";
+/** Be refused. */
+export const ${declared};
+`])),
+  });
+  for (const [index, [declared, why]] of cases.entries()) {
+    await assert.rejects(import(pathToFileURL(join(root, `case${index}.ts`)).href), ({ message, stack }: Error) => {
+      assert.match(message, why, declared);
+      assert.match(stack!, new RegExp(`case${index}\\.ts:4:`), declared);
+      return true;
+    });
+  }
+});
+
+test("a file that is evaluated again declares what it says then", async t => {
+  const declare = (names: string[]) => `import { App } from "holon-sh/app";\n${names.map(name => `/** Be ${name}. */\nexport const ${name} = ${made}.fn.read((): string => "${name}");`).join("\n")}\n`;
+  const root = project(t, { "server.ts": declare(["one", "two", "three"]) });
+  for (const [version, names] of [["one", "two", "three"], ["one", "two", "three"], ["three", "one"], ["zero", "one", "two", "three"]].entries()) {
+    writeFileSync(join(root, "server.ts"), declare(names));
+    const functions: Record<string, () => string> = await import(`${pathToFileURL(join(root, "server.ts"))}?${version}`);
+    assert.deepEqual(Object.values(functions).map(run => [run.name, run()]), names.toSorted().map(name => [name, name]));
+  }
 });
 
 test("derive says when the app has no TypeScript to read types with", t => {
   assert.throws(() => derive(join(temporary(t), "server.ts")), MissingTypeScript);
-});
-
-test("deriveAll captures server.json defaults beside each app module or above src/", t => {
-  const manifest = { name: "com.example/orders", version: "1.0.0", description: "Orders", title: "Orders App", websiteUrl: "https://orders.example" };
-  const root = project(t, {
-    "server.json": manifest,
-    "src/server.ts": `${imports}
-/** Ping. */
-const ping = fn.read((): string => "pong");
-export default new App({ functions: { ping } });
-`,
-  });
-  assert.deepEqual(deriveAll(root), {
-    version: 1,
-    files: { "src/server.ts": { ping: { description: "Ping.", text: true } } },
-    servers: { "src/server.ts": manifest },
-  });
-
-  writeFileSync(join(root, "server.json"), "[]");
-  assert.deepEqual(deriveAll(root), {
-    version: 1,
-    files: { "src/server.ts": { ping: { description: "Ping.", text: true } } },
-  });
 });

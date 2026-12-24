@@ -28,7 +28,7 @@ export interface App {
  */
 export async function load(entry: string): Promise<App> {
   const app: Partial<App> = await import(pathToFileURL(resolve(entry)).href);
-  if (typeof app.default?.fetch !== "function") throw new Error(`${entry} must default-export an MCP handler, such as createMcpHandler's`);
+  if (typeof app.default?.fetch !== "function") throw new Error(`${entry} must default-export an App, or another MCP handler`);
   if (app.frontend !== undefined && !(app.frontend instanceof URL && app.frontend.protocol === "file:")) throw new Error(`${entry} must export frontend as a file URL`);
   return { default: app.default, frontend: app.frontend };
 }
