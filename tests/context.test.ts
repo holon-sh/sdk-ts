@@ -34,10 +34,9 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     [maxApp, maxSession, `dev_${"b".repeat(24)}_${"a".repeat(16)}_596c9750`],
   ] as const) {
     assert.equal(callerIdentifier(app, session), expected);
-    assert.deepEqual(
-      getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session, identifier: "forged" } } } }).caller,
-      { app, session, identifier: expected },
-    );
+    const admitted = { authInfo: { clientId: "", scopes: [], extra: { caller: { app, session, identifier: "forged" } } } };
+    assert.deepEqual(getContext(admitted).caller, { app, session, identifier: expected });
+    assert.deepEqual(requireCaller(admitted), { app, session, identifier: expected });
   }
 
   for (const [app, session] of [
@@ -58,12 +57,6 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     assert.equal(getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }).caller, null);
     assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), Error);
   }
-});
-
-test("requireCaller returns the admitted caller and throws when none is present", () => {
-  const caller = requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app: "digest", session: "production" } } } });
-  assert.deepEqual(caller, { app: "digest", session: "production", identifier: "app_digest" });
-
   assert.throws(() => requireCaller({}), Error);
 });
 
