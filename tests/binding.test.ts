@@ -55,12 +55,19 @@ test("an explicit binding keeps one session and reconnects after close, clients 
 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };
 
-test("an environment-bound call reaches a 2026-07-28 server that refuses discovery with a file in its result", { timeout: 10000 }, async t => {
+test("an environment-bound call reaches a 2026-07-28 server that refuses discovery, or leaves it unanswered until the caller aborts, with a file in its result", { timeout: 10000 }, async t => {
+  const caller = new AbortController();
+  const refuse = () => ({ error: { code: 1001, message: "Connect your account to continue." } });
+  const abandon = () => { caller.abort(); return undefined; };
+  let discover: typeof refuse | typeof abandon;
   environment(t, { ORDERS_MCP_URL: await scripted(t, ({ method }) => method === "server/discover"
-    ? { error: { code: 1001, message: "Connect your account to continue." } }
+    ? discover()
     : { result: { resultType: "complete", content: [], structuredContent: { id: "a" }, _meta: labelled } }) });
-  const result = await createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } });
-  assert.deepEqual(result.structuredContent, { id: "a" });
+  const { orders: app } = createApps(identity, { orders: contract });
+  for (discover of [refuse, abandon]) {
+    const result = await app.callTool({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
+    assert.deepEqual(result.structuredContent, { id: "a" });
+  }
 });
 
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#credentials
