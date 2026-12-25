@@ -13,7 +13,7 @@ import { createPage } from "holon-sh/page";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
-import { connectClient, start, temporary } from "./helpers.ts";
+import { connectClient, environment, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
 
@@ -326,6 +326,22 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   assert.deepEqual(state.wiped, ["users by ada"]);
 });
 
+test("a confirmation given to one server of an app counts at another that has the same HOLON_REQUEST_STATE_KEY", async t => {
+  environment(t, {});
+  const serverWith = async (key: string, instance: string) => {
+    process.env.HOLON_REQUEST_STATE_KEY = Buffer.from(key.repeat(32)).toString("base64");
+    const { app }: typeof import("./fixtures/wipe.ts") = await import(`${import.meta.resolve("./fixtures/wipe.ts")}?${instance}`);
+    const client = await testApp(app);
+    t.after(() => client.close());
+    return client;
+  };
+  const call = { name: "wipe", arguments: { table: "users" } };
+  const { requestState } = await (await serverWith("a", "first")).callTool(call) as { requestState?: string };
+  const accepted = { ...call, requestState, inputResponses: { confirm: { action: "accept" as const } } };
+  assert.partialDeepStrictEqual(await (await serverWith("b", "other")).callTool(accepted), { resultType: "input_required" });
+  assert.partialDeepStrictEqual(await (await serverWith("a", "second")).callTool(accepted), { structuredContent: { wiped: "users" } });
+});
+
 const vault = new App(about);
 let asking: string | null = "Unlock the vault?";
 let unlocked = 0;
@@ -569,6 +585,8 @@ test("an app that cannot run is refused when it is made", async t => {
   assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }))).status, 500);
   assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"${" ".repeat(99)}}` }))).status, 413);
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /^com\.example\/orders: Error: no database\n {6}at /);
+  environment(t, { HOLON_REQUEST_STATE_KEY: Buffer.from("short").toString("base64") });
+  assert.throws(() => new App(about), /HOLON_REQUEST_STATE_KEY must be the base64 encoding of exactly 32 bytes/);
 });
 
 const web = new URL("./fixtures/web", import.meta.url);

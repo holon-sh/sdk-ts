@@ -246,11 +246,20 @@ const confirming = Symbol("holon.confirming");
 
 type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
+function sealingKey(): Uint8Array | undefined {
+  const given = process.env.HOLON_REQUEST_STATE_KEY;
+  if (given === undefined) return undefined;
+  const key = Buffer.from(given, "base64");
+  if (key.length !== 32 || key.toString("base64") !== given) throw new Error("HOLON_REQUEST_STATE_KEY must be the base64 encoding of exactly 32 bytes");
+  return key;
+}
+
 function confirmations(): Confirm {
+  const key = sealingKey();
   let codec: RequestStateCodec<string> | undefined;
   return async (name, input, { question, typed }, raw) => {
     codec ??= createRequestStateCodec<string>({
-      key: crypto.getRandomValues(new Uint8Array(32)),
+      key: key ?? crypto.getRandomValues(new Uint8Array(32)),
       bind: ({ http = {} }) => {
         const { principal, caller } = getContext(http);
         return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller]);
