@@ -8,7 +8,7 @@ import { TAKEN, ToolCallError } from "./protocol.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AppClient, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
+export type { AppClient, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {

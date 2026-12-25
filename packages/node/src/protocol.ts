@@ -200,7 +200,8 @@ type Taken = keyof Protocol<Server> | "then" | "toJSON" | "toString" | "valueOf"
 export const TAKEN: Readonly<Record<Taken, true>> = { tools: true, tasks: true, resources: true, events: true, then: true, toJSON: true, toString: true, valueOf: true, toLocaleString: true };
 type Literal<K> = string extends K ? never : K;
 type Result<S extends Server, K> = K extends keyof Returned<S["outputs"], S["returns"]> ? Returned<S["outputs"], S["returns"]>[K] : CompleteResult<unknown>;
-type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
+/** A server's tools as the functions of its client, by name: what to hand to code that only calls them. */
+export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
 
 /** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises. */
 export type AppClient<S extends Server> = Tools<S> & Protocol<S>;

@@ -1,4 +1,4 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, ToolCall, ToolResult, Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string } };
@@ -34,6 +34,10 @@ for await (const { data } of await apps.mail.events.subscribe("mail.arrived", { 
 await apps.actAs("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });
 await apps.files.tools.call({ name: "save", arguments: { path: "a.txt" } });
 export const same: typeof apps.mail = await apps.mail;
+export const hosted: SessionClient<Mail> = apps.mail;
+const tools: Tools<Mail> = apps.mail;
+export const found: { threads: string[] } = await tools.search({ query: "invoices" });
+export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true };
 
 // @ts-expect-error
 await apps.mail.search({ query: 1 });

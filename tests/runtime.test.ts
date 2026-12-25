@@ -81,7 +81,7 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
   assert.deepEqual([Object.keys(bare).sort(), Reflect.get(bare, "ship")], [["events", "resources", "tasks", "tools"], undefined]);
   assert.deepEqual([Object.keys(orders.tools).sort(), Object.keys(hosted.tools).sort()], [["call", "list", "prepare"], ["call", "prepare"]]);
   for (const [app, client] of Object.entries({ orders, hosted })) {
-    assert.deepEqual(namespaces.map(name => typeof Reflect.get(client, name) === "function"), [false, false, false, false]);
+    assert.deepEqual(Object.entries(client).filter(([, value]) => typeof value === "function").map(([name]) => name), ["constructor", "ship"]);
     assert.deepEqual(language.map(name => Reflect.get(client, name)), [undefined, undefined, undefined, undefined, undefined]);
     assert.equal(await client, client);
     for (const name of [...namespaces, ...language]) {
