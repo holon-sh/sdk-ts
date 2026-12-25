@@ -39,10 +39,12 @@ test("callTool sends its app's identity, returns error results, and rejects outp
 });
 
 test("a typed call returns what its function returned, and the complete result of a tool that is no function", async () => {
-  type Shop = SessionClient<ToolClient<Record<"summary" | "refresh" | "list" | "price" | "search", {}>, { list: { result: string[] }; price: { cents: number } }, {}, {}, {}, { summary: "text"; refresh: "void"; list: "value" }>>;
+  type Shop = SessionClient<ToolClient<Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>, { list: { result: string[] }; price: { cents: number } }, {}, {}, {}, { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }>>;
   const text = (text: string) => ({ type: "text" as const, text });
   const sent = {
     summary: { content: [text("2 items"), text("1 order")] },
+    blank: { content: [text("")] },
+    note: { content: [] },
     refresh: { content: [] },
     list: { content: [text('["lamp"]')], structuredContent: { result: ["lamp"] } },
     price: { content: [text('{"cents":5}')], structuredContent: { cents: 5 } },
@@ -50,13 +52,14 @@ test("a typed call returns what its function returned, and the complete result o
   };
   const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
   const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
-  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
+  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
   const summary: string = await shop.tools.summary();
+  const texts: string[] = [await shop.tools.blank(), await shop.tools.note()];
   const refreshed: void = await shop.tools.refresh();
   const list: string[] = await shop.tools.list();
   const price: { cents: number } = await shop.tools.price();
   const searched: CompleteResult<unknown> = await shop.tools.search();
-  assert.deepEqual([summary, refreshed, list, price, searched], ["2 items\n1 order", undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
+  assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
   assert.deepEqual(await shop.callTool({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
 });
 

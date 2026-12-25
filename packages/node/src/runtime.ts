@@ -223,7 +223,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => callTool({ name: toolName, arguments: input }, options).then(result => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
-        case "text": return result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
+        case "text": return result.content.length ? result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n") : undefined;
         case "void": return undefined;
         case "value": return (result.structuredContent as { result: unknown }).result;
         default: return definition.outputSchema ? result.structuredContent : result;
