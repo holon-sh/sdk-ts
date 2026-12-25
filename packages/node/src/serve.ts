@@ -96,8 +96,15 @@ export function handle({ default: handler, frontend = handler.frontend }: App, {
       res.end();
     });
     if (streamed.has(String(req.headers["mcp-method"]))) return;
+    // A request whose connection has closed can't be answered, and one queued behind another never ends then.
+    const { socket } = req;
+    const forget = () => {
+      socket.off("close", forget);
+      calls.delete(answered);
+    };
     calls.add(answered);
-    void answered.finally(() => calls.delete(answered));
+    socket.once("close", forget);
+    void answered.finally(forget);
   };
 }
 
