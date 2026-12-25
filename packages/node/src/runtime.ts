@@ -5,10 +5,10 @@ import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { RESERVED, ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, Returns, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnClient, Returns, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, Returned, Returns, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnClient, Returned, Returns, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -44,8 +44,6 @@ type Arguments = Record<string, Record<string, unknown>>;
 type Results = Record<string, unknown>;
 /** A client whose inputs, outputs, resources and events have no types. */
 export type RuntimeClient = ToolClient<Arguments, Results, Results, Arguments, Results>;
-/** An environment-bound client whose inputs, outputs, resources and events have no types. */
-export type RuntimeHolonClient = HolonClient<Arguments, Results, Results, Arguments, Results>;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding> = B extends EndpointBinding ? RuntimeClient : SessionClient<RuntimeClient>;
 /** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
@@ -75,24 +73,23 @@ function defaultValidator(schema: object): Check {
   return check;
 }
 
-/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering. Under the app's own name are its tools, as calls to hand to another app. An app without a contract gets an untyped client. */
-export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeHolonClient } & { readonly [A in O]: OwnClient<Arguments> } {
-  const apps: Record<string, RuntimeHolonClient | OwnClient<Arguments>> = Object.create(null);
-  for (const [name, contract] of Object.entries(requires)) {
-    const view = (override?: IdentityOverride) => client(endpointLink(identity, name, () => environment(name, override)), contract);
-    apps[name] = Object.freeze({
-      ...view(),
-      actAs: (subject: string, options?: { actor?: string }) => {
-        const trimmed = typeof subject === "string" ? subject.trim() : "";
-        if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
-        const rawActor = options?.actor?.trim();
-        return view({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined });
-      },
-      asApp: () => view({ kind: "app" }),
-    });
-  }
-  if (own !== undefined) apps[own] = ownClient(own);
-  return Object.freeze(apps) as ReturnType<typeof createApps<R, O>>;
+/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. Under the app's own name are its tools, as calls to hand to another app. An app without a contract gets an untyped client. */
+export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: RuntimeClient } & { readonly [A in O]: OwnClient<Arguments> }> {
+  const clients = (override?: IdentityOverride) => {
+    const apps: Record<string, RuntimeClient | OwnClient<Arguments>> = Object.create(null);
+    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name, override)), contract);
+    if (own !== undefined) apps[own] = ownClient(own);
+    return apps;
+  };
+  return Object.freeze(Object.assign(clients(), {
+    actAs: (subject: string, options?: { actor?: string }) => {
+      const trimmed = typeof subject === "string" ? subject.trim() : "";
+      if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
+      const rawActor = options?.actor?.trim();
+      return Object.freeze(clients({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
+    },
+    asApp: () => Object.freeze(clients({ kind: "app" })),
+  })) as ReturnType<typeof createApps<R, O>>;
 }
 
 /** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Close persistent clients on shutdown. */

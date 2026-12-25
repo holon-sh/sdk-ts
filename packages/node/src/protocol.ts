@@ -155,13 +155,13 @@ export interface ToolClient<I, O, R, A, D, F = {}> {
   readonly cancelTask: (taskId: string, options?: CallOptions) => Promise<Result>;
 }
 
-/** An environment-bound client, which inherits the caller of the current request by default and can narrow or override identity per view. */
-export interface HolonClient<I, O, R, A, D, F = {}> extends ToolClient<I, O, R, A, D, F> {
-  /** Return a client view that calls this app on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app; naming this app's own name is omitted. */
-  readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D, F>;
-  /** Return a client view that calls this app as this application itself, with no user principal. */
-  readonly asApp: () => ToolClient<I, O, R, A, D, F>;
-}
+/** An app's clients, which act for the caller of the current request. `actAs` and `asApp` return the same clients acting for someone else. */
+export type HolonApps<Apps> = Apps & {
+  /** The same clients, calling on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app. */
+  readonly actAs: (subject: string, options?: { actor?: string }) => Apps;
+  /** The same clients, calling as this app itself, with no user. */
+  readonly asApp: () => Apps;
+};
 
 /** What the client C can do through a session something else owns, such as an MCP Apps host relaying for a view: call its tools and read its resources. */
 export type SessionClient<C extends ToolClient<any, any, any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };

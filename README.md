@@ -112,12 +112,12 @@ If the connection drops, the client reconnects and picks up where it left off.
 
 ## Acting on behalf of a user or the app
 
-Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (the forwarded caller context expires after 5 minutes). For background work outside a request, work that outlives the request, or long-running calls beyond that 5-minute window, narrow the client view explicitly with `actAs(...)` or `asApp()`:
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (the forwarded caller context expires after 5 minutes). For background work outside a request, work that outlives the request, or long-running calls beyond that 5-minute window, say who the calls are for with `actAs(...)` or `asApp()`, which return the same clients:
 
 ```ts
-await apps.agent.actAs(subject).tools.run({ prompt });
-await apps.agent.actAs(subject, { actor: "scheduler" }).tools.run({ prompt });
-await apps.agent.asApp().tools.health();
+await apps.actAs(subject).agent.tools.run({ prompt });
+await apps.actAs(subject, { actor: "scheduler" }).agent.tools.run({ prompt });
+await apps.asApp().agent.tools.health();
 ```
 
 Pass `actor` only when calling on behalf of another app whose `mayAct` lists this app (for example, a scheduler running a call prepared by another app).

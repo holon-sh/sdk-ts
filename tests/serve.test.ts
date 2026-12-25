@@ -227,32 +227,33 @@ async function dependency(t: TestContext) {
     return server;
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
-  const { peer } = createApps(identity, { peer: null }, "app");
-  const ping = async (client: RuntimeClient = peer) => await client.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
+  const apps = createApps(identity, { peer: null }, "app");
+  const ping = async ({ peer }: { peer: RuntimeClient } = apps) => await peer.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
   const received = () => { const seen = [...sent]; sent.clear(); return seen; };
-  return { endpoint, peer, ping, received };
+  return { endpoint, apps, ping, received };
 }
 
 const asApp = ["- - - Bearer peer-secret"];
 
 test("a dependency call acts for the request's caller, actAs's subject, or the app, an explicit binding for none of them, and a file whose target omits credentials is fetched without any", { timeout: 10000 }, async t => {
-  const { endpoint, peer, ping, received } = await dependency(t);
-  assert.throws(() => peer.actAs("  "), TypeError);
+  const { endpoint, apps, ping, received } = await dependency(t);
+  assert.throws(() => apps.actAs("  "), TypeError);
+  for (const view of [apps.actAs("bob"), apps.asApp()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
   // No request is active here, and nothing in this process serves on Holon.
-  await ping(peer.actAs("bob"));
+  await ping(apps.actAs("bob"));
   assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
   await during(t, alice, async () => {
-    for (const [client, headers] of [
-      [peer, asAlice],
-      [peer.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
-      [peer.asApp(), asApp],
-      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
+    for (const [clients, headers] of [
+      [apps, asAlice],
+      [apps.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
+      [apps.asApp(), asApp],
+      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }), ["- - - -"]],
     ] as const) {
-      const [, label] = (await ping(client)).downloads!;
+      const [, label] = (await ping(clients)).downloads!;
       assert.deepEqual(received(), headers);
       // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#credentials
       await assert.rejects(label.blob(), /HTTP/);
@@ -267,10 +268,10 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
 });
 
 test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
-  const { peer, ping, received } = await dependency(t);
+  const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
   const { late, download } = await during(t, signedIn("alice"), async () => ({
-    late: [peer, peer.actAs("bob"), peer.asApp()].map(client => ended.promise.then(() => ping(client))),
+    late: [apps, apps.actAs("bob"), apps.asApp()].map(clients => ended.promise.then(() => ping(clients))),
     download: (await ping()).downloads![0]!,
   }));
   received();
@@ -311,7 +312,8 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return server;
   });
   environment(t, { PEER_MCP_URL: endpoint });
-  const { peer } = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const { peer } = apps;
   const watch = (onChange = () => {}) => {
     const watching = peer.resources[uri].watch(onChange);
     watching.catch(() => {});
@@ -327,7 +329,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
     const implicit = (await peer.ext.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
     await said.emit({ eventId: "during", data: {} });
     assert.equal((await implicit.next()).value.eventId, "during");
-    const explicit = await peer.actAs("alice").ext.events.subscribe("room.said", {}, { signal: stop.signal });
+    const explicit = await apps.actAs("alice").peer.ext.events.subscribe("room.said", {}, { signal: stop.signal });
     return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
   });
   assert.equal((await implicit.next()).done, true);
