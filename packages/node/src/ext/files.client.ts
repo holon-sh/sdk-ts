@@ -20,7 +20,7 @@ type Settings = Json | "deferred";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const isPlain = (value: unknown): value is Json => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
+export const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
 const quoted = (name: string | undefined) => name === undefined ? "a file" : JSON.stringify(name);
 
 function refuse(reason: string): never {
@@ -38,10 +38,10 @@ async function discoverSettings(connection: Connection, options?: CallOptions): 
   }
 }
 
-export function holdsFile(value: unknown): boolean {
+function contains(value: unknown): boolean {
   if (isFile(value)) return true;
-  if (Array.isArray(value)) return value.some(holdsFile);
-  return isPlain(value) && Object.values(value).some(holdsFile);
+  if (Array.isArray(value)) return value.some(contains);
+  return isPlain(value) && Object.values(value).some(contains);
 }
 
 const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
@@ -108,7 +108,7 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
 type DeferredFiles = () => Promise<DeferredFiles | undefined>;
 
 export async function prepare(args: Json | undefined, { label, connection, schema, options }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown>; options?: CallOptions }): Promise<{ arguments: Json | undefined; finish?: DeferredFiles }> {
-  if (!holdsFile(args)) return { arguments: args };
+  if (!contains(args)) return { arguments: args };
   if (!connection) throw new Error(`${label}: file arguments need an endpoint binding; the tool was not called.`);
   const discover = async () => await discoverSettings(connection, options) ?? refuse(`${label}: the server does not accept files; the tool was not called.`);
   const server = await discover();

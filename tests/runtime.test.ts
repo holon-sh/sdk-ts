@@ -175,7 +175,8 @@ test("a prepared call reaches the tool it is handed to as the tool-call object, 
   const { checkout } = createApps(identity, {}, "checkout") as unknown as { checkout: Checkout };
   await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "events", arguments: { since: "o1" } })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "events", arguments: { since: "o1" } }] }]);
-  const filed = { orderId: "o1", pages: [{ scan: new Blob([]) }] };
+  class Page { scan = new Blob([]); }
+  const filed = { orderId: "o1", pages: [new Page()] };
   for (const prepare of [() => orders.hold.prepare(filed), () => orders.tools.prepare({ name: "hold", arguments: filed }), () => checkout.reorder.prepare(filed)]) assert.throws(prepare, /a prepared call is data and cannot carry a file; call the tool directly/);
   assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["events", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
 });
