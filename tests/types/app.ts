@@ -1,4 +1,4 @@
-import { App, ask, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
+import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
 import type { File } from "holon-sh/ext/files";
 import { testApp } from "holon-sh/testing";
 
@@ -13,6 +13,7 @@ const count = (): { n: number } => ({ n: 1 });
 const mine = (_: { limit?: number & Integer & Maximum<50> } = {}, _ctx: Context): { orders: Order[] } => ({ orders: [] });
 const remove = ({ id }: { id: string }, _ctx: Context): { ok: true; removed: string } => ({ ok: true, removed: id });
 const purge = (_ctx: Context): void => {};
+const since = (_: { store: string; since?: Cursor }): { orders: Order[] } => ({ orders: [] });
 const app = new App({ name: "com.example/orders", version: "0.1.0", description: "Customer orders" });
 
 declare const order: Order;
@@ -28,12 +29,23 @@ app.fn.read(count, { destructive: false });
 // @ts-expect-error
 app.fn.read((): File => new Blob(), { content: () => "Exported." });
 // @ts-expect-error
+app.fn.read(mine, { now: () => null });
+// @ts-expect-error
+app.fn.read(since, { now: () => new Date() });
+// @ts-expect-error
+app.fn.read(since, { now: ({ since }) => since });
+// @ts-expect-error
+app.fn.write(since, { now: () => null });
+// @ts-expect-error
 app.fn(remove, { confirm: () => {} });
 // @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
 const greeting = app.fn.read(greet);
 const counting = app.fn.write(count, { idempotent: true });
+export const placing = app.fn.read(since, { now: async ({ store }, { principal }) => (principal ? store : null) });
+export const exporting = app.fn.write(remove, { task: true, destructive: false });
+app.changed();
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
 const removing = app.fn(remove, { confirm: ({ id }, { principal }) => (principal ? ask(`Remove ${id} of ${principal.subject}?`, { typed: id }) : null) });
 const purging = app.fn.write(purge, { title: "Purge", confirm: ({ principal }) => `Purge everything of ${principal?.subject}?` });

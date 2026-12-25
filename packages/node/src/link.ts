@@ -1,9 +1,9 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, JsonSchemaValidator } from "@modelcontextprotocol/client";
+import { Client, ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, JsonSchemaValidator, PriorDiscovery } from "@modelcontextprotocol/client";
 import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
+import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -16,15 +16,17 @@ export interface Connection {
 
 interface Shared {
   readonly name: string;
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
+  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. With `tasks`, it runs at the endpoint that keeps them. */
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
-  endpoint(): Endpoint;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, tasks?: ClientExtension): Promise<T>;
+  /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
+  endpoint(kept?: boolean): Endpoint;
   connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
@@ -33,18 +35,24 @@ export type Link = HostedLink | EndpointLink;
 // Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
 
-type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal };
+type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal };
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
-export function environment(name: string, identity?: IdentityOverride): Endpoint {
+/** Where an app's environment says the server `name` is. On Holon, which keeps its tasks and serves its events, `kept` asks for Holon's own endpoint for that server. */
+export function environment(name: string, identity?: IdentityOverride, kept = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
-  const endpoint = process.env[`${prefix}URL`];
-  const token = process.env[`${prefix}TOKEN`];
+  const direct = process.env[`${prefix}URL`];
+  if (!direct) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
+  const holon = kept ? process.env.HOLON_APPS_URL : undefined;
+  const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
+  const token = holon ? undefined : process.env[`${prefix}TOKEN`];
   const scopeSignal = peerScopeSignal(identity);
-  if (endpoint) return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(token && { authProvider: { token: async () => token } }) };
-  throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
+  const callSignal = peerCallSignal(identity);
+  return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(callSignal && { callSignal }), ...(token && { authProvider: { token: async () => token } }) };
 }
+
+const STREAM_ENDED = -32000;
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
 
@@ -54,7 +62,7 @@ class Transport extends StreamableHTTPClientTransport {
     const onRequestStreamEnd = () => this.onmessage?.({
       jsonrpc: "2.0",
       id: message.id,
-      error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
+      error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
     });
     return super.send(message, { ...options, onRequestStreamEnd });
   }
@@ -89,16 +97,20 @@ function connect(identity: Identity, resolved: Endpoint, extension?: ClientExten
 }
 
 export function hostedLink(name: string, session: ToolSession): HostedLink {
-  return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
+  return { name, hosted: true, session: async (options = {}, run) => { options.signal?.throwIfAborted(); return run(session, options); } };
 }
 
-export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
-  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T> => {
-    options?.signal?.throwIfAborted();
-    const active = connect(identity, endpoint(), extension);
+export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
+  const connected: EndpointLink["connected"] = async (given, run, tasks) => {
+    given?.signal?.throwIfAborted();
+    const resolved = endpoint(tasks !== undefined);
+    throwIfScopeEnded(resolved.scopeSignal);
+    const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
+    options.signal?.throwIfAborted();
+    const active = connect(identity, resolved, tasks);
     try {
-      await untilAborted(active.ready, options?.signal);
-      return await run(active);
+      await untilAborted(active.ready, options.signal);
+      return await run(active, options);
     } finally {
       await active.close();
     }
@@ -106,7 +118,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
   return {
     name,
     hosted: false,
-    session: (options, run, extension) => connected(options, connection => run(connection.client, connection), extension),
+    session: (options, run, tasks) => connected(options, (connection, options) => run(connection.client, options, connection), tasks),
     connected,
     endpoint,
     connect: (resolved, extension) => connect(identity, resolved, extension),
@@ -138,8 +150,10 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-export function scopedSignal(signal: AbortSignal | undefined, scopeSignal: AbortSignal | undefined): AbortSignal | undefined {
-  return signal && scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal ?? scopeSignal;
+/** A signal that aborts with the first of these to abort. */
+export function scopedSignal(...signals: (AbortSignal | undefined)[]): AbortSignal | undefined {
+  const given = signals.filter(signal => signal !== undefined);
+  return given.length > 1 ? AbortSignal.any(given) : given[0];
 }
 
 export function throwIfScopeEnded(scopeSignal: AbortSignal | undefined, signal?: AbortSignal): void {
@@ -153,6 +167,16 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     ? { ...options, timeout: 2 ** 31 - 1 }
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
+
+/** Whether an error came from a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
+export function isPassing(error: unknown): boolean {
+  if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
+  if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
+  return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));
+}
+
+/** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
+export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
 export function expect(schema: object | undefined, label: string): (value: unknown) => void {
   let check: JsonSchemaValidator<unknown> | undefined;

@@ -28,6 +28,11 @@ export function peerScopeSignal(identity?: IdentityOverride): AbortSignal | unde
   return request?.authenticated && request.token ? request.signal : undefined;
 }
 
+/** A call for the request's caller stops when that caller hangs up or cancels. One for `actAs` or `asApp` goes on. */
+export function peerCallSignal(identity?: IdentityOverride): AbortSignal | undefined {
+  return identity ? undefined : holder.getStore()?.abandoned?.signal;
+}
+
 function callerHeaders(identity: IdentityOverride | undefined, request: Answering | undefined): Record<string, string> {
   if (identity?.kind === "app") return {};
   if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
