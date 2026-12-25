@@ -21,11 +21,11 @@ export type Accept<T extends string> = Constraint<"accept", T>;
 export type MaxSize<N extends number> = Constraint<"maxSize", N>;
 
 function nameIn(uri: string): string | undefined {
-  try { return decodeURIComponent(uri.split(/[?#]/)[0]!); } catch { return undefined; }
+  try { return decodeURIComponent(uri.split(/[?#]/)[0]!.split("/").at(-1)!); } catch { return undefined; }
 }
 
 /** The files in a tool's result: its embedded resources. */
-export function downloads({ content }: Pick<CallToolResult, "content">): File[] {
+export function downloads({ content = [] }: Partial<Pick<CallToolResult, "content">>): File[] {
   return content.flatMap(part => {
     if (part.type !== "resource") return [];
     const { resource } = part;

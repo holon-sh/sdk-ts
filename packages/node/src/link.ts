@@ -1,6 +1,7 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, JsonSchemaValidator } from "@modelcontextprotocol/client";
+import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
@@ -24,13 +25,13 @@ export interface EndpointLink extends Shared {
   readonly hosted: false;
   connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
   endpoint(): Endpoint;
-  /** Connects and, for an extension, first asks the server what it supports, which `connected` does not do. */
   connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
 export type Link = HostedLink | EndpointLink;
 
-const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
+// Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
+const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
 
 type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal };
 
@@ -61,10 +62,10 @@ class Transport extends StreamableHTTPClientTransport {
 
 const schemas = new CfWorkerJsonSchemaValidator();
 
-function connect(identity: Identity, resolved: Endpoint, extension?: ClientExtension, prior?: PriorDiscovery): Connection {
+function connect(identity: Identity, resolved: Endpoint, extension?: ClientExtension): Connection {
   const client = new Client(
     { name: identity.name, version: identity.version },
-    { capabilities: clientCapabilities, extensions: extension ? [filesExtension, extension] : [filesExtension], versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
+    { capabilities: clientCapabilities, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
   );
   const endpoint = new URL(resolved.endpoint);
   const transport = new Transport(endpoint, {
@@ -76,14 +77,11 @@ function connect(identity: Identity, resolved: Endpoint, extension?: ClientExten
     },
     requestInit: { credentials: "include", redirect: "error" },
   });
-  const ready = client.connect(transport, prior ? { prior } : undefined);
+  const ready = client.connect(transport, { prior: peer });
   return {
     client,
     ready,
     close: async () => {
-      const ended = new AbortController();
-      await Promise.race([transport.terminateSession().catch(() => {}), sleep(DEFAULT_REQUEST_TIMEOUT_MSEC, ended.signal)]);
-      ended.abort();
       await transport.close();
       await ready.catch(() => {});
     },
@@ -97,7 +95,7 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T> => {
     options?.signal?.throwIfAborted();
-    const active = connect(identity, endpoint(), extension, peer);
+    const active = connect(identity, endpoint(), extension);
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
@@ -111,7 +109,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     session: (options, run, extension) => connected(options, connection => run(connection.client, connection), extension),
     connected,
     endpoint,
-    connect: (resolved, extension) => connect(identity, resolved, extension, extension ? undefined : peer),
+    connect: (resolved, extension) => connect(identity, resolved, extension),
   };
 }
 
