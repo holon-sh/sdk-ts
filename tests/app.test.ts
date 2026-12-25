@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
@@ -318,9 +319,17 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
     assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
   }
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-  const older = await wiping.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: accepted }) }));
-  assert.match(await older.text(), /"wipe asks its caller to confirm first, which this client cannot do\."/);
+  const cannot = { isError: true, content: [{ text: "wipe asks its caller to confirm first, which this client cannot do." }] };
+  for (const [mode, capabilities, expected] of [
+    ["legacy", {}, cannot],
+    ["auto", {}, cannot],
+    ["auto", { elicitation: { url: {} } }, cannot],
+    ["auto", { elicitation: {} }, { resultType: "input_required" }],
+  ] as const) {
+    const host = new Client({ name: "host", version: "1.0.0" }, { capabilities, versionNegotiation: { mode } });
+    await host.connect(new StreamableHTTPClientTransport(new URL("http://app.test/mcp"), { fetch: (url, init) => wiping.fetch(new Request(url, init)) }));
+    assert.partialDeepStrictEqual(await host.callTool(call, { allowInputRequired: true }), expected, `${mode} ${JSON.stringify(capabilities)}`);
+  }
   assert.deepEqual(state.wiped, []);
   assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
   assert.deepEqual(state.wiped, ["users by ada"]);
