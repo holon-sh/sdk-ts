@@ -11,7 +11,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const timeout = options?.timeout !== undefined ? AbortSignal.timeout(Math.max(0, options.timeout)) : undefined;
     const signal = scopedSignal(options?.signal, timeout);
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(), { extensions: [ext] });
+    const connection = link.connect(link.endpoint(true), { extensions: [ext] });
     try {
       await untilAborted(connection.ready, signal);
       const { events } = await untilAborted(ext.list(), signal);
@@ -27,10 +27,10 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
   ): Promise<Subscription> => {
     signal?.throwIfAborted();
-    const resolved = link.endpoint();
-    const { scopeSignal } = resolved;
+    const resolved = link.endpoint(true);
+    const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal);
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, { extensions: [ext] });
 
