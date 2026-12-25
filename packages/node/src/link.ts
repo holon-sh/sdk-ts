@@ -1,7 +1,6 @@
 import { context, propagation } from "@opentelemetry/api";
 import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
-import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, JsonSchemaValidator } from "@modelcontextprotocol/client";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
@@ -11,29 +10,22 @@ import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 export interface Connection {
   client: Client;
   ready: Promise<void>;
-  capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  tasks(): TasksClientExtension;
   close(): Promise<void>;
-}
-
-interface ConnectOptions {
-  extensions?: ClientExtension[];
-  tasks?: boolean;
-  call?: CallOptions;
 }
 
 interface Shared {
   readonly name: string;
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
   endpoint(): Endpoint;
-  connect(binding: Endpoint, options?: ConnectOptions): Connection;
+  /** Connects after asking the server what it supports, which `connected` does not do. */
+  connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
 export type Link = HostedLink | EndpointLink;
@@ -67,15 +59,12 @@ class Transport extends StreamableHTTPClientTransport {
   }
 }
 
-export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
+const schemas = new CfWorkerJsonSchemaValidator();
 
-function connect(identity: Identity, resolved: Endpoint, options?: ConnectOptions): Connection {
-  let setup!: Parameters<ClientExtension["setup"]>[0];
-  const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
-  const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
+function connect(identity: Identity, resolved: Endpoint, extension?: ClientExtension, prior?: PriorDiscovery): Connection {
   const client = new Client(
     { name: identity.name, version: identity.version },
-    { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
+    { capabilities: clientCapabilities, extensions: extension ? [filesExtension, extension] : [filesExtension], versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
   );
   const endpoint = new URL(resolved.endpoint);
   const transport = new Transport(endpoint, {
@@ -85,20 +74,12 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
       propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
       return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
     },
-    requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
+    requestInit: { credentials: "include", redirect: "error" },
   });
-  const prior = options?.extensions ? undefined : peer;
   const ready = client.connect(transport, prior ? { prior } : undefined);
-  const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
-  const connection: Connection = {
+  return {
     client,
     ready,
-    capabilities,
-    tasks: () => {
-      const tasks = new TasksClientExtension();
-      tasks.setup({ ...setup, acceptResultType: () => {} });
-      return tasks;
-    },
     close: async () => {
       const ended = new AbortController();
       await Promise.race([transport.terminateSession().catch(() => {}), sleep(DEFAULT_REQUEST_TIMEOUT_MSEC, ended.signal)]);
@@ -107,7 +88,6 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
       await ready.catch(() => {});
     },
   };
-  return connection;
 }
 
 export function hostedLink(name: string, session: ToolSession): HostedLink {
@@ -115,9 +95,9 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
-  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
+  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T> => {
     options?.signal?.throwIfAborted();
-    const active = connect(identity, endpoint(), { ...mode, call: options });
+    const active = connect(identity, endpoint(), extension, peer);
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
@@ -128,10 +108,10 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
   return {
     name,
     hosted: false,
-    session: (options, run, mode) => connected(options, connection => run(connection.client, connection), mode),
+    session: (options, run, extension) => connected(options, connection => run(connection.client, connection), extension),
     connected,
     endpoint,
-    connect: (resolved, options) => connect(identity, resolved, options),
+    connect: (resolved, extension) => connect(identity, resolved, extension),
   };
 }
 
@@ -176,4 +156,11 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
 
-export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;
+export function expect(schema: object | undefined, label: string): (value: unknown) => void {
+  let check: JsonSchemaValidator<unknown> | undefined;
+  return value => {
+    if (!schema) return;
+    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= schemas.getValidator(schema))(value);
+    if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
+  };
+}

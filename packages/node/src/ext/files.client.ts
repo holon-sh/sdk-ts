@@ -40,7 +40,7 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
   if (!connection) return refuse("file arguments need an endpoint binding");
   let ready = true;
   try {
-    const settings = (await connection.capabilities(options))?.extensions?.[EXTENSION];
+    const settings = (await connection.client.discover(options)).capabilities.extensions?.[EXTENSION];
     if (!isObject(settings) || settings.revision != null) return refuse("the server does not accept files");
     const most = typeof settings.maxInlineBytes === "number" ? settings.maxInlineBytes : 0;
     const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
