@@ -598,7 +598,7 @@ test("an app serves the page that its directory, file or Page is, and what setup
 
   const { origin, client, ...directory } = await served(site);
   assert.equal(client.getInstructions(), "Open the page first.");
-  assert.partialDeepStrictEqual(client.getServerCapabilities()!.extensions, { "com.example/more": {} });
+  assert.deepEqual(client.getServerCapabilities()!.extensions, { "io.modelcontextprotocol/ui": {}, "com.example/more": {} });
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
@@ -608,8 +608,10 @@ test("an app serves the page that its directory, file or Page is, and what setup
   assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");
-    assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<p>fixture</p>" }] });
+    assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
   }
+  const { read: view } = await served(new App({ ...about, page: createPage(web) }));
+  assert.partialDeepStrictEqual(await view(), { contents: [{ text: "<p>fixture</p>" }] });
   const { home, read } = await served(new App({ ...about, page: createPage(new URL(`${web}/missing.html`)) }));
   assert.equal(home.status, 404);
   await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes("fixtures"));
