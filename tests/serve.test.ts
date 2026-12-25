@@ -339,7 +339,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
   await assert.rejects(stalled.settled, /after its request has ended/);
 });
 
-test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
+test("holon-serve runs an app's module until SIGTERM, answers the call in flight and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
   writeFileSync(join(root, "named.mjs"), "export default { fetch() {} }; export const frontend = 'web';");
@@ -353,7 +353,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   const active = new Promise<void>(resolve => client.setNotificationHandler("notifications/events/active", { params: z.any() }, () => resolve()));
   client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).catch(() => {});
   await active;
-  child.kill("SIGTERM");
+  assert.deepEqual((await client.callTool({ name: "stop", arguments: {} })).content, [{ type: "text", text: "stopped" }]);
   assert.deepEqual(await exited, [0, null]);
 });
 

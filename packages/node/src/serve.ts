@@ -33,9 +33,19 @@ export async function load(entry: string): Promise<App> {
   return { default: app.default, frontend: app.frontend };
 }
 
+/** What Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit. */
+const drainMs = 50_000;
+
+/** The MCP methods whose answer is a stream that only its client or the server ends. */
+const streamed = new Set(["subscriptions/listen", "events/stream"]);
+
+/** The requests in flight that end by themselves: all but those streams. */
+const calls = new Set<Promise<void>>();
+
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
- * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM.
+ * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM. Requests in flight then have 50 seconds
+ * to finish, after which the streams of events end and the connections that are left are closed.
  */
 export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
@@ -51,8 +61,10 @@ export async function serve(app: App): Promise<Server> {
   const leavePlatform = platform ? enterPlatformServe() : undefined;
   const stop = async () => {
     const closing = new Promise(resolve => server.close(resolve));
-    const deadline = sleep(1000, undefined, { ref: false });
+    const deadline = sleep(drainMs, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
+    // An MCP handler's close ends the calls in flight with the streams, so it waits for the calls.
+    await Promise.race([Promise.all(calls), deadline]);
     await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
     await closing;
     await shutdownTelemetry();
@@ -77,12 +89,16 @@ export async function serve(app: App): Promise<Server> {
  */
 export function handle({ default: handler, frontend = handler.frontend }: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
-  return (req, res) =>
-    void respond(handler, platform, directory, req, res).catch((error: unknown) => {
+  return (req, res) => {
+    const answered = respond(handler, platform, directory, req, res).catch((error: unknown) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });
+    if (streamed.has(String(req.headers["mcp-method"]))) return;
+    calls.add(answered);
+    void answered.finally(() => calls.delete(answered));
+  };
 }
 
 function closeUnread(req: IncomingMessage, res: ServerResponse) {
