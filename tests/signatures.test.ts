@@ -131,6 +131,10 @@ const misplaced = "a function is named by its const, so write it at the top leve
 const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: string & Minimum<1> }): void => {}", "input.a: minimum only applies to number"],
   ["(input: { a: number & Minimum<10> & Maximum<5> }): void => {}", "input.a: unsatisfiable bounds: at least 10 and at most 5"],
+  ["(input: { a: string & MinLength<-1>; b: string & MinLength<1.5>; c: string & MaxLength<-2>; d: string[] & MinItems<-1>; e: string[] & MaxItems<1.5> }): void => {}", "input.a: minLength must be a non-negative integer, not -1", "input.b: minLength must be a non-negative integer, not 1.5", "input.c: maxLength must be a non-negative integer, not -2", "input.d: minItems must be a non-negative integer, not -1", "input.e: maxItems must be a non-negative integer, not 1.5"],
+  ["(input: { a: number & ExclusiveMinimum<5> & ExclusiveMaximum<5>; b: number & ExclusiveMinimum<10> & ExclusiveMaximum<5>; c: number & Minimum<5> & ExclusiveMaximum<5>; d: number & ExclusiveMinimum<5> & Maximum<5>; e: number & Integer & ExclusiveMinimum<0> & ExclusiveMaximum<1> }): void => {}", "input.a: unsatisfiable bounds: more than 5 and less than 5", "input.b: unsatisfiable bounds: more than 10 and less than 5", "input.c: unsatisfiable bounds: at least 5 and less than 5", "input.d: unsatisfiable bounds: more than 5 and at most 5", "input.e: unsatisfiable bounds: more than 0 and less than 1"],
+  ['(input: { a: (1.5 | 2.5) & Integer; b: ("not-an-email" | "ada@example.com") & Format<"email">; c: ("toolong" | "ok") & MaxLength<2>; d: 5 & Minimum<10> }): void => {}', "input.a: 1.5 does not satisfy its constraints", "input.a: 2.5 does not satisfy its constraints", 'input.b: "not-an-email" does not satisfy its constraints', 'input.c: "toolong" does not satisfy its constraints', "input.d: 5 does not satisfy its constraints"],
+  ['(input: { a: string[] & [string]; b: (string & Format<"email">)[] & (string & Format<"uuid">)[]; c: string[] & number[] & MinItems<1> }): void => {}', "input.a: tuple is not supported", "input.b[]: conflicting string formats: email, uuid", "input.c: unsatisfiable bounds: at least 1 and at most 0"],
   ['(input: { a: string & Pattern<"["> }): void => {}', "input.a: Invalid regular expression"],
   ['(input: { a: string & Format<"email"> & Format<"uuid"> }): void => {}', "input.a: conflicting string formats: email, uuid"],
   ["(input: { a: string & MaxLength<typeof limits.title> }): void => {}", "input.a: maxLength needs a literal type"],
@@ -139,7 +143,8 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: Status; b: `x-${string}` }): void => {}", "input.a: a TypeScript enum does not run", "input.b: template literal type is not checked"],
   ["(input: { a: [string]; b: bigint; c: () => void }): void => {}", "input.a: tuple is not supported", "input.b: bigint has no JSON Schema", "input.c: function is not JSON"],
   ["(input: { a: Date; b: Record<number, string> }): void => {}", "input.a: Date has methods", "input.b: index signature keys must be string"],
-  ["(input: { a: string | undefined }): void => {}", "input.a: undefined is not JSON"],
+  ["(input: { a: string | undefined; b: Json | undefined }): void => {}", "input.a: undefined is not JSON", "input.b: undefined is not JSON"],
+  ["(): { list: (Json | undefined)[] } => ({ list: [] })", "result.list[]: undefined is not JSON"],
   ["(input: { __proto__: string; [tag]: string; a: { b: string } & MinItems<1> }): void => {}", "input.__proto__: only a plain public property", "input.__@tag", "input.a.~holon.constraints: only a plain public property"],
   ["(input: string[]): void => {}", "input: must be an object"],
   ["(input: any): void => {}", "input: any says nothing"],
@@ -234,27 +239,9 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
   }
 });
 
-test("derive rejects invalid constraint bounds, unsatisfiable constrained literals, and non-optional Json | undefined, and preserves array intersections", async t => {
-  const cases: [declared: string, ...why: string[]][] = [
-    ["(input: { a: string & MinLength<-1>; b: string & MinLength<1.5>; c: string & MaxLength<-2> }): void => {}", "input.a: minLength must be a non-negative integer, not -1", "input.b: minLength must be a non-negative integer, not 1.5", "input.c: maxLength must be a non-negative integer, not -2"],
-    ["(input: { a: string[] & MinItems<-1>; b: string[] & MaxItems<1.5> }): void => {}", "input.a: minItems must be a non-negative integer, not -1", "input.b: maxItems must be a non-negative integer, not 1.5"],
-    ["(input: { a: number & ExclusiveMinimum<5> & ExclusiveMaximum<5>; b: number & ExclusiveMinimum<10> & ExclusiveMaximum<5>; c: number & Minimum<5> & ExclusiveMaximum<5>; d: number & ExclusiveMinimum<5> & Maximum<5>; e: number & Integer & ExclusiveMinimum<0> & ExclusiveMaximum<1> }): void => {}", "input.a: unsatisfiable bounds: more than 5 and less than 5", "input.b: unsatisfiable bounds: more than 10 and less than 5", "input.c: unsatisfiable bounds: at least 5 and less than 5", "input.d: unsatisfiable bounds: more than 5 and at most 5", "input.e: unsatisfiable bounds: more than 0 and less than 1"],
-    ["(input: { a: Json | undefined }): void => {}", "input.a: undefined is not JSON"],
-    ["(): { list: (Json | undefined)[] } => ({ list: [] })", "result.list[]: undefined is not JSON"],
-    ["(input: { a: (1.5 | 2.5) & Integer }): void => {}", "input.a: 1.5 does not satisfy its constraints", "input.a: 2.5 does not satisfy its constraints"],
-    ['(input: { a: ("not-an-email" | "ada@example.com") & Format<"email"> }): void => {}', 'input.a: "not-an-email" does not satisfy its constraints'],
-    ['(input: { a: ("toolong" | "ok") & MaxLength<2> }): void => {}', 'input.a: "toolong" does not satisfy its constraints'],
-    ["(input: { a: 5 & Minimum<10> }): void => {}", "input.a: 5 does not satisfy its constraints"],
-    ["(input: { a: string[] & [string] }): void => {}", "input.a: tuple is not supported"],
-    ['(input: { a: (string & Format<"email">)[] & (string & Format<"uuid">)[] }): void => {}', "input.a[]: conflicting string formats: email, uuid"],
-    ["(input: { a: string[] & number[] & MinItems<1> }): void => {}", "input.a: unsatisfiable bounds: at least 1 and at most 0"],
-  ];
+test("derive preserves intersected arrays and constrained literal unions through runtime validation", async t => {
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
-    "bad.ts": `${imports}
-import { app } from "./app.ts";
-${cases.map(([declared], index) => `/** Bad ${index}. */\nexport const b${index} = app.fn.read(${declared});`).join("\n")}
-`,
     "good.ts": `${imports}
 import { app } from "./app.ts";
 /** Accept valid constrained inputs. */
@@ -268,15 +255,7 @@ export const accept = app.fn.read((input: {
 export default app;
 `,
   });
-  const expected = cases.flatMap(([, ...why], index) => why.map(line => `${join(root, "bad.ts")}:${7 + 2 * index}: b${index} ${line}`));
-  assert.throws(() => derive(join(root, "bad.ts")), ({ message }: Error) => {
-    const lines = message.split("\n  ").slice(1);
-    assert.deepEqual(lines.map((line, index) => (line.startsWith(expected[index]!) ? expected[index] : line)), expected);
-    return true;
-  });
-
-  const derived = derive(join(root, "good.ts"));
-  assert.deepEqual(derived.accept!.inputSchema, object({
+  assert.deepEqual(derive(join(root, "good.ts")).accept!.inputSchema, object({
     emails: { type: "array", items: { type: "string", format: "email" } },
     rows: { type: "array", items: object({ id: { type: "string" }, name: { type: "string" } }) },
     empty: { type: "array", items: { not: {} } },
@@ -286,12 +265,16 @@ export default app;
   const { default: app } = await import(pathToFileURL(join(root, "good.ts")).href);
   const client = await testApp(app);
   t.after(() => client.close());
-  const validRows = [{ id: "u1", name: "Ada" }];
-  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["not-an-email"], rows: validRows, known: "ada@example.com" } })).isError, true);
-  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1", name: "Ada", extra: 1 }], known: "ada@example.com" } })).isError, true);
-  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: [{ id: "u1" }], known: "ada@example.com" } })).isError, true);
-  assert.equal((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, empty: [1], known: "ada@example.com" } })).isError, true);
-  assert.deepEqual((await client.callTool({ name: "accept", arguments: { emails: ["ada@example.com"], rows: validRows, empty: [], known: "ada@example.com" } })).structuredContent, { ok: true });
+  const valid = { emails: ["ada@example.com"], rows: [{ id: "u1", name: "Ada" }], known: "ada@example.com" };
+  for (const invalid of [
+    { ...valid, emails: ["not-an-email"] },
+    { ...valid, rows: [{ id: "u1", name: "Ada", extra: 1 }] },
+    { ...valid, rows: [{ id: "u1" }] },
+    { ...valid, empty: [1] },
+  ]) {
+    assert.equal((await client.callTool({ name: "accept", arguments: invalid })).isError, true);
+  }
+  assert.deepEqual((await client.callTool({ name: "accept", arguments: { ...valid, empty: [] } })).structuredContent, { ok: true });
 });
 
 test("an app starts from its frozen signatures, which are those of every project its tsconfig refers to", async t => {
