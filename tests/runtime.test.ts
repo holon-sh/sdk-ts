@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { createApps, bindApps, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, type CompleteResult, type SessionClient, type ToolClient, type ToolSession } from "holon-sh/runtime";
 import { environment, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
@@ -35,6 +35,31 @@ test("callTool sends its app's identity, returns error results, and rejects outp
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
     await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
   }
+});
+
+test("a typed call returns what its function returned, and the complete result of a tool that is no function", async () => {
+  type Shop = SessionClient<ToolClient<Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>, { list: { result: string[] }; price: { cents: number } }, {}, {}, {}, { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }>>;
+  const text = (text: string) => ({ type: "text" as const, text });
+  const sent = {
+    summary: { content: [text("2 items"), text("1 order")] },
+    blank: { content: [text("")] },
+    note: { content: [] },
+    refresh: { content: [] },
+    list: { content: [text('["lamp"]')], structuredContent: { result: ["lamp"] } },
+    price: { content: [text('{"cents":5}')], structuredContent: { cents: 5 } },
+    search: { content: [text("lamp")] },
+  };
+  const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
+  const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
+  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
+  const summary: string = await shop.tools.summary();
+  const texts: string[] = [await shop.tools.blank(), await shop.tools.note()];
+  const refreshed: void = await shop.tools.refresh();
+  const list: string[] = await shop.tools.list();
+  const price: { cents: number } = await shop.tools.price();
+  const searched: CompleteResult<unknown> = await shop.tools.search();
+  assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
+  assert.deepEqual(await shop.callTool({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
 });
 
 test("a call whose response stream ends before its result rejects, its outcome unknown", { timeout: 10000 }, async () => {

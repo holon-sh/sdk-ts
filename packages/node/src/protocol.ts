@@ -3,8 +3,8 @@ import type { Download } from "./ext/files.js";
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
-/** Answers a server's question so the call that asked can complete. `params.mode` tells a form from a URL to open. */
-export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | Promise<ElicitResult>;
+/** Answers a server's question so the call that asked can complete. `params.mode` tells a form from a URL to open. Returning nothing leaves the question unanswered. */
+export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | undefined | Promise<ElicitResult | undefined>;
 
 /** MCP request options, including AbortSignal and timeout in milliseconds. A request without a timeout waits for its answer; progress from the server restarts a timeout. Input-required responses are enabled by the runtime. */
 export type CallOptions = Omit<RequestOptions, "allowInputRequired">;
@@ -22,6 +22,15 @@ type Completed = Omit<Fields<CallToolResult>, "structuredContent" | "isError"> &
 export type CompleteResult<Output> = Completed & { isError?: false; structuredContent: Output };
 /** Full tool result: successful typed output, an application error, or an input-required continuation. */
 export type ToolResult<Output> = CompleteResult<Output> | (Completed & { isError: true; structuredContent?: unknown }) | InputRequiredResult;
+
+/** What a function declared with `app.fn` returns when that is not an object: text, nothing, or another JSON value. */
+export type Returns = "text" | "void" | "value";
+/** What typed calls return, by tool name: the outputs O, with what the functions F names return in place of what they send. */
+export type Returned<O, F> = {
+  [K in keyof O | keyof F]:
+    K extends keyof F ? F[K] extends "text" ? string : F[K] extends "void" ? void : O extends { [P in K]: { result: infer V } } ? V : never :
+    K extends keyof O ? O[K] : never;
+};
 
 /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#tasks-1 */
 interface TaskFields { taskId: string; statusMessage?: string; createdAt: string; lastUpdatedAt: string; ttlMs: number | null; pollIntervalMs?: number }
@@ -107,8 +116,8 @@ type FileInput = { id: string; mimeType: string; size: number };
 type WithFiles<T> = T extends FileInput ? T | Blob : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
 type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
 
-/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, and its events' arguments and data. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
-export interface ToolClient<I, O, R, A, D> {
+/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, its events' arguments and data, and what its functions return. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
+export interface ToolClient<I, O, R, A, D, F = {}> {
   /** Close the client's connection to its endpoint. */
   readonly close: () => Promise<void>;
   /** Fetch the live tool catalog. */
@@ -132,8 +141,8 @@ export interface ToolClient<I, O, R, A, D> {
     readonly read: (options?: CallOptions) => Promise<R[U]>;
     readonly watch: (onChange: (value: R[U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
   } };
-  /** Convenience methods returning structured output, or the complete MCP result, with its content blocks typed, for a tool without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
-  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((...input: [...Input<I[K], WithFiles<I[K]>>, options?: ToolCallOptions]) => Promise<K extends keyof O ? O[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
+  /** Convenience methods returning what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result, with its content blocks typed, for one without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
+  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((...input: [...Input<I[K], WithFiles<I[K]>>, options?: ToolCallOptions]) => Promise<K extends keyof Returned<O, F> ? Returned<O, F>[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
   /** Return the full MCP result, preserving error results and questions left unanswered. Successful output is contract-validated; the server validates arguments. */
   readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
@@ -147,12 +156,12 @@ export interface ToolClient<I, O, R, A, D> {
 }
 
 /** An environment-bound client, which inherits the caller of the current request by default and can narrow or override identity per view. */
-export interface HolonClient<I, O, R, A, D> extends ToolClient<I, O, R, A, D> {
+export interface HolonClient<I, O, R, A, D, F = {}> extends ToolClient<I, O, R, A, D, F> {
   /** Return a client view that calls this app on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app; naming this app's own name is omitted. */
-  readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D>;
+  readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D, F>;
   /** Return a client view that calls this app as this application itself, with no user principal. */
-  readonly asApp: () => ToolClient<I, O, R, A, D>;
+  readonly asApp: () => ToolClient<I, O, R, A, D, F>;
 }
 
 /** What the client C can do through a session something else owns, such as an MCP Apps host relaying for a view: call its tools and read its resources. */
-export type SessionClient<C extends ToolClient<any, any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };
+export type SessionClient<C extends ToolClient<any, any, any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };
