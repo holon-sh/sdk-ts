@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
@@ -50,6 +51,31 @@ test("an explicit binding keeps one session and reconnects after close, clients 
     await apps.payments.callTool({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
+});
+
+test("an endpoint binding's OAuth provider discards the credentials its authorization server refuses", { timeout: 10000 }, async t => {
+  const endpoint = await listen(t, createServer((req, res) => req.url === "/token"
+    ? res.writeHead(400, { "content-type": "application/json" }).end('{"error":"invalid_client"}')
+    : res.writeHead(req.url === "/mcp" ? 401 : 404).end()));
+  const { origin } = new URL(endpoint);
+  const discarded: string[] = [];
+  const authProvider: OAuthClientProvider = {
+    sdkLogger: {},
+    redirectUrl: "http://localhost/callback",
+    clientMetadata: { redirect_uris: ["http://localhost/callback"] },
+    discoveryState: () => ({ authorizationServerUrl: origin, authorizationServerMetadata: { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, response_types_supported: ["code"] } }),
+    clientInformation: () => ({ client_id: "checkout" }),
+    tokens: () => ({ access_token: "stale", token_type: "Bearer", refresh_token: "stale" }),
+    saveTokens: () => {},
+    invalidateCredentials: scope => void discarded.push(scope),
+    redirectToAuthorization: () => {},
+    saveCodeVerifier: () => {},
+    codeVerifier: () => "",
+  };
+  const { orders: app } = bindApps(identity, { orders: contract }, { orders: { endpoint, authProvider } });
+  t.after(() => app.close());
+  await assert.rejects(app.tools.get_order({ id: "a" }));
+  assert.deepEqual(discarded, ["client", "tokens"]);
 });
 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };

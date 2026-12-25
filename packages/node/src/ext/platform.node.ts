@@ -55,7 +55,8 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
 
 export async function fetchEndpoint(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) })));
-  return dispatch(fetch, agent, input, init);
+  const response = await dispatch(fetch, agent, input, init);
+  return new Response(response.body, response);
 }
 
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
