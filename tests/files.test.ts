@@ -193,7 +193,7 @@ test("an app takes the most bytes of files that one of its functions declares, b
 test("a function is given a file's name without its folders and drives", async t => {
   const client = await serving(t);
   for (const [name, given] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]]) {
-    const { content } = await client.callTool({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
+    const { content } = await client.tools.call({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
     assert.partialDeepStrictEqual(content, [{ text: `${given} (text/plain, 0 bytes)` }]);
   }
 });
