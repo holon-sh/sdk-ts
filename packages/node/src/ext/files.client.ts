@@ -20,7 +20,7 @@ type Settings = Json | "deferred";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const isPlain = (value: unknown): value is Json => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
+export const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
 const quoted = (name: string | undefined) => name === undefined ? "a file" : JSON.stringify(name);
 
 function refuse(reason: string): never {

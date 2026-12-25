@@ -163,7 +163,7 @@ test("a session binding passes a call and its signal to the session, and a custo
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
 });
 
-test("a prepared call reaches the tool it is handed to as the tool-call object, and an app's own functions can only be prepared, by name too", async () => {
+test("a prepared call reaches the tool it is handed to as the tool-call object, without a file, and an app's own functions can only be prepared, by name too", async () => {
   const sent: unknown[] = [];
   const session: ToolSession = {
     callTool: async request => { sent.push(request.arguments); return { content: [] }; },
@@ -171,10 +171,13 @@ test("a prepared call reaches the tool it is handed to as the tool-call object, 
   };
   const identity = { name: "com.example/checkout", version: "1" };
   const { orders } = bindApps(identity, { orders: { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] } }, { orders: { session } });
-  type Checkout = OwnApp<{ inputs: { reorder: { orderId: string }; events: { since: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>;
+  type Checkout = OwnApp<{ inputs: { reorder: { orderId: string; pages?: unknown[] }; events: { since: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>;
   const { checkout } = createApps(identity, {}, "checkout") as unknown as { checkout: Checkout };
   await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "events", arguments: { since: "o1" } })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "events", arguments: { since: "o1" } }] }]);
+  class Page { scan = new Blob([]); }
+  const filed = { orderId: "o1", pages: [new Page()] };
+  for (const prepare of [() => orders.hold.prepare(filed), () => orders.tools.prepare({ name: "hold", arguments: filed }), () => checkout.reorder.prepare(filed)]) assert.throws(prepare, /a prepared call is data and cannot carry a file; call the tool directly/);
   assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["events", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
 });
 

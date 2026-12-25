@@ -1,5 +1,6 @@
 import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, OAuthClientProvider, RequestOptions, Tool as ListedTool } from "@modelcontextprotocol/client";
 import type { File } from "./ext/files.js";
+import type { FileInput } from "./ext/files.shared.js";
 
 export type Constraint<K extends string, V extends string | number = "true"> = {
   readonly "~holon.constraints"?: { readonly [P in K]?: { readonly [L in `${V}`]?: true } };
@@ -113,9 +114,8 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
 type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
 
-type FileInput = { id: string; mimeType: string; size: number };
-type WithFiles<T> = T extends FileInput ? T | File : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
-type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
+type WithFiles<T, As = File> = T extends File ? As : T extends Pick<FileInput, "id" | "mimeType" | "size"> ? T | Extract<As, File> : T extends (infer E)[] ? E[] extends T ? WithFiles<E, As>[] : MembersWithFiles<T, As> : T extends object ? MembersWithFiles<T, As> : T;
+type MembersWithFiles<T, As> = { [K in keyof T]: WithFiles<T[K], As> };
 
 /** One server's contract as types. Every client type takes this and nothing else. */
 export interface Server {
@@ -148,8 +148,8 @@ type CallRequest<Name, Arguments> = CallMetadata & { name: Name; arguments: Argu
 
 /** A tool whose call can be built without making it. */
 export interface Preparable<I> {
-  /** Builds the call as data, to hand to another app that makes it later. */
-  readonly prepare: (...input: Input<I>) => ToolCall;
+  /** Builds the call as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
+  readonly prepare: (...input: Input<I, WithFiles<I, FileInput>>) => ToolCall;
 }
 /** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I, WithFiles<I>>, options?: Options]) => Promise<O>) & Preparable<I>;
@@ -159,8 +159,8 @@ interface ToolMethods<S extends Server> {
   readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
   /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
   readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
-  /** Builds a call to a tool by name as data, to hand to another app that makes it later. */
-  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: S["inputs"][K] }) => ToolCall;
+  /** Builds a call to a tool by name as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
+  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: WithFiles<S["inputs"][K], FileInput> }) => ToolCall;
 }
 interface TaskMethods<S extends Server> {
   /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */

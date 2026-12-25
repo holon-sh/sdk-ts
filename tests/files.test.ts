@@ -44,7 +44,7 @@ const read = (file: File | undefined) => new Response(file?.stream()).text();
 
 type FileInput = { id: string; name?: string; mimeType: string; size: number };
 type Json = null | string | Json[] | { [key: string]: Json };
-void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, blob: Blob) => {
+void (({ save, attach, open, tools, tasks }: AppClient<{ inputs: { attach: { receipt: File; more?: Array<{ scan: File }> }; save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, blob: Blob) => {
   save();
   // @ts-expect-error
   open();
@@ -52,6 +52,18 @@ void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileIn
   save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
   tools.call({ name: "save", arguments: { file: blob } });
   tasks.start({ name: "save", arguments: { file: blob } });
+  attach({ receipt: blob, more: [{ scan: blob }] });
+  const sent = { id: "a", mimeType: "text/plain", size: 4, data: "cGFpZA==" };
+  attach.prepare({ receipt: sent, more: [{ scan: sent }] });
+  tools.prepare({ name: "attach", arguments: { receipt: sent } });
+  // @ts-expect-error
+  attach({ receipt: { type: "text/plain", size: 4, stream: "paid" } });
+  // @ts-expect-error
+  attach.prepare({ receipt: blob });
+  // @ts-expect-error
+  attach.prepare({ receipt: sent, more: [{ scan: blob }] });
+  // @ts-expect-error
+  tools.prepare({ name: "attach", arguments: { receipt: blob } });
   // @ts-expect-error
   save.prepare({ file: blob });
   // @ts-expect-error
