@@ -23,13 +23,6 @@ export function environment(t: TestContext, variables: Record<string, string>) {
   t.after(() => { process.env = saved; });
 }
 
-/** A signal that aborts when the test ends. */
-export function atEnd(t: TestContext): AbortSignal {
-  const controller = new AbortController();
-  t.after(() => controller.abort());
-  return controller.signal;
-}
-
 export function withHeaders(extra: Record<string, string>): typeof fetch {
   return (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
 }

@@ -15,7 +15,7 @@ import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
-import { atEnd, connectClient, start, temporary } from "./helpers.ts";
+import { connectClient, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
 
@@ -196,7 +196,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   });
 
   const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
-  const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } }, { signal: atEnd(t) });
+  const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
   assert.partialDeepStrictEqual(await hosted.tools.call({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
 
   assert.equal(await eve.call(whoami), "eve");
@@ -487,14 +487,13 @@ const clear = stockroom.fn.write((): void => { stock = 0; });
 const events = stockroom.fn.write((): void => {});
 
 const stocked = (["reserve", "clear", "events"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
-const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string, signal: AbortSignal) => bindApps(
+const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
   about,
   {
     catalog: { tools: stocked, annotations: { reserve: { destructiveHint: false }, clear: { readOnlyHint: false }, events: { readOnlyHint: false } } },
     vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } },
   },
   { catalog: { endpoint }, vague: { endpoint } },
-  { signal },
 );
 let apps: ReturnType<typeof bind>;
 const counter = new App(about);
@@ -520,7 +519,7 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
-  apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint, atEnd(t));
+  apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
   const { call, close } = await testApp(counter);
   t.after(close);
 

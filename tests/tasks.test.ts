@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, type AppClient, type Untyped } from "holon-sh/runtime";
-import { atEnd } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -91,14 +90,14 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
     if (request.headers.get("mcp-method") === "tools/call") tenantHeaders.push(request.headers.get("mcp-param-tenant"));
     if (request.headers.get("mcp-method") === "tools/list" && !request.headers.has("x-workspace")) return new Response(null, { status: 403 });
     const body = request.method === "POST" ? await request.clone().json() as { method?: string; params?: { inputResponses?: unknown; _meta?: Record<string, ClientCapabilities> } } : undefined;
-    if (body?.method && body.method !== "server/discover") {
+    if (body?.method) {
       const declared = body.params?._meta?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS] ? "declared" : "undeclared";
       const responses = body.params?.inputResponses ? ` ${JSON.stringify(body.params.inputResponses)}` : "";
       received.push(`${body.method} ${request.headers.get("mcp-name")} ${declared}${responses}`);
     }
     return handler.fetch(request);
   };
-  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } }, { signal: atEnd(t) });
+  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
   t.after(() => handler.close());
   return { app, received, tenantHeaders };
 }

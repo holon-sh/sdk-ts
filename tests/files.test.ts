@@ -7,7 +7,7 @@ import type { Accept, File, MaxSize } from "holon-sh/ext/files";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { press } from "./fixtures/press.ts";
-import { atEnd, connectClient, environment, scripted, serve, start } from "./helpers.ts";
+import { connectClient, environment, scripted, serve, start } from "./helpers.ts";
 
 const EXTENSION = "io.modelcontextprotocol/files";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
@@ -33,7 +33,7 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
     });
     return server;
   });
-  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint } }, { signal: atEnd(t) });
+  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint } });
   return { calls, save: async (input: Record<string, unknown>) => await client.save(input) as CompleteResult<unknown> };
 }
 

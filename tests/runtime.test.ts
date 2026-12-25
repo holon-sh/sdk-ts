@@ -6,12 +6,11 @@ import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
-import { atEnd, environment, serve } from "./helpers.ts";
+import { environment, serve } from "./helpers.ts";
 
 const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {
-  const { id, method, params } = JSON.parse(String(init?.body));
-  const result = method === "server/discover" ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } : answer(params);
-  return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", ...result } });
+  const { id, params } = JSON.parse(String(init?.body));
+  return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", ...answer(params) } });
 };
 
 test("tools.call sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
@@ -31,7 +30,7 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
     return server;
   });
   const contract = { tools: [{ name: "get_order", inputSchema: z.toJSONSchema(input, { io: "input" }), outputSchema: z.toJSONSchema(output) }] } as const;
-  const make = (name: string) => bindApps({ name, version: "1" }, { orders: contract }, { orders: { endpoint, scoped: true } });
+  const make = (name: string) => bindApps({ name, version: "1" }, { orders: contract }, { orders: { endpoint } });
   const first = make("first");
   const second = make("second");
   await Promise.all([first.orders.get_order({ id: "valid" }), second.orders.tools.call({ name: "get_order", arguments: { id: "valid", limit: 2 } })]);
@@ -75,7 +74,7 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
   const contract = { tools: [...namespaces, ...language, "constructor", "ship"].map(name => ({ name, inputSchema: { type: "object" } })) };
   const named = (name: string) => ({ content: [{ type: "text" as const, text: name }] });
   const session = { callTool: async ({ name }: { name: string }) => named(name) } as ToolSession;
-  const endpoint = { endpoint: "http://orders.localhost/mcp", fetch: answering(({ name }) => named(name)), scoped: true };
+  const endpoint = { endpoint: "http://orders.localhost/mcp", fetch: answering(({ name }) => named(name)) };
   const { orders, hosted, bare } = bindApps({ name: "test", version: "1" }, { orders: contract, hosted: contract, bare: null }, { orders: endpoint, hosted: { session }, bare: endpoint });
   assert.deepEqual(Object.keys(orders).sort(), ["constructor", "events", "resources", "ship", "tasks", "tools"]);
   assert.deepEqual(Object.keys(hosted).sort(), ["constructor", "resources", "ship", "tools"]);
@@ -95,18 +94,13 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
 test("tools.list gives the tools of every page of the server's listing", async () => {
   const page = (name: string, nextCursor?: string) => ({ tools: [{ name, inputSchema: { type: "object" } }], nextCursor, ttlMs: 0, cacheScope: "private" });
   const fetch = answering(({ cursor }) => cursor ? page("ship") : page("hold", "second"));
-  const { orders } = bindApps({ name: "test", version: "1" }, { orders: null }, { orders: { endpoint: "http://orders.localhost/mcp", fetch, scoped: true } });
+  const { orders } = bindApps({ name: "test", version: "1" }, { orders: null }, { orders: { endpoint: "http://orders.localhost/mcp", fetch } });
   assert.deepEqual((await orders.tools.list()).map(({ name }) => name), ["hold", "ship"]);
 });
 
 test("a call whose response stream ends before its result rejects, its outcome unknown", { timeout: 10000 }, async () => {
-  const dropping: typeof fetch = async (_input, init) => {
-    const { id, method } = JSON.parse(String(init?.body));
-    return method === "server/discover"
-      ? Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } })
-      : new Response(": keepalive\n\n", { headers: { "content-type": "text/event-stream" } });
-  };
-  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: dropping, scoped: true } });
+  const dropping: typeof fetch = async () => new Response(": keepalive\n\n", { headers: { "content-type": "text/event-stream" } });
+  const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: dropping } });
   await assert.rejects(svc.tools.call({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
@@ -124,7 +118,7 @@ test("an endpoint binding sends its installation, and an environment-bound clien
   const { endpoint } = live;
   const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] } as const;
   const identity = { name: "script", version: "1" };
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } }, { signal: atEnd(t) });
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } });
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
   assert.ok(installations.length > 0 && installations.every(value => value === "installation-one"), JSON.stringify(installations));
 
@@ -203,9 +197,7 @@ test("a call without a timeout waits past the MCP client's default, and progress
     });
     return server;
   });
-  const { builds } = bindApps({ name: "script", version: "1" }, { builds: { tools: [{ name: "build", inputSchema: { type: "object" } }] } }, { builds: { endpoint } }, { signal: atEnd(t) });
-  // The session connects before timers are faked.
-  await builds.tools.list();
+  const { builds } = bindApps({ name: "script", version: "1" }, { builds: { tools: [{ name: "build", inputSchema: { type: "object" } }] } }, { builds: { endpoint } });
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
   const unbounded = builds.build({ progress: false });
@@ -237,7 +229,7 @@ test("a typed call validates its output where code generation is disallowed, as 
     import assert from "node:assert/strict";
     import { bindApps } from "holon-sh/runtime";
     const contract = { tools: [{ name: "total", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
-    const { orders } = bindApps({ name: "view", version: "1" }, { orders: contract }, { orders: { endpoint: process.argv[1], scoped: true } });
+    const { orders } = bindApps({ name: "view", version: "1" }, { orders: contract }, { orders: { endpoint: process.argv[1] } });
     assert.deepEqual(await orders.total(), { total: 1 });
     await assert.rejects(orders.total({}));
   `;

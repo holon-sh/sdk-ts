@@ -34,7 +34,7 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
 export interface TestApp extends Pick<AppClient<Untyped>, "tools">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
   /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
-  /** Ends the client and stops serving the app. */
+  /** Stops serving the app. */
   close(): Promise<void>;
 }
 
@@ -63,9 +63,8 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     fetch: (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...admitted } }),
   };
   const identity = { name: "holon-sh/testing", version: "0" };
-  const ended = new AbortController();
-  const client = bindApps(identity, { app: null }, { app: binding }, { signal: ended.signal }).app;
-  const link = endpointLink(identity, "app", () => binding, ended.signal);
+  const client = bindApps(identity, { app: null }, { app: binding }).app;
+  const link = endpointLink(identity, "app", () => binding);
 
   const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
@@ -87,7 +86,6 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     return result.structuredContent ?? result.downloads?.[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
   };
   const close = async () => {
-    ended.abort();
     http.closeAllConnections();
     await new Promise(resolve => http.close(resolve));
   };

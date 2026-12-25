@@ -15,35 +15,25 @@ function orders() {
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] } as const;
 const identity = { name: "checkout", version: "1" };
 
-test("an explicit binding keeps one session until its signal aborts and none after, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
+test("an explicit binding sends a server one request per call, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
-  const { endpoint } = await serve(t, orders, req => authorization.add(req.headers.authorization));
-  // Each new connection starts by discovering the server.
-  let connections = 0;
+  const requests: unknown[] = [];
+  const { endpoint } = await serve(t, orders, req => {
+    authorization.add(req.headers.authorization);
+    requests.push(req.headers["mcp-method"]);
+  });
   const capabilities: unknown[] = [];
-  const counting: typeof fetch = async (input, init) => {
-    if (typeof init?.body === "string") {
-      const { method, params } = JSON.parse(init.body);
-      if (method === "server/discover") connections += 1;
-      capabilities.push(params._meta[CLIENT_CAPABILITIES_META_KEY]);
-      if (params.arguments?.id === "held") return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
-    }
+  const recording: typeof fetch = async (input, init) => {
+    if (typeof init?.body === "string") capabilities.push(JSON.parse(init.body).params._meta[CLIENT_CAPABILITIES_META_KEY]);
     return fetch(input, init);
   };
-  const ended = new AbortController();
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } }, { signal: ended.signal });
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: recording } });
   await bound.orders.get_order({ id: "a" });
   await bound.orders.get_order({ id: "b" });
-  assert.equal(connections, 1);
+  assert.deepEqual(requests, ["tools/call", "tools/call"]);
   const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": {} } };
-  assert.deepEqual(capabilities, capabilities.map(() => declared));
-  const held = bound.orders.get_order({ id: "held" });
-  ended.abort();
-  await assert.rejects(held);
-  await bound.orders.get_order({ id: "c" });
-  await bound.orders.get_order({ id: "d" });
-  assert.equal(connections, 3);
+  assert.deepEqual(capabilities, [declared, declared]);
   const apps = createApps(identity, { payments: null });
   process.env.PAYMENTS_MCP_URL = endpoint;
   // payments has no contract: a client that calls any tool by name without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.

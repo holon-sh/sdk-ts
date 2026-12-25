@@ -163,7 +163,7 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     return server;
   });
   const inspect = async (origin: string, headers: Record<string, string>) => {
-    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
     const [content] = (await app.tools.call({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
     return content?.type === "text" && JSON.parse(content.text);
   };
@@ -247,7 +247,7 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
       [apps.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
       [apps.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
       [apps.asApp(), asApp],
-      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }), ["- - - -"]],
+      [bindApps(identity, { peer: null }, { peer: { endpoint } }), ["- - - -"]],
     ] as const) {
       await ping(clients);
       assert.deepEqual(received(), headers);

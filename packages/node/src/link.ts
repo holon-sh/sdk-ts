@@ -38,10 +38,9 @@ export interface EndpointLink extends Shared {
 
 export type Link = HostedLink | EndpointLink;
 
-const PRIOR: unique symbol = Symbol("prior");
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
 
-type Endpoint = EndpointBinding & { [PRIOR]?: PriorDiscovery; scopeSignal?: AbortSignal };
+type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal };
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
@@ -50,7 +49,7 @@ export function environment(name: string, identity?: IdentityOverride): Endpoint
   const endpoint = process.env[`${prefix}URL`];
   const token = process.env[`${prefix}TOKEN`];
   const scopeSignal = peerScopeSignal(identity);
-  if (endpoint) return { endpoint, scoped: true, fetch: peerFetch(identity), [PRIOR]: peer, ...(scopeSignal && { scopeSignal }), ...(token && { authProvider: { token: async () => token } }) };
+  if (endpoint) return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(token && { authProvider: { token: async () => token } }) };
   throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
 }
 
@@ -70,7 +69,7 @@ class Transport extends StreamableHTTPClientTransport {
 
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
-function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
+function connect(identity: Identity, resolved: Endpoint, options?: ConnectOptions): Connection {
   let setup!: Parameters<ClientExtension["setup"]>[0];
   const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
   const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
@@ -88,8 +87,7 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     },
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
   });
-  transport.onclose = () => onclose?.(connection);
-  const prior = options?.extensions ? undefined : resolved[PRIOR];
+  const prior = options?.extensions ? undefined : peer;
   const ready = client.connect(transport, prior ? { prior } : undefined);
   const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
@@ -114,22 +112,15 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
   return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
 }
 
-export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint, ended?: AbortSignal): EndpointLink {
-  const kept: Partial<Record<"default" | "tasks", Connection>> = {};
-  ended?.addEventListener("abort", () => { for (const connection of Object.values(kept)) void connection.close(); }, { once: true });
+export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
     options?.signal?.throwIfAborted();
-    const resolved = endpoint();
-    const scoped = resolved.scoped === true || ended?.aborted === true;
-    const slot = mode?.tasks ? "tasks" : "default";
-    const active = scoped
-      ? connect(identity, resolved, undefined, { ...mode, call: options })
-      : (kept[slot] ??= connect(identity, resolved, closed => { if (kept[slot] === closed) delete kept[slot]; }, mode));
+    const active = connect(identity, endpoint(), { ...mode, call: options });
     try {
       await untilAborted(active.ready, options?.signal);
       return await run(active);
     } finally {
-      if (scoped) await active.close();
+      await active.close();
     }
   };
   return {
@@ -138,7 +129,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     session: (options, run, mode) => connected(options, connection => run(connection.client, connection), mode),
     connected,
     endpoint,
-    connect: (resolved, options) => connect(identity, resolved, undefined, options),
+    connect: (resolved, options) => connect(identity, resolved, options),
   };
 }
 

@@ -20,8 +20,6 @@ export interface EndpointBinding {
   fetch?: typeof fetch;
   /** Optional X-Holon-Installation-UID routing header. */
   installationUID?: string;
-  /** Close the session after every call instead of keeping one connection open. */
-  scoped?: boolean;
 }
 type Binding = EndpointBinding | { session: ToolSession };
 /** The calling application. */
@@ -58,8 +56,6 @@ export interface ToolSession {
 export interface CreateOptions {
   /** The JSON Schema validator that checks what a server returns against its contract. */
   validator?: jsonSchemaValidator;
-  /** Ends the connections these clients keep. */
-  signal?: AbortSignal;
 }
 
 /** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. A client has a function for each tool of its app's contract, typed by name when the contract is written out. Under the app's own name are its functions, as calls to hand to another app. */
@@ -81,11 +77,11 @@ export function createApps<const R extends Contracts, O extends string = never>(
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Abort `options.signal` on shutdown to end the sessions kept open. */
+/** Clients of the apps bound explicitly: a full client for an endpoint, and a SessionClient for a session. */
 export function bindApps<const R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A], A extends keyof R ? R[A] : null> } {
   const apps: Record<string, object> = Object.create(null);
   for (const [name, binding] of Object.entries<Binding>(bindings)) {
-    const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding, options?.signal);
+    const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding);
     apps[name] = client(link, requires[name] ?? null, options);
   }
   return Object.freeze(apps) as ReturnType<typeof bindApps<R, B>>;
