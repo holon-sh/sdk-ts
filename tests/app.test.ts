@@ -638,6 +638,17 @@ test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even 
   assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
 });
 
+test("an app reads its one HTML file, not the index.html beside it, when the file's URL has a query or fragment", async t => {
+  const root = temporary(t);
+  writeFileSync(join(root, "index.html"), "<h1>Index</h1>");
+  writeFileSync(join(root, "page.html"), "<h1>Page</h1>");
+  for (const name of ["page.html?v=1", "page.html#top"]) {
+    const app = new App({ ...about, page: new URL(name, pathToFileURL(`${root}/`)) });
+    const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
+    assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), { contents: [{ text: "<h1>Page</h1>" }] }, name);
+  }
+});
+
 test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
   const root = temporary(t);
   const manifest = { name: "com.example/from-manifest", version: "1.2.3", description: "Manifest description", title: "Manifest Title", websiteUrl: "https://manifest.example" };
