@@ -24,7 +24,7 @@ function relayApp(t: TestContext) {
     export default new App({
       name: "relay-app", version: "1.0.0", description: "Relays",
       setup: server => server.registerTool("relay", {}, async () => {
-        await peer.callTool({ name: "echo", arguments: {} });
+        await peer.tools.call({ name: "echo", arguments: {} });
         return { content: [] };
       }),
     });

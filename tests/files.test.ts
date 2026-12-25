@@ -5,7 +5,7 @@ import { createServer, type IncomingHttpHeaders } from "node:http";
 import { acceptedContent, createMcpHandler, fromJsonSchema, inputRequired, McpServer, type CallToolResult, type InputRequiredResult, type JSONObject } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
-import { bindApps, createApps, type CompleteResult, type EndpointBinding, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
+import { bindApps, createApps, type AppClient, type CompleteResult, type EndpointBinding, type ToolCallOptions } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
 import { atEnd, environment, listen, readBody, scripted } from "./helpers.ts";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
@@ -57,7 +57,7 @@ async function files(t: TestContext, { settings, tool, storage = () => [200] }: 
   const origin = endpoint.slice(0, -"/mcp".length);
   const app = (binding?: Partial<EndpointBinding>) => {
     const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } }, { signal: atEnd(t) });
-    return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.tools.save(input, options) as CompleteResult<unknown> };
+    return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.save(input, options) as CompleteResult<unknown> };
   };
   return { origin, calls, stored, callHeaders, app };
 }
@@ -69,22 +69,22 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("bas
 
 type FileInput = { id: string; name?: string; mimeType: string; size: number };
 type Json = null | string | Json[] | { [key: string]: Json };
-void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }, {}, {}, {}, {}>, blob: Blob) => {
-  tools.save();
+void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, blob: Blob) => {
+  save();
   // @ts-expect-error
-  tools.open();
-  tools.save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
-  tools.save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
-  callTool({ name: "save", arguments: { file: blob } });
-  startTask({ name: "save", arguments: { file: blob } });
+  open();
+  save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
+  save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
+  tools.call({ name: "save", arguments: { file: blob } });
+  tasks.start({ name: "save", arguments: { file: blob } });
   // @ts-expect-error
-  tools.save.prepare({ file: blob });
+  save.prepare({ file: blob });
   // @ts-expect-error
-  tools.save({ file: "note" });
+  save({ file: "note" });
   // @ts-expect-error
-  tools.save({ pair: [blob, "note"] });
+  save({ pair: [blob, "note"] });
   // @ts-expect-error
-  tools.save({ note: blob });
+  save({ note: blob });
 });
 
 test("small files travel inline with their digest when the schema requires it, and files the server cannot take never leave", { timeout: 10000 }, async t => {
@@ -106,7 +106,7 @@ test("a file argument is found behind a chain of schema references too long to f
   const $defs = Object.fromEntries(Array.from({ length }, (_, index) => [index, index + 1 < length ? { $ref: `#/$defs/${index + 1}` } : fileInput]));
   const inputSchema = { type: "object", properties: { file: { $ref: "#/$defs/0" } }, $defs };
   const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint: `${origin}/mcp` } }, { signal: atEnd(t) });
-  await client.tools.save({ file: new Blob(["hello"]) });
+  await client.save({ file: new Blob(["hello"]) });
   assert.partialDeepStrictEqual(calls, [{ args: { file: { size: 5, data: Buffer.from("hello").toString("base64") } } }]);
 });
 
@@ -235,7 +235,7 @@ test("downloads are fetched through handles that check their target, size and di
   // An environment-bound client fetches files with undici's own fetch, not the global one.
   environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
   const { files: bound } = createApps({ name: "script", version: "1" }, { files: null });
-  const { downloads } = await bound.callTool({ name: "save", arguments: {} }) as CompleteResult<unknown>;
+  const { downloads } = await bound.tools.call({ name: "save", arguments: {} }) as CompleteResult<unknown>;
   assert.equal(await (await downloads!.at(-1)!.blob()).text(), "a,b\n1,2");
 });
 
@@ -254,7 +254,7 @@ test("a server that asks for consent at discovery gets a file's bytes only after
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
+    return client.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);

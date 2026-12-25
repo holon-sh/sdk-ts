@@ -5,10 +5,16 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { createApps, bindApps, type CompleteResult, type SessionClient, type ToolClient, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, type CompleteResult, type SessionClient, type ToolSession } from "holon-sh/runtime";
 import { atEnd, environment, serve } from "./helpers.ts";
 
-test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
+const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {
+  const { id, method, params } = JSON.parse(String(init?.body));
+  const result = method === "server/discover" ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } : answer(params);
+  return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", ...result } });
+};
+
+test("tools.call sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
   const input = z.strictObject({ id: z.string(), limit: z.number().default(5) });
   const output = z.number();
   const identities: string[] = [];
@@ -24,22 +30,22 @@ test("callTool sends its app's identity, returns error results, and rejects outp
     });
     return server;
   });
-  const contract = { tools: [{ name: "get_order", inputSchema: z.toJSONSchema(input, { io: "input" }), outputSchema: z.toJSONSchema(output) }] };
+  const contract = { tools: [{ name: "get_order", inputSchema: z.toJSONSchema(input, { io: "input" }), outputSchema: z.toJSONSchema(output) }] } as const;
   const make = (name: string) => bindApps({ name, version: "1" }, { orders: contract }, { orders: { endpoint, scoped: true } });
   const first = make("first");
   const second = make("second");
-  await Promise.all([first.orders.tools.get_order({ id: "valid" }), second.orders.callTool({ name: "get_order", arguments: { id: "valid", limit: 2 } })]);
+  await Promise.all([first.orders.get_order({ id: "valid" }), second.orders.tools.call({ name: "get_order", arguments: { id: "valid", limit: 2 } })]);
   assert.deepEqual(identities.sort(), ["first", "second"]);
-  const error = await first.orders.callTool({ name: "get_order", arguments: { id: "error" } });
+  const error = await first.orders.tools.call({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  await assert.rejects(first.orders.tools.get_order({ id: "conflict" }), { name: "ToolCallError", text: '{"status":409}', data: { status: 409 } });
+  await assert.rejects(first.orders.get_order({ id: "conflict" }), { name: "ToolCallError", text: '{"status":409}', data: { status: 409 } });
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
-    await assert.rejects(first.orders.callTool({ name: "get_order", arguments: { id } }), pattern);
+    await assert.rejects(first.orders.tools.call({ name: "get_order", arguments: { id } }), pattern);
   }
 });
 
 test("a typed call returns what its function returned, and the complete result of a tool that is no function", async () => {
-  type Shop = SessionClient<ToolClient<Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>, { list: { result: string[] }; price: { cents: number } }, {}, {}, {}, { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }>>;
+  type Shop = SessionClient<{ inputs: Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }; resources: {}; subscriptions: {}; occurrences: {} }>;
   const text = (text: string) => ({ type: "text" as const, text });
   const sent = {
     summary: { content: [text("2 items"), text("1 order")] },
@@ -53,14 +59,41 @@ test("a typed call returns what its function returned, and the complete result o
   const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
   const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
   const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
-  const summary: string = await shop.tools.summary();
-  const texts: string[] = [await shop.tools.blank(), await shop.tools.note()];
-  const refreshed: void = await shop.tools.refresh();
-  const list: string[] = await shop.tools.list();
-  const price: { cents: number } = await shop.tools.price();
-  const searched: CompleteResult<unknown> = await shop.tools.search();
+  const summary: string = await shop.summary();
+  const texts: string[] = [await shop.blank(), await shop.note()];
+  const refreshed: void = await shop.refresh();
+  const list: string[] = await shop.list();
+  const price: { cents: number } = await shop.price();
+  const searched: CompleteResult<unknown> = await shop.search();
   assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
-  assert.deepEqual(await shop.callTool({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
+  assert.deepEqual(await shop.tools.call({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
+});
+
+test("a tool named as a namespace or as a method JavaScript calls has no function and is called by name, and a client without a contract has no functions", async () => {
+  const namespaces = ["tools", "tasks", "resources", "events"];
+  const language = ["then", "toJSON", "toString", "valueOf", "toLocaleString"];
+  const contract = { tools: [...namespaces, ...language, "constructor", "ship"].map(name => ({ name, inputSchema: { type: "object" } })) };
+  const named = (name: string) => ({ content: [{ type: "text" as const, text: name }] });
+  const session = { callTool: async ({ name }: { name: string }) => named(name) } as ToolSession;
+  const endpoint = { endpoint: "http://orders.localhost/mcp", fetch: answering(({ name }) => named(name)), scoped: true };
+  const { orders, hosted, bare } = bindApps({ name: "test", version: "1" }, { orders: contract, hosted: contract, bare: null }, { orders: endpoint, hosted: { session }, bare: endpoint });
+  assert.deepEqual(Object.keys(orders).sort(), ["constructor", "events", "resources", "ship", "tasks", "tools"]);
+  assert.deepEqual(Object.keys(hosted).sort(), ["constructor", "resources", "ship", "tools"]);
+  assert.deepEqual([Object.keys(bare).sort(), Reflect.get(bare, "ship")], [["events", "resources", "tasks", "tools"], undefined]);
+  assert.deepEqual([Object.keys(orders.tools).sort(), Object.keys(hosted.tools)], [["call", "list"], ["call"]]);
+  for (const client of [orders, hosted]) {
+    assert.deepEqual(namespaces.map(name => typeof Reflect.get(client, name) === "function"), [false, false, false, false]);
+    assert.deepEqual(language.map(name => Reflect.get(client, name)), [undefined, undefined, undefined, undefined, undefined]);
+    assert.equal(await client, client);
+    for (const name of [...namespaces, ...language]) assert.partialDeepStrictEqual(await client.tools.call({ name, arguments: {} }), named(name));
+  }
+});
+
+test("tools.list gives the tools of every page of the server's listing", async () => {
+  const page = (name: string, nextCursor?: string) => ({ tools: [{ name, inputSchema: { type: "object" } }], nextCursor, ttlMs: 0, cacheScope: "private" });
+  const fetch = answering(({ cursor }) => cursor ? page("ship") : page("hold", "second"));
+  const { orders } = bindApps({ name: "test", version: "1" }, { orders: null }, { orders: { endpoint: "http://orders.localhost/mcp", fetch, scoped: true } });
+  assert.deepEqual((await orders.tools.list()).map(({ name }) => name), ["hold", "ship"]);
 });
 
 test("a call whose response stream ends before its result rejects, its outcome unknown", { timeout: 10000 }, async () => {
@@ -71,7 +104,7 @@ test("a call whose response stream ends before its result rejects, its outcome u
       : new Response(": keepalive\n\n", { headers: { "content-type": "text/event-stream" } });
   };
   const { svc } = bindApps({ name: "test", version: "1" }, { svc: null }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: dropping, scoped: true } });
-  await assert.rejects(svc.callTool({ name: "drop", arguments: {} }), /outcome is unknown/);
+  await assert.rejects(svc.tools.call({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
 test("an endpoint binding sends its installation, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
@@ -86,7 +119,7 @@ test("an endpoint binding sends its installation, and an environment-bound clien
   }, req => installations.push(req.headers["x-holon-installation-uid"]));
   const [live, plain] = await Promise.all([resourceServer(true), resourceServer(false)]);
   const { endpoint } = live;
-  const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] };
+  const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] } as const;
   const identity = { name: "script", version: "1" };
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } }, { signal: atEnd(t) });
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
@@ -120,7 +153,7 @@ test("an endpoint binding sends its installation, and an environment-bound clien
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
-  const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }], resources: [{ name: "orders://summary", outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
+  const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }], resources: [{ name: "orders://summary", outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] } as const;
   const identity = { name: "checkout", version: "1" };
   const calls: unknown[] = [];
   const controller = new AbortController();
@@ -128,24 +161,24 @@ test("a session binding passes a call and its signal to the session, and a custo
     callTool: async (request, options) => { controller.abort(); calls.push([request, options?.signal?.aborted]); return { content: [] }; },
     readResource: async request => ({ contents: [{ uri: request.uri, text: '{"total":7}' }] }),
   };
-  await bindApps(identity, { orders: contract }, { orders: { session } }).orders.tools.get_order({ id: "s" }, { signal: controller.signal });
+  await bindApps(identity, { orders: contract }, { orders: { session } }).orders.get_order({ id: "s" }, { signal: controller.signal });
   assert.deepEqual(calls, [[{ name: "get_order", arguments: { id: "s" } }, true]]);
   const validator = () => Object.assign(() => false, { errors: ["rejected"] });
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
 });
 
-test("a prepared call reaches the tool it is handed to as the tool-call object", async () => {
+test("a prepared call reaches the tool it is handed to as the tool-call object, and an app's own functions can only be prepared", async () => {
   const sent: unknown[] = [];
   const session: ToolSession = {
     callTool: async request => { sent.push(request.arguments); return { content: [] }; },
     readResource: async () => ({ contents: [] }),
   };
-  const contract = { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] };
   const identity = { name: "com.example/checkout", version: "1" };
-  const { orders } = bindApps(identity, { orders: contract }, { orders: { session } });
+  const { orders } = bindApps(identity, { orders: { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] } }, { orders: { session } });
   const { checkout } = createApps(identity, {}, "checkout");
-  await orders.tools.hold({ calls: [orders.tools.get_order.prepare({ id: "o1" }), checkout.tools.reorder.prepare({ orderId: "o2" })] });
+  await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }] }]);
+  assert.deepEqual([typeof checkout.reorder, checkout.tools, checkout.then], ["object", undefined, undefined]);
 });
 
 test("a call without a timeout waits past the MCP client's default, and progress restarts a timeout", { timeout: 10000 }, async t => {
@@ -166,20 +199,19 @@ test("a call without a timeout waits past the MCP client's default, and progress
     });
     return server;
   });
-  const contract = { tools: [{ name: "build", inputSchema: { type: "object" } }] };
-  const { builds } = bindApps({ name: "script", version: "1" }, { builds: contract }, { builds: { endpoint } }, { signal: atEnd(t) });
+  const { builds } = bindApps({ name: "script", version: "1" }, { builds: { tools: [{ name: "build", inputSchema: { type: "object" } }] } }, { builds: { endpoint } }, { signal: atEnd(t) });
   // The session connects before timers are faked.
-  await builds.listTools();
+  await builds.tools.list();
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
-  const unbounded = builds.tools.build({ progress: false });
+  const unbounded = builds.build({ progress: false });
   let resume = await reached();
   t.mock.timers.tick(DEFAULT_REQUEST_TIMEOUT_MSEC + 1);
   resume();
   await unbounded;
 
   let progressed: () => void;
-  const kept = builds.tools.build({ progress: true }, { timeout: 1000, onprogress: () => progressed() });
+  const kept = builds.build({ progress: true }, { timeout: 1000, onprogress: () => progressed() });
   resume = await reached();
   t.mock.timers.tick(800);
   await new Promise<void>(resolve => { progressed = resolve; resume(); });
@@ -202,8 +234,8 @@ test("a typed call validates its output where code generation is disallowed, as 
     import { bindApps } from "holon-sh/runtime";
     const contract = { tools: [{ name: "total", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] };
     const { orders } = bindApps({ name: "view", version: "1" }, { orders: contract }, { orders: { endpoint: process.argv[1], scoped: true } });
-    assert.deepEqual(await orders.tools.total(), { total: 1 });
-    await assert.rejects(orders.tools.total({}));
+    assert.deepEqual(await orders.total(), { total: 1 });
+    await assert.rejects(orders.total({}));
   `;
   await promisify(execFile)(process.execPath, ["--conditions=browser", "--disallow-code-generation-from-strings", "--input-type=module", "-e", view, endpoint], { cwd: import.meta.dirname });
 });

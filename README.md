@@ -55,15 +55,15 @@ This checks your calls against each server's tools. A misspelled tool name or a 
 ```ts
 import { apps } from "#holon-sh";
 
-await apps.huggingface.tools.hub_repo_search({ query: "llama" });
+await apps.huggingface.hub_repo_search({ query: "llama" });
 
-await apps.huggingface.tools.hub_repo_search({ limit: "3" });
+await apps.huggingface.hub_repo_search({ limit: "3" });
 // error TS2322: Type 'string' is not assignable to type 'number'.
 
-await apps.huggingface.tools.hub_repo_details({});
+await apps.huggingface.hub_repo_details({});
 // error TS2741: Property '"repo_ids"' is missing in type '{}' but required in type '{ ... }'.
 
-await apps.huggingface.tools.hub_search({ query: "llama" });
+await apps.huggingface.hub_search({ query: "llama" });
 // error TS2339: Property 'hub_search' does not exist on type '{ ... }'.
 ```
 
@@ -74,11 +74,24 @@ Sometimes another app should run a tool later instead of you running it now, for
 ```ts
 import { apps } from "#holon-sh";
 
-const digest = apps.reports.tools.send_digest.prepare({ channel: "C1" });
-await apps.scheduler.tools.schedule({ cron: "0 17 * * 1", call: digest });
+const digest = apps.reports.send_digest.prepare({ channel: "C1" });
+await apps.scheduler.schedule({ cron: "0 17 * * 1", call: digest });
 ```
 
 Your app's own tools are under `apps` too, so you can hand another app a call to one of them, such as a scheduled job that runs your tool later. To run one of your own tools now, call your own code directly.
+
+### MCP's namespaces
+
+A server's tools are functions on its client. The rest of MCP is under its own names:
+
+```ts
+await apps.huggingface.tools.list();
+await apps.huggingface.tools.call({ name: "hub_repo_search", arguments: { query: "llama" } });
+await apps.video.tasks.start({ name: "render", arguments: { scene: "intro" } });
+await apps.chat.resources["chat://messages"].read();
+```
+
+`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function and is called with `tools.call`.
 
 ## Events
 
@@ -104,7 +117,7 @@ await said.emit({ data: { text: "hello" }, _meta: { room: "lobby" } });
 A client subscribes and reads events as they arrive:
 
 ```ts
-const subscription = await apps.rooms.ext.events.subscribe("room.said", { room: "lobby" });
+const subscription = await apps.rooms.events.subscribe("room.said", { room: "lobby" });
 for await (const { data } of subscription) console.log(data.text);
 ```
 
@@ -115,9 +128,9 @@ If the connection drops, the client reconnects and picks up where it left off.
 Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (the forwarded caller context expires after 5 minutes). For background work outside a request, work that outlives the request, or long-running calls beyond that 5-minute window, say who the calls are for with `actAs(...)` or `asApp()`, which return the same clients:
 
 ```ts
-await apps.actAs(subject).agent.tools.run({ prompt });
-await apps.actAs(subject, { actor: "scheduler" }).agent.tools.run({ prompt });
-await apps.asApp().agent.tools.health();
+await apps.actAs(subject).agent.run({ prompt });
+await apps.actAs(subject, { actor: "scheduler" }).agent.run({ prompt });
+await apps.asApp().agent.health();
 ```
 
 Pass `actor` only when calling on behalf of another app whose `mayAct` lists this app (for example, a scheduler running a call prepared by another app).

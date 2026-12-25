@@ -7,7 +7,7 @@ import { atEnd, serve } from "./helpers.ts";
 
 const input = z.object({ id: z.string() });
 const answer = z.object({ size: z.string() });
-const contract = { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] };
+const contract = { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] } as const;
 const question = "Which size should I ship?";
 
 // Asks until it has a size, treats the size "again" as no answer at all, and rejects a retry that lost its state.
@@ -29,17 +29,17 @@ async function orders(t: TestContext) {
 
 test("a declined question reaches the tool", { timeout: 10000 }, async t => {
   const app = await orders(t);
-  await assert.rejects(app.tools.ship({ id: "A-1" }, { elicit: () => ({ action: "decline" }) }), thrown => thrown instanceof ToolCallError && /Nothing shipped/.test(thrown.message));
+  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "decline" }) }), thrown => thrown instanceof ToolCallError && /Nothing shipped/.test(thrown.message));
 });
 
 test("answering a server that keeps asking stops, and the question reaches the caller", { timeout: 10000 }, async t => {
   const app = await orders(t);
-  await assert.rejects(app.tools.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "again" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
+  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "again" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
 });
 
 test("a URL question is declared for, and names its URL when no handler answers it", { timeout: 10000 }, async t => {
   const app = await orders(t);
   const elicit = t.mock.fn(() => undefined);
-  for (const options of [{}, { elicit }]) await assert.rejects(app.tools.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");
+  for (const options of [{}, { elicit }]) await assert.rejects(app.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");
   assert.equal(elicit.mock.callCount(), 1);
 });

@@ -13,7 +13,7 @@ function orders() {
   return server;
 }
 
-const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
+const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] } as const;
 const identity = { name: "checkout", version: "1" };
 
 test("an explicit binding keeps one session until its signal aborts and none after, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
@@ -34,24 +34,24 @@ test("an explicit binding keeps one session until its signal aborts and none aft
   };
   const ended = new AbortController();
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } }, { signal: ended.signal });
-  await bound.orders.tools.get_order({ id: "a" });
-  await bound.orders.tools.get_order({ id: "b" });
+  await bound.orders.get_order({ id: "a" });
+  await bound.orders.get_order({ id: "b" });
   assert.equal(connections, 1);
   const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": { upload: {}, download: {} } } };
   assert.deepEqual(capabilities, capabilities.map(() => declared));
-  const held = bound.orders.tools.get_order({ id: "held" });
+  const held = bound.orders.get_order({ id: "held" });
   ended.abort();
   await assert.rejects(held);
-  await bound.orders.tools.get_order({ id: "c" });
-  await bound.orders.tools.get_order({ id: "d" });
+  await bound.orders.get_order({ id: "c" });
+  await bound.orders.get_order({ id: "d" });
   assert.equal(connections, 3);
   const apps = createApps(identity, { payments: null });
   process.env.PAYMENTS_MCP_URL = endpoint;
-  // payments has no contract: an untyped client that calls any tool without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
+  // payments has no contract: a client that calls any tool by name without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
   for (const [id, token, header] of [["d", "", undefined], ["e", "secret", "Bearer secret"]]) {
     process.env.PAYMENTS_MCP_TOKEN = token;
     authorization.clear();
-    await apps.payments.callTool({ name: "get_order", arguments: { id } });
+    await apps.payments.tools.call({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
 });
@@ -68,7 +68,7 @@ test("an environment-bound call reaches a 2026-07-28 server that refuses discove
     : { result: { resultType: "complete", content: [], structuredContent: { id: "a" }, _meta: labelled } }) });
   const { orders: app } = createApps(identity, { orders: contract });
   for (discover of [refuse, abandon]) {
-    const result = await app.callTool({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
+    const result = await app.tools.call({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
     assert.deepEqual(result.structuredContent, { id: "a" });
   }
 });
@@ -81,6 +81,6 @@ test("an environment-bound call follows no redirect, not even within its origin"
     res.writeHead(404).end();
   }));
   environment(t, { ORDERS_MCP_URL: endpoint });
-  await assert.rejects(createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } }));
+  await assert.rejects(createApps(identity, { orders: contract }).orders.tools.call({ name: "get_order", arguments: { id: "a" } }));
   assert.deepEqual(reached, []);
 });

@@ -281,7 +281,7 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
   const { default: app } = await load(server);
   const client = await testApp(app);
   t.after(() => client.close());
-  assert.deepEqual((await client.listTools()).tools.map(({ name, description }) => [name, description]), [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]]);
+  assert.deepEqual((await client.tools.list()).map(({ name, description }) => [name, description]), [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]]);
   writeFileSync(join(root, "tools/echo.ts"), readFileSync(join(root, "tools/echo.ts"), "utf8").replace("const echo", "const repeat"));
   await assert.rejects(import(`${pathToFileURL(join(root, "tools/echo.ts"))}?changed`), /needs a tsconfig\.json in /);
 });

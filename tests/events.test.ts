@@ -16,7 +16,7 @@ async function rooms(t: TestContext) {
   });
   const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
   const client = (contract: Contract | null = null, binding?: Partial<EndpointBinding>) =>
-    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.ext.events;
+    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.events;
   return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };
 }
 

@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
+import { bindApps, createApps, type AppClient, type CompleteResult, type Untyped } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
 import { load } from "holon-sh/serve";
 import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
@@ -165,7 +165,7 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
   });
   const inspect = async (origin: string, headers: Record<string, string>) => {
     const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
-    const [content] = (await app.callTool({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
+    const [content] = (await app.tools.call({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
     return content?.type === "text" && JSON.parse(content.text);
   };
   const inside = await start(t, { default: handler }, { HOLON_PLATFORM: "1" });
@@ -228,7 +228,7 @@ async function dependency(t: TestContext) {
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const apps = createApps(identity, { peer: null }, "app");
-  const ping = async ({ peer }: { peer: RuntimeClient } = apps) => await peer.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
+  const ping = async ({ peer }: { peer: AppClient<Untyped> } = apps) => await peer.tools.call({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
   const received = () => { const seen = [...sent]; sent.clear(); return seen; };
   return { endpoint, apps, ping, received };
 }
@@ -312,7 +312,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return server;
   });
   environment(t, { PEER_MCP_URL: endpoint });
-  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "room.said" }] } });
   const { peer } = apps;
   const watch = (onChange = () => {}) => {
     const watching = peer.resources[uri].watch(onChange);
@@ -326,10 +326,10 @@ test("an environment-bound subscription or watch ends with its signed-in request
     const read = Promise.withResolvers<void>();
     const watching = watch(read.resolve);
     await read.promise;
-    const implicit = (await peer.ext.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
+    const implicit = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
     await said.emit({ eventId: "during", data: {} });
     assert.equal((await implicit.next()).value.eventId, "during");
-    const explicit = await apps.actAs("alice").peer.ext.events.subscribe("room.said", {}, { signal: stop.signal });
+    const explicit = await apps.actAs("alice").peer.events.subscribe("room.said", {}, { signal: stop.signal });
     return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
   });
   assert.equal((await implicit.next()).done, true);

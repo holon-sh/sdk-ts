@@ -5,7 +5,7 @@ import type { Client } from "@modelcontextprotocol/client";
 import type { HolonFn, Sent } from "./app.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { endpointLink } from "./link.js";
-import { bindApps, ToolCallError, type EndpointBinding, type RuntimeClient, type ToolCallOptions } from "./runtime.js";
+import { bindApps, ToolCallError, type AppClient, type EndpointBinding, type ToolCallOptions, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
 /** Whose calls a test makes. */
@@ -31,7 +31,7 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
   : [input?: Input<In>, options?: TestCallOptions];
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
-export interface TestApp extends Pick<RuntimeClient, "callTool" | "listTools">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
+export interface TestApp extends Pick<AppClient<Untyped>, "tools">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
   /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Ends the client and stops serving the app. */
@@ -69,7 +69,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
 
   const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
-    const result = await client.callTool({ name, arguments: input }, {
+    const result = await client.tools.call({ name, arguments: input }, {
       ...options,
       ...(confirm !== undefined && {
         elicit: ({ message }) => {
@@ -93,8 +93,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   };
   return {
     call: call as TestApp["call"],
-    callTool: client.callTool,
-    listTools: client.listTools,
+    tools: client.tools,
     readResource: (params, options) => link.connected(options, ({ client }) => client.readResource(params, options)),
     getPrompt: (params, options) => link.connected(options, ({ client }) => client.getPrompt(params, options)),
     close,
