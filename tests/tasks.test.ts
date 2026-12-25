@@ -307,7 +307,7 @@ test("on Holon an app starts another app's task through Holon, as the caller it 
   assert.deepEqual(requests.slice(0, 3).map(({ path, method, headers }) => [path, method, headers["x-holon-subject"]]), [
     ["/reports/mcp", "tools/call", "ada"],
     ["/reports/mcp", "tasks/get", undefined],
-    ["/reports/mcp", "server/discover", undefined],
+    ["/reports/mcp", "events/list", undefined],
   ]);
   assert.ok(requests.every(({ headers }) => headers.authorization === undefined));
 });
