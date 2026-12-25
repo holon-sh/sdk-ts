@@ -334,186 +334,79 @@ test("derive says when the app has no TypeScript to read types with", t => {
 
 test("compiled JavaScript apps load frozen signatures with and without TypeScript sources or source maps", async t => {
   const tsc = join(import.meta.dirname, "../node_modules/.bin/tsc");
-  const buildCompilerOptions = {
-    target: "es2024",
-    lib: ["es2024"],
-    module: "nodenext",
-    types: ["node"],
-    strict: true,
-    rewriteRelativeImportExtensions: true,
-    rootDir: "src",
-    outDir: "dist",
+  const buildOpts = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], strict: true, rewriteRelativeImportExtensions: true, rootDir: "src", outDir: "dist" };
+  const compile = (files: Record<string, string | object>, edit?: (bundle: ReturnType<typeof deriveAll>) => void) => {
+    const dir = project(t, { "tsconfig.json": { compilerOptions: buildOpts, include: ["src/**/*.ts"] }, ...files });
+    const bundle = deriveAll(dir);
+    edit?.(bundle);
+    mkdirSync(join(dir, ".holon"));
+    writeFileSync(join(dir, ".holon/signatures.json"), JSON.stringify(bundle));
+    execFileSync(tsc, ["-p", join(dir, "tsconfig.json")]);
+    return dir;
   };
-  const root = project(t, {
-    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
-    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = ${made};\n`,
-    "src/tools/echo.ts": `import { app } from "../app.ts";
-/** Echo text. */
-export const echo = app.fn.read(({ text }: { text: string }): string => text);
-/** Shout text. */
-export const shout = app.fn.read(({ text }: { text: string }): string => text.toUpperCase());
-`,
-    "src/server.ts": `import "./tools/echo.ts";
-import { app } from "./app.ts";
-/** Say hello. */
-export const hello = app.fn.read((): string => "hello");
-export default app;
-`,
+  const toolNames = async (entry: string) => {
+    const { default: app } = await load(entry);
+    const client = await testApp(app);
+    t.after(() => client.close());
+    return (await client.listTools()).tools.map(({ name, description }) => [name, description]);
+  };
+
+  // Compiled dist/server.js with src/server.json (frozen identity), with src/ present and in a source-free production copy
+  const root = compile({
+    "src/server.json": { name: "com.example/frozen-manifest", version: "1.2.3", description: "Frozen manifest app" },
+    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = new App();\n`,
+    "src/tools/echo.ts": `import { app } from "../app.ts";\n/** Echo text. */\nexport const echo = app.fn.read(({ text }: { text: string }): string => text);\n/** Shout text. */\nexport const shout = app.fn.read(({ text }: { text: string }): string => text.toUpperCase());\n`,
+    "src/server.ts": `import "./tools/echo.ts";\nimport { app } from "./app.ts";\n/** Say hello. */\nexport const hello = app.fn.read((): string => "hello");\nexport default app;\n`,
   });
-  const bundle = deriveAll(root);
-  mkdirSync(join(root, ".holon"));
-  writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
-  execFileSync(tsc, ["-p", join(root, "tsconfig.json")]);
+  const expectedTools = [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]];
+  assert.deepEqual(await toolNames(join(root, "dist/server.js")), expectedTools);
 
-  // 1. Compiled dist/server.js without source maps, with src/ still present
-  const { default: withSource } = await load(join(root, "dist/server.js"));
-  const client1 = await testApp(withSource);
-  t.after(() => client1.close());
-  assert.deepEqual((await client1.listTools()).tools.map(({ name, description }) => [name, description]), [
-    ["echo", "Echo text."],
-    ["shout", "Shout text."],
-    ["hello", "Say hello."],
-  ]);
-
-  // 2. Compiled dist/server.js in a production copy with src/, tsconfig.json, and typescript removed
   const prod = temporary(t);
   mkdirSync(join(prod, "node_modules"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../packages/node"), join(prod, "node_modules/holon-sh"));
   symlinkSync(join(import.meta.dirname, "../node_modules/@modelcontextprotocol"), join(prod, "node_modules/@modelcontextprotocol"));
-  cpSync(join(root, "package.json"), join(prod, "package.json"));
-  cpSync(join(root, "dist"), join(prod, "dist"), { recursive: true });
-  cpSync(join(root, ".holon"), join(prod, ".holon"), { recursive: true });
-  const { default: prodApp } = await load(join(prod, "dist/server.js"));
-  const client2 = await testApp(prodApp);
-  t.after(() => client2.close());
-  assert.deepEqual((await client2.listTools()).tools.map(({ name }) => name), ["echo", "shout", "hello"]);
+  for (const entry of ["package.json", "dist", ".holon"]) cpSync(join(root, entry), join(prod, entry), { recursive: true });
+  assert.deepEqual(await toolNames(join(prod, "dist/server.js")), expectedTools);
 
-  // 3. Stale source beside compiled JS fails closed instead of silently binding reordered handlers
-  const staleRoot = project(t, {
-    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
-    "src/server.ts": `import { App } from "holon-sh/app";
-const app = ${made};
-/** First tool. */
-export const first = app.fn.read((): string => "first");
-/** Second tool. */
-export const second = app.fn.read((): string => "second");
-export default app;
-`,
-  });
-  mkdirSync(join(staleRoot, ".holon"));
-  writeFileSync(join(staleRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(staleRoot)));
-  execFileSync(tsc, ["-p", join(staleRoot, "tsconfig.json")]);
-  writeFileSync(join(staleRoot, "src/server.ts"), `import { App } from "holon-sh/app";
-const app = ${made};
-/** Second tool. */
-export const second = app.fn.read((): string => "second");
-/** First tool. */
-export const first = app.fn.read((): string => "first");
-export default app;
-`);
-  await assert.rejects(load(join(staleRoot, "dist/server.js")), /changed since .*signatures\.json was generated; rebuild the app/);
+  // Stale TypeScript source beside compiled JS fails closed instead of binding reordered handlers
+  writeFileSync(join(root, "src/server.ts"), `import "./tools/echo.ts";\nimport { app } from "./app.ts";\n/** Say hi. */\nexport const hi = app.fn.read((): string => "hi");\nexport default app;\n`);
+  await assert.rejects(import(`${pathToFileURL(join(root, "dist/server.js"))}?stale`), /changed since .*signatures\.json was generated; rebuild the app/);
 
-  // 4. Ambiguous suffix guesses without a source map fail closed instead of binding the wrong module
-  const ambiguousRoot = project(t, {
-    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
-    "src/server.ts": `import { App } from "holon-sh/app";
-const app = ${made};
-/** From src. */
-export const fromSrc = app.fn.read((): string => "src");
-export default app;
-`,
-  });
-  const ambiguousBundle = deriveAll(ambiguousRoot);
-  ambiguousBundle.files["server.ts"] = { fromRoot: { description: "From root.", text: true } };
-  mkdirSync(join(ambiguousRoot, ".holon"));
-  writeFileSync(join(ambiguousRoot, ".holon/signatures.json"), JSON.stringify(ambiguousBundle));
-  execFileSync(tsc, ["-p", join(ambiguousRoot, "tsconfig.json")]);
-  await assert.rejects(load(join(ambiguousRoot, "dist/server.js")), /matches multiple entries.*emit source maps/);
+  // Ambiguous suffix guesses without a source map fail closed
+  const ambiguous = compile({
+    "src/server.ts": `import { App } from "holon-sh/app";\nconst app = ${made};\n/** From src. */\nexport const fromSrc = app.fn.read((): string => "src");\nexport default app;\n`,
+  }, bundle => { bundle.files["server.ts"] = { fromRoot: { description: "From root.", text: true } }; });
+  await assert.rejects(load(join(ambiguous, "dist/server.js")), /matches multiple entries.*emit source maps/);
 
-  // 5. Compiled app whose server.json lived beside src/server.ts reads its frozen identity from .holon/signatures.json
-  const manifestRoot = project(t, {
-    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
-    "src/server.json": { name: "com.example/frozen-manifest", version: "1.2.3", description: "Frozen manifest app" },
-    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = new App();\n`,
-    "src/server.ts": `import { app } from "./app.ts";
-/** Ping. */
-export const ping = app.fn.read((): string => "pong");
-export default app;
-`,
-  });
-  mkdirSync(join(manifestRoot, ".holon"));
-  writeFileSync(join(manifestRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(manifestRoot)));
-  execFileSync(tsc, ["-p", join(manifestRoot, "tsconfig.json")]);
-  rmSync(join(manifestRoot, "src"), { recursive: true, force: true });
-  rmSync(join(manifestRoot, "tsconfig.json"));
-  const { default: manifestApp } = await load(join(manifestRoot, "dist/server.js"));
-  const client3 = await testApp(manifestApp);
-  t.after(() => client3.close());
-  assert.deepEqual((await client3.listTools()).tools.map(({ name }) => name), ["ping"]);
+  // Explicit identity skips ambiguous frozen server defaults; deleted server.json is not resurrected on .ts runs
+  const explicit = compile({
+    "src/app.ts": `import { App } from "holon-sh/app";\nexport const app = new App({ name: "com.example/explicit", version: "1.0.0", description: "Explicit", title: "Explicit", websiteUrl: "https://example.com" });\n/** Ping. */\nexport const ping = app.fn.read((): string => "pong");\nexport default app;\n`,
+  }, bundle => { bundle.servers = { "app.ts": { name: "a" }, "src/app.ts": { name: "b" } }; });
+  rmSync(join(explicit, "src"), { recursive: true, force: true });
+  rmSync(join(explicit, "tsconfig.json"));
+  assert.deepEqual(await toolNames(join(explicit, "dist/app.js")), [["ping", "Ping."]]);
 
-  // 5b. Fully configured compiled app skips ambiguous frozen server defaults, and deleted server.json is not resurrected on .ts runs
-  const explicitRoot = project(t, {
-    "tsconfig.json": { compilerOptions: buildCompilerOptions, include: ["src/**/*.ts"] },
-    "src/app.ts": `import { App } from "holon-sh/app";
-export const app = new App({ name: "com.example/explicit", version: "1.0.0", description: "Explicit", title: "Explicit", websiteUrl: "https://example.com" });
-/** Ping. */
-export const ping = app.fn.read((): string => "pong");
-export default app;
-`,
-  });
-  const explicitBundle = deriveAll(explicitRoot);
-  explicitBundle.servers = { "app.ts": { name: "a" }, "src/app.ts": { name: "b" } };
-  mkdirSync(join(explicitRoot, ".holon"));
-  writeFileSync(join(explicitRoot, ".holon/signatures.json"), JSON.stringify(explicitBundle));
-  execFileSync(tsc, ["-p", join(explicitRoot, "tsconfig.json")]);
-  rmSync(join(explicitRoot, "src"), { recursive: true, force: true });
-  rmSync(join(explicitRoot, "tsconfig.json"));
-  const { default: explicitApp } = await load(join(explicitRoot, "dist/app.js"));
-  const client3b = await testApp(explicitApp);
-  t.after(() => client3b.close());
-  assert.deepEqual((await client3b.listTools()).tools.map(({ name }) => name), ["ping"]);
-
-  const deletedManifestRoot = project(t, {
+  const deletedManifest = project(t, {
     "server.json": { name: "com.example/temp", version: "0.1.0", description: "Temp" },
     "server.ts": `import { App } from "holon-sh/app";\nexport default new App({ setup() {} });\n`,
   });
-  mkdirSync(join(deletedManifestRoot, ".holon"));
-  writeFileSync(join(deletedManifestRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(deletedManifestRoot)));
-  rmSync(join(deletedManifestRoot, "server.json"));
-  await assert.rejects(load(join(deletedManifestRoot, "server.ts")), /App requires name, version, description/);
+  mkdirSync(join(deletedManifest, ".holon"));
+  writeFileSync(join(deletedManifest, ".holon/signatures.json"), JSON.stringify(deriveAll(deletedManifest)));
+  rmSync(join(deletedManifest, "server.json"));
+  await assert.rejects(load(join(deletedManifest, "server.ts")), /App requires name, version, description/);
 
-  // 6. Custom outDir and rootDir resolved via source map (both with and without --enable-source-maps) after sources are removed
-  const mappedRoot = project(t, {
-    "tsconfig.json": {
-      compilerOptions: { ...buildCompilerOptions, rootDir: "lib", outDir: "build/out", sourceMap: true },
-      include: ["lib/**/*.ts"],
-    },
-    "lib/server.ts": `import { App } from "holon-sh/app";
-const app = ${made};
-/** Ping via map. */
-export const ping = app.fn.read((): string => "pong");
-/** Pong via map. */
-export const pong = app.fn.read((): string => "ping");
-export default app;
-`,
+  // Custom rootDir and outDir resolved via source map (with and without --enable-source-maps) after sources are removed
+  const mapped = compile({
+    "tsconfig.json": { compilerOptions: { ...buildOpts, rootDir: "lib", outDir: "build/out", sourceMap: true }, include: ["lib/**/*.ts"] },
+    "lib/server.ts": `import { App } from "holon-sh/app";\nconst app = ${made};\n/** Ping via map. */\nexport const ping = app.fn.read((): string => "pong");\n/** Pong via map. */\nexport const pong = app.fn.read((): string => "ping");\nexport default app;\n`,
   });
-  mkdirSync(join(mappedRoot, ".holon"));
-  writeFileSync(join(mappedRoot, ".holon/signatures.json"), JSON.stringify(deriveAll(mappedRoot)));
-  execFileSync(tsc, ["-p", join(mappedRoot, "tsconfig.json")]);
-  rmSync(join(mappedRoot, "lib"), { recursive: true, force: true });
-  rmSync(join(mappedRoot, "tsconfig.json"));
-  const { default: mappedApp } = await load(join(mappedRoot, "build/out/server.js"));
-  const client4 = await testApp(mappedApp);
-  t.after(() => client4.close());
-  assert.deepEqual((await client4.listTools()).tools.map(({ name }) => name), ["ping", "pong"]);
+  rmSync(join(mapped, "lib"), { recursive: true, force: true });
+  rmSync(join(mapped, "tsconfig.json"));
+  assert.deepEqual(await toolNames(join(mapped, "build/out/server.js")), [["ping", "Ping via map."], ["pong", "Pong via map."]]);
   execFileSync(process.execPath, [
     "--enable-source-maps",
     "--input-type=module",
     "-e",
-    `import assert from "node:assert/strict";
-import { load } from ${JSON.stringify(import.meta.resolve("holon-sh/serve"))};
-const { default: app } = await load(${JSON.stringify(join(mappedRoot, "build/out/server.js"))});
-const server = app.createServer();
-await server.close();`,
+    `import { load } from ${JSON.stringify(import.meta.resolve("holon-sh/serve"))};\nconst { default: app } = await load(${JSON.stringify(join(mapped, "build/out/server.js"))});\nawait app.createServer().close();`,
   ]);
 });

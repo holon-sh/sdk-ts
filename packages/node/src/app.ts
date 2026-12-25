@@ -209,6 +209,7 @@ interface Place {
 }
 
 const toPath = (scriptName: string): string => (scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName);
+const pathFrom = (dir: string, target: string): string => (target.startsWith("file:") ? fileURLToPath(target) : resolve(dir, target));
 
 function calledFrom(): Place {
   const sites = getCallSites({ sourceMap: false });
@@ -246,11 +247,12 @@ function resolveBundleKey<T>(
     const mappedKey = keyOf(root, mapped);
     if (Object.hasOwn(record, mappedKey)) return mappedKey;
   }
-  const ext = JS_TO_TS[extname(exact)];
+  const suffix = extname(exact);
+  const ext = JS_TO_TS[suffix];
   if (!ext) return undefined;
-  const stem = exact.slice(0, -extname(exact).length);
+  const stem = exact.slice(0, -suffix.length);
   const unique = (candidates: string[]): string | undefined => {
-    const matches = [...new Set(candidates)].filter(candidate => Object.hasOwn(record, candidate));
+    const matches = candidates.filter(candidate => Object.hasOwn(record, candidate));
     if (matches.length > 1) throw new Error(`${file} matches multiple entries in ${label} (${matches.join(", ")}); emit source maps to disambiguate`);
     return matches[0];
   };
@@ -263,8 +265,7 @@ function resolveBundleKey<T>(
 }
 
 function sourceMapTarget(file: string, text: string): string | undefined {
-  let target: string | undefined;
-  for (const match of text.matchAll(/^\/\/[#@][ \t]*sourceMappingURL=(\S+)[ \t]*\r?$/gm)) target = match[1];
+  const target = [...text.matchAll(/^\/\/[#@][ \t]*sourceMappingURL=(\S+)[ \t]*\r?$/gm)].at(-1)?.[1];
   if (!target) return undefined;
   try {
     let map: { sourceRoot?: string; sources?: string[] };
@@ -275,34 +276,43 @@ function sourceMapTarget(file: string, text: string): string | undefined {
       const payload = target.slice(comma + 1);
       map = JSON.parse(target.slice(0, comma).endsWith(";base64") ? Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload));
     } else {
-      const mapPath = target.startsWith("file:") ? fileURLToPath(target) : resolve(dirname(file), target);
-      if (!existsSync(mapPath)) return undefined;
+      const mapPath = pathFrom(mapDir, target);
       mapDir = dirname(mapPath);
       map = JSON.parse(readFileSync(mapPath, "utf8"));
     }
     if (map.sources?.length !== 1) return undefined;
-    const source = map.sources[0]!;
-    const base = map.sourceRoot ? (map.sourceRoot.startsWith("file:") ? fileURLToPath(map.sourceRoot) : resolve(mapDir, map.sourceRoot)) : mapDir;
-    return source.startsWith("file:") ? fileURLToPath(source) : resolve(base, source);
+    const base = map.sourceRoot ? pathFrom(mapDir, map.sourceRoot) : mapDir;
+    return pathFrom(base, map.sources[0]!);
   } catch {
     return undefined;
   }
 }
 
-function findDiskBundle(file: string): { root: string; built: string; bundle: DerivedBundle } | undefined {
+function diskBundleEntry<T>(
+  file: string,
+  mapped: string | undefined,
+  pick: (bundle: DerivedBundle) => Record<string, T> | undefined,
+  text?: string,
+) {
   let root = dirname(file);
   while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
   const built = join(root, ".holon", "signatures.json");
-  return existsSync(built) ? { root, built, bundle: JSON.parse(readFileSync(built, "utf8")) as DerivedBundle } : undefined;
+  if (!existsSync(built)) return undefined;
+  const bundle = JSON.parse(readFileSync(built, "utf8")) as DerivedBundle;
+  const record = pick(bundle);
+  if (!record) return undefined;
+  const raw = !mapped && Object.hasOwn(JS_TO_TS, extname(file)) ? text ?? (existsSync(file) ? readFileSync(file, "utf8") : undefined) : undefined;
+  const key = resolveBundleKey(record, root, file, mapped ?? (raw !== undefined ? sourceMapTarget(file, raw) : undefined), built);
+  return key ? { root, built, bundle, key, value: record[key]! } : undefined;
 }
 
 const frozen = new Map<string, { text?: string; source?: string; sourceText?: string; signatures: Signatures }>();
 
-function signaturesOf(file: string, mapped?: string): Signatures {
+function signaturesOf({ file, mapped }: Place): Signatures {
   const given = givenBundle();
   if (given) {
     const key = resolveBundleKey(given.files, process.cwd(), file, mapped, "holon.signatures");
-    return (key ? given.files[key] : undefined) ?? {};
+    return (key && given.files[key]) || {};
   }
   const text = existsSync(file) ? readFileSync(file, "utf8") : undefined;
   const cacheKey = `${file}\0${mapped ?? ""}`;
@@ -310,41 +320,38 @@ function signaturesOf(file: string, mapped?: string): Signatures {
   if (held && held.text === text && (!held.source || !existsSync(held.source) || readFileSync(held.source, "utf8") === held.sourceText)) {
     return held.signatures;
   }
-  const found = findDiskBundle(file);
-  const fromMap = mapped ?? (text !== undefined ? sourceMapTarget(file, text) : undefined);
-  const matched = found && resolveBundleKey(found.bundle.files, found.root, file, fromMap, found.built);
-  if (!matched) return derive(file);
-  const source = join(found.root, ...matched.split("/"));
+  const hit = diskBundleEntry(file, mapped, bundle => bundle.files, text);
+  if (!hit) return derive(file);
+  const source = join(hit.root, ...hit.key.split("/"));
   const sourceText = source === file ? text : existsSync(source) ? readFileSync(source, "utf8") : undefined;
-  if (sourceText !== undefined && found.bundle.hashes?.[matched] !== hashOf(sourceText)) {
+  if (sourceText !== undefined && hit.bundle.hashes?.[hit.key] !== hashOf(sourceText)) {
     if (source === file) return derive(file);
-    throw new Error(`${matched} changed since ${found.built} was generated; rebuild the app before running ${file}`);
+    throw new Error(`${hit.key} changed since ${hit.built} was generated; rebuild the app before running ${file}`);
   }
-  const signatures = found.bundle.files[matched]!;
-  frozen.set(cacheKey, { text, source, sourceText, signatures });
-  return signatures;
+  frozen.set(cacheKey, { text, source: source === file ? undefined : source, sourceText, signatures: hit.value });
+  return hit.value;
 }
 
-function frozenServerDefaults(file: string, mapped?: string) {
-  if (!Object.hasOwn(JS_TO_TS, extname(file))) return undefined;
-  const found = findDiskBundle(file);
-  if (!found?.bundle.servers) return undefined;
-  const text = existsSync(file) ? readFileSync(file, "utf8") : undefined;
-  const fromMap = mapped ?? (text !== undefined ? sourceMapTarget(file, text) : undefined);
-  const matched = resolveBundleKey(found.bundle.servers, found.root, file, fromMap, found.built);
-  return matched ? found.bundle.servers[matched] : undefined;
+function serverDefaultsFor({ file, mapped }: Place) {
+  const given = givenBundle();
+  if (given) {
+    const key = resolveBundleKey(given.servers, process.cwd(), file, mapped, "holon.signatures");
+    return key ? given.servers?.[key] : undefined;
+  }
+  const live = readServerDefaults(file);
+  return live || !Object.hasOwn(JS_TO_TS, extname(file)) ? live : diskBundleEntry(file, mapped, bundle => bundle.servers)?.value;
 }
 
 const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
 function signatureHere(): [name: string, signature: Signature] {
-  const { file, mapped, line } = calledFrom();
-  const signatures = signaturesOf(file, mapped);
+  const place = calledFrom();
+  const signatures = signaturesOf(place);
   const places = placesOf.get(signatures) ?? [];
   placesOf.set(signatures, places);
-  const nth = line && places.includes(line) ? places.indexOf(line) : places.push(line) - 1;
+  const nth = place.line && places.includes(place.line) ? places.indexOf(place.line) : places.push(place.line) - 1;
   const read = Object.entries(signatures)[nth];
-  if (!read) throw new TypeError(`${file} declares a function that was not read from its types; write each as export const name = app.fn.read(...), at the top level of a file that the app's own tsconfig.json includes`);
+  if (!read) throw new TypeError(`${place.file} declares a function that was not read from its types; write each as export const name = app.fn.read(...), at the top level of a file that the app's own tsconfig.json includes`);
   return read;
 }
 
@@ -580,19 +587,9 @@ export class App implements McpHttpHandler {
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
   constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
-    const needsDefaults = [name, version, description, title, websiteUrl].some(value => value == null);
-    const written = !needsDefaults
-      ? undefined
-      : (() => {
-          const { file, mapped } = calledFrom();
-          const given = givenBundle();
-          return given
-            ? (() => {
-                const key = resolveBundleKey(given.servers, process.cwd(), file, mapped, "holon.signatures");
-                return key ? given.servers?.[key] : undefined;
-              })()
-            : readServerDefaults(file) ?? frozenServerDefaults(file, mapped);
-        })();
+    const written = [name, version, description, title, websiteUrl].some(value => value == null)
+      ? serverDefaultsFor(calledFrom())
+      : undefined;
     const identity = {
       name: name ?? written?.name ?? "",
       version: version ?? written?.version ?? "",
