@@ -2,7 +2,7 @@ import { isInputRequiredResult, ProtocolError } from "@modelcontextprotocol/clie
 import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, jsonSchemaValidator, JsonSchemaValidator, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
-import { downloads, prepare } from "./ext/files.client.js";
+import { downloads, holdsFile, prepare } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
 import { TAKEN, ToolCallError } from "./protocol.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
@@ -255,7 +255,10 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
   return Object.freeze(resources);
 }
 
-const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => ({ app, name, arguments: input });
+const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => {
+  if (holdsFile(input)) throw new TypeError(`${app}.${name}: a prepared call is data and cannot carry a file; call the tool directly.`);
+  return { app, name, arguments: input };
+};
 const prepareNamed = (app: string): Protocol<Untyped>["tools"]["prepare"] => request => toolCall(app, request.name)(request.arguments);
 
 function ownApp(app: string): OwnApp<Untyped> {

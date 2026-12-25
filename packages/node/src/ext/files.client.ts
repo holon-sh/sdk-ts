@@ -38,10 +38,10 @@ async function discoverSettings(connection: Connection, options?: CallOptions): 
   }
 }
 
-function contains(value: unknown): boolean {
+export function holdsFile(value: unknown): boolean {
   if (isFile(value)) return true;
-  if (Array.isArray(value)) return value.some(contains);
-  return isPlain(value) && Object.values(value).some(contains);
+  if (Array.isArray(value)) return value.some(holdsFile);
+  return isPlain(value) && Object.values(value).some(holdsFile);
 }
 
 const resolve = (root: unknown, ref: string) => ref.slice(1).split("/").slice(1)
@@ -108,7 +108,7 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
 type DeferredFiles = () => Promise<DeferredFiles | undefined>;
 
 export async function prepare(args: Json | undefined, { label, connection, schema, options }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown>; options?: CallOptions }): Promise<{ arguments: Json | undefined; finish?: DeferredFiles }> {
-  if (!contains(args)) return { arguments: args };
+  if (!holdsFile(args)) return { arguments: args };
   if (!connection) throw new Error(`${label}: file arguments need an endpoint binding; the tool was not called.`);
   const discover = async () => await discoverSettings(connection, options) ?? refuse(`${label}: the server does not accept files; the tool was not called.`);
   const server = await discover();
