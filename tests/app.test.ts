@@ -498,15 +498,24 @@ const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string)
 let apps: ReturnType<typeof bind>;
 const counter = new App(about);
 /** Say what an order would be. */
-const preview = counter.fn.read((): void => void apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }));
+const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
 /** Say what happened to the stock. */
-const history = counter.fn.read((): void => void apps.catalog.tools.call({ name: "events", arguments: {} }));
+const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
 const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
 const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
 const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity }).catch(relay)), { destructive: false });
+/** Say why each way to order is refused. */
+const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
+  const heard: string[] = [];
+  const hear = ({ message }: Error) => { heard.push(message); };
+  await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.reserve({ quantity: 1 }).catch(hear);
+  return { heard };
+});
 /** Call what does not say that it changes anything. */
 const trust = counter.fn.read(async (): Promise<void> => {
   await apps.vague.reserve({ quantity: 1 });
@@ -533,6 +542,8 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
     assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
     logged.mock.resetCalls();
   }
+  const why = "refusals is declared read and called catalog.reserve, which is not read-only";
+  assert.deepEqual(await call(refusals), { heard: [why, why, why] });
   assert.equal(stock, 2);
   await assert.rejects(call(order, { quantity: 3 }), { text: "Only 2 left.", data: { left: 2 } });
   const offline = Object.assign(new Error("offline"), { text: "SELECT" });

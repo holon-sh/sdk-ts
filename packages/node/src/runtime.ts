@@ -179,7 +179,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
     if (!result.isError) tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
-  const checked = (...call: Parameters<typeof invoke>) => {
+  const checked = async (...call: Parameters<typeof invoke>) => {
     const [{ name: tool }] = call;
     const { readOnlyHint, destructiveHint } = contract?.annotations?.[tool] ?? {};
     // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
