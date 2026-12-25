@@ -94,7 +94,7 @@ test("a file is sent wherever the arguments' JSON has one, and one the server ca
 
 test("downloads gives the files a result embeds, by the base name in their URI", { timeout: 10000 }, async t => {
   const content = [
-    { type: "resource" as const, resource: { uri: "https://x.org/a%2FC:q3%20orders.csv?sig=a/b#c", mimeType: "text/csv", blob: btoa("a,b\n1,2") } },
+    { type: "resource" as const, resource: { uri: "https://x.org/%FF/a%2FC:q3%20orders.csv?sig=a/b#c", mimeType: "text/csv", blob: btoa("a,b\n1,2") } },
     { type: "resource" as const, resource: { uri: "note://hello.md", text: "é" } },
     { type: "resource" as const, resource: { uri: "file:///%", blob: "" } },
     { type: "text" as const, text: "Exported." },
@@ -104,6 +104,7 @@ test("downloads gives the files a result embeds, by the base name in their URI",
   assert.deepEqual(result.content, content);
   const found = await Promise.all(downloads(result).map(async file => [file.name, file.type, file.size, await read(file)]));
   assert.deepEqual(found, [["q3 orders.csv", "text/csv", 7, "a,b\n1,2"], ["hello.md", "text/plain", 2, "é"], [undefined, "application/octet-stream", 0, ""]]);
+  assert.deepEqual(downloads({}), []);
 });
 
 const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
