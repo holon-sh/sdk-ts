@@ -27,8 +27,8 @@ export function withHeaders(extra: Record<string, string>): typeof fetch {
   return (input, init) => fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), ...extra } });
 }
 
-export async function connectClient(t: TestContext, endpoint: string, { name = "test", headers }: { name?: string; headers?: Record<string, string> } = {}): Promise<Client> {
-  const client = new Client({ name, version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
+export async function connectClient(t: TestContext, endpoint: string, { headers }: { headers?: Record<string, string> } = {}): Promise<Client> {
+  const client = new Client({ name: "test", version: "1.0.0" }, { versionNegotiation: { mode: "auto" } });
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint), headers ? { fetch: withHeaders(headers) } : undefined));
   t.after(() => client.close());
   return client;

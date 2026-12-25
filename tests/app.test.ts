@@ -607,7 +607,7 @@ test("an app serves the page that its directory, file or Page is, and what setup
 
   const { origin, client, ...directory } = await served(site);
   assert.equal(client.getInstructions(), "Open the page first.");
-  assert.partialDeepStrictEqual(client.getServerCapabilities()!.extensions, { "com.example/more": {} });
+  assert.deepEqual(client.getServerCapabilities()!.extensions, { "io.modelcontextprotocol/ui": {}, "com.example/more": {} });
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
@@ -617,8 +617,10 @@ test("an app serves the page that its directory, file or Page is, and what setup
   assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");
-    assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<p>fixture</p>" }] });
+    assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
   }
+  const { read: view } = await served(new App({ ...about, page: createPage(web) }));
+  assert.partialDeepStrictEqual(await view(), { contents: [{ text: "<p>fixture</p>" }] });
   const { home, read } = await served(new App({ ...about, page: createPage(new URL(`${web}/missing.html`)) }));
   assert.equal(home.status, 404);
   await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes("fixtures"));
@@ -645,6 +647,17 @@ test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even 
   assert.equal(await (await fetch(origin)).text(), "<h1>Web</h1>");
   assert.equal(await (await fetch(`${origin}/app.js`)).text(), "console.log('web');");
   assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
+});
+
+test("an app reads its one HTML file, not the index.html beside it, when the file's URL has a query or fragment", async t => {
+  const root = temporary(t);
+  writeFileSync(join(root, "index.html"), "<h1>Index</h1>");
+  writeFileSync(join(root, "page.html"), "<h1>Page</h1>");
+  for (const name of ["page.html?v=1", "page.html#top"]) {
+    const app = new App({ ...about, page: new URL(name, pathToFileURL(`${root}/`)) });
+    const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
+    assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), { contents: [{ text: "<h1>Page</h1>" }] }, name);
+  }
 });
 
 test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {

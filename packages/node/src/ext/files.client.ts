@@ -173,10 +173,6 @@ const loopback = (host: string) => host === "localhost" || host.endsWith(".local
 const expired = (target: { expiresAt?: string }) => target.expiresAt !== undefined && Date.parse(target.expiresAt) <= Date.now();
 const timestamp = (value: unknown): value is string | undefined => value === undefined || typeof value === "string" && TIMESTAMP.test(value) && !Number.isNaN(Date.parse(value));
 
-function parse(url: string): URL | undefined {
-  try { return new URL(url); } catch { return undefined; }
-}
-
 function check(raw: unknown, kind: "upload" | "download", { resolved }: Connection): Target {
   const target = present(raw);
   if (!target) refuse("not an object");
@@ -226,7 +222,7 @@ function check(raw: unknown, kind: "upload" | "download", { resolved }: Connecti
   let url: URL;
   let allowlisted = false;
   if (target.url !== undefined) {
-    const parsed = typeof target.url === "string" ? parse(target.url) : undefined;
+    const parsed = typeof target.url === "string" && URL.canParse(target.url) && new URL(target.url);
     if (!parsed || parsed.username || parsed.password) refuse("url is not an absolute URL without userinfo");
     url = parsed;
     allowlisted = origins?.has(url.origin) ?? false;
