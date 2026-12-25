@@ -4,6 +4,7 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToo
 import { z } from "zod";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
+import { atEnd } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -92,8 +93,8 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
     }
     return handler.fetch(request);
   };
-  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
-  t.after(async () => { await app.close(); await handler.close(); });
+  const { packer: app } = bindApps({ name: "shop", version: "1" }, { packer: contract }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } }, { signal: atEnd(t) });
+  t.after(() => handler.close());
   return { app, received, tenantHeaders };
 }
 

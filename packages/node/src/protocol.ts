@@ -118,8 +118,6 @@ type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
 
 /** The client of a server, typed by its tools' inputs and outputs, its resources' contents, its events' arguments and data, and what its functions return. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
 export interface ToolClient<I, O, R, A, D, F = {}> {
-  /** Close the client's connection to its endpoint. */
-  readonly close: () => Promise<void>;
   /** Fetch the live tool catalog. */
   readonly listTools: (options?: CallOptions) => Promise<ListToolsResult>;
   /** Experimental MCP extensions. They follow drafts that are still changing, so what is here may change with them. */

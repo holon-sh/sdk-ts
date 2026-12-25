@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { acceptedContent, inputRequired, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, ToolCallError } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { atEnd, serve } from "./helpers.ts";
 
 const input = z.object({ id: z.string() });
 const answer = z.object({ size: z.string() });
@@ -24,9 +24,7 @@ async function orders(t: TestContext) {
     });
     return server;
   });
-  const { orders: app } = bindApps({ name: "checkout", version: "1" }, { orders: contract }, { orders: { endpoint } });
-  t.after(() => app.close());
-  return app;
+  return bindApps({ name: "checkout", version: "1" }, { orders: contract }, { orders: { endpoint } }, { signal: atEnd(t) }).orders;
 }
 
 test("a declined question reaches the tool", { timeout: 10000 }, async t => {

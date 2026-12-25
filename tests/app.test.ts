@@ -13,7 +13,7 @@ import { createPage } from "holon-sh/page";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
-import { connectClient, start, temporary } from "./helpers.ts";
+import { atEnd, connectClient, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
 
@@ -194,8 +194,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   });
 
   const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
-  const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
-  t.after(() => hosted.close());
+  const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } }, { signal: atEnd(t) });
   assert.partialDeepStrictEqual(await hosted.callTool({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
 
   assert.equal(await eve.call(whoami), "eve");
@@ -496,8 +495,8 @@ test("a function calls only tools of its own effect or weaker, and relay passes 
     about,
     { catalog: { tools, annotations }, vague: { tools, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } } },
     { catalog: { endpoint }, vague: { endpoint } },
+    { signal: atEnd(t) },
   ));
-  t.after(() => Promise.all([catalog.close(), vague.close()]));
   const { call, close } = await testApp(counter);
   t.after(close);
 

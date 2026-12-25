@@ -6,7 +6,7 @@ import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, type CompleteResult, type SessionClient, type ToolClient, type ToolSession } from "holon-sh/runtime";
-import { environment, serve } from "./helpers.ts";
+import { atEnd, environment, serve } from "./helpers.ts";
 
 test("callTool sends its app's identity, returns error results, and rejects output its contract does not allow", {timeout: 10000}, async t => {
   const input = z.strictObject({ id: z.string(), limit: z.number().default(5) });
@@ -88,8 +88,7 @@ test("an endpoint binding sends its installation, and an environment-bound clien
   const { endpoint } = live;
   const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] };
   const identity = { name: "script", version: "1" };
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } });
-  t.after(() => bound.orders.close());
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } }, { signal: atEnd(t) });
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
   assert.ok(installations.length > 0 && installations.every(value => value === "installation-one"), JSON.stringify(installations));
 
@@ -168,8 +167,7 @@ test("a call without a timeout waits past the MCP client's default, and progress
     return server;
   });
   const contract = { tools: [{ name: "build", inputSchema: { type: "object" } }] };
-  const { builds } = bindApps({ name: "script", version: "1" }, { builds: contract }, { builds: { endpoint } });
-  t.after(() => builds.close());
+  const { builds } = bindApps({ name: "script", version: "1" }, { builds: contract }, { builds: { endpoint } }, { signal: atEnd(t) });
   // The session connects before timers are faked.
   await builds.listTools();
   t.mock.timers.enable({ apis: ["setTimeout"] });

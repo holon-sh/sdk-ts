@@ -37,7 +37,6 @@ export interface EndpointLink extends Shared {
   connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
   endpoint(): Endpoint;
   connect(binding: Endpoint, options?: ConnectOptions): Connection;
-  close(): Promise<void>;
 }
 
 export type Link = HostedLink | EndpointLink;
@@ -120,12 +119,13 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
   return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
 }
 
-export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
+export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint, ended?: AbortSignal): EndpointLink {
   const kept: Partial<Record<"default" | "tasks", Connection>> = {};
+  ended?.addEventListener("abort", () => { for (const connection of Object.values(kept)) void connection.close(); }, { once: true });
   const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
     options?.signal?.throwIfAborted();
     const resolved = endpoint();
-    const scoped = resolved.scoped === true;
+    const scoped = resolved.scoped === true || ended?.aborted === true;
     const slot = mode?.tasks ? "tasks" : "default";
     const active = scoped
       ? connect(identity, resolved, undefined, { ...mode, call: options })
@@ -144,7 +144,6 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     connected,
     endpoint,
     connect: (resolved, options) => connect(identity, resolved, undefined, options),
-    close: async () => { await Promise.all(Object.values(kept).map(connection => connection?.close())); },
   };
 }
 

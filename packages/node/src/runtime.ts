@@ -51,10 +51,12 @@ export interface ToolSession {
   callTool(request: CallToolRequest["params"], options?: CallToolRequestOptions): Promise<CallToolResult | InputRequiredResult>;
   readResource(request: ReadResourceRequest["params"], options?: CacheableRequestOptions): Promise<ReadResourceResult>;
 }
-/** Optional validation hook. */
+/** How `bindApps` makes its clients. */
 export interface CreateOptions {
   /** JSON Schema validator factory. A check may set errors, which a failure reports. */
   validator?: (schema: object) => { (value: unknown): boolean; errors?: unknown };
+  /** Ends the connections these clients keep. */
+  signal?: AbortSignal;
 }
 
 type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
@@ -92,11 +94,11 @@ export function createApps<R extends Contracts, O extends string = never>(identi
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Close persistent clients on shutdown. */
+/** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Abort `options.signal` on shutdown to end the sessions kept open. */
 export function bindApps<R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A]> } {
   const apps: Record<string, SessionClient<RuntimeClient>> = Object.create(null);
   for (const [name, binding] of Object.entries<Binding>(bindings)) {
-    const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding);
+    const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding, options?.signal);
     apps[name] = client(link, requires[name] ?? null, options);
   }
   return Object.freeze(apps) as { readonly [A in keyof B]: Bound<B[A]> };
@@ -129,7 +131,6 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
         link.connected(options, ({ client }) => client.request({ method: "tasks/cancel", params: { taskId } }, unchecked<Result>(), patient(options)), { tasks: true }),
       listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
       ext: Object.freeze({ events: events(link, contract, expect) }),
-      close: link.close,
     }),
   });
 }
