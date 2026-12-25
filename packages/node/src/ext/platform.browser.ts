@@ -20,6 +20,10 @@ export function peerScopeSignal(): AbortSignal | undefined {
   return undefined;
 }
 
+export function peerCallSignal(): AbortSignal | undefined {
+  return undefined;
+}
+
 export function fetchEndpoint(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   return fetch(input, init);
 }

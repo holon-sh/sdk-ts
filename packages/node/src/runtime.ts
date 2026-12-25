@@ -102,18 +102,18 @@ function client(link: Link, contract: Contract | null, { validator = schemas }: 
     ? { tools: Object.freeze({ call, prepare }), resources: resources(link, contract, expect) } satisfies SessionClient<Untyped>
     : {
       tools: Object.freeze({
-        list: async (options?: CallOptions) => (await link.connected(options, ({ client }) => client.listTools(undefined, patient(options)))).tools,
+        list: async (options?: CallOptions) => (await link.connected(options, ({ client }, options) => client.listTools(undefined, patient(options)))).tools,
         call,
         prepare,
       }),
       tasks: Object.freeze({
         start,
-        get: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
+        get: (taskId: string, options?: CallOptions) => link.connected(options, async (connection, options) => {
           const task = await connection.tasks().get(taskId, patient(options)) as Task;
           return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
         }, { tasks: true }),
-        update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, connection => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
-        cancel: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
+        update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
+        cancel: (taskId: string, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
       }),
       resources: resources(link, contract, expect),
       events: events(link, contract, expect),
@@ -130,11 +130,11 @@ type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 function tools(link: Link, contract: Contract | null, expect: Expect) {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
-  const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
+  const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...given }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
     const label = `${name}.${request.name}`;
-    const result = await link.session(options, async (client, connection) => {
+    const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
       let { arguments: args, finish } = await prepare(request.arguments, {
         label, connection, options,
@@ -170,7 +170,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
           if (!answer) return result;
           inputResponses[key] = answer;
         }
-        options.signal?.throwIfAborted();
+        options?.signal?.throwIfAborted();
         if (finish && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
@@ -216,7 +216,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
       check(value);
       return value;
     };
-    const read = async (options?: CallOptions) => parse(await link.session(options, client => client.readResource({ uri }, patient(options))));
+    const read = async (options?: CallOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();

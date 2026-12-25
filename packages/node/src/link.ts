@@ -3,7 +3,7 @@ import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } f
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
+import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -24,14 +24,15 @@ interface ConnectOptions {
 
 interface Shared {
   readonly name: string;
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. */
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options?: CallOptions, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options?: CallOptions) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
   endpoint(): Endpoint;
   connect(binding: Endpoint, options?: ConnectOptions): Connection;
 }
@@ -40,7 +41,7 @@ export type Link = HostedLink | EndpointLink;
 
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
 
-type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal };
+type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal };
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
@@ -49,7 +50,8 @@ export function environment(name: string, identity?: IdentityOverride): Endpoint
   const endpoint = process.env[`${prefix}URL`];
   const token = process.env[`${prefix}TOKEN`];
   const scopeSignal = peerScopeSignal(identity);
-  if (endpoint) return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(token && { authProvider: { token: async () => token } }) };
+  const callSignal = peerCallSignal(identity);
+  if (endpoint) return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(callSignal && { callSignal }), ...(token && { authProvider: { token: async () => token } }) };
   throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
 }
 
@@ -111,16 +113,20 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
 }
 
 export function hostedLink(name: string, session: ToolSession): HostedLink {
-  return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session); } };
+  return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session, options); } };
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
-  const connected = async <T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T> => {
+  const connected: EndpointLink["connected"] = async (given, run, mode) => {
+    given?.signal?.throwIfAborted();
+    const resolved = endpoint();
+    throwIfScopeEnded(resolved.scopeSignal);
+    const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given;
     options?.signal?.throwIfAborted();
-    const active = connect(identity, endpoint(), { ...mode, call: options });
+    const active = connect(identity, resolved, { ...mode, call: options });
     try {
       await untilAborted(active.ready, options?.signal);
-      return await run(active);
+      return await run(active, options);
     } finally {
       await active.close();
     }
@@ -128,7 +134,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
   return {
     name,
     hosted: false,
-    session: (options, run, mode) => connected(options, connection => run(connection.client, connection), mode),
+    session: (options, run, mode) => connected(options, (connection, options) => run(connection.client, options, connection), mode),
     connected,
     endpoint,
     connect: (resolved, options) => connect(identity, resolved, options),

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { appendFileSync, fstatSync, mkdirSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { Agent, request, type IncomingMessage } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
@@ -282,6 +283,50 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
   assert.deepEqual(received(), []);
 });
 
+test("a call to another app stops when the caller of the request that made it hangs up, unless actAs or asApp made it", { timeout: 10000 }, async t => {
+  const peer = new Map<string, { reached: PromiseWithResolvers<void>; left: PromiseWithResolvers<void>; answer: PromiseWithResolvers<void> }>();
+  const { endpoint } = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("wait", { inputSchema: z.object({ for: z.string() }) }, async ({ for: whom }, ctx) => {
+      const { reached, left, answer } = peer.get(whom)!;
+      ctx.mcpReq.signal.addEventListener("abort", () => left.resolve());
+      reached.resolve();
+      await answer.promise;
+      return { content: [] };
+    });
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: endpoint });
+  const apps = createApps(identity, { peer: null });
+  const wait = (whom: string, { peer: app }: { peer: AppClient<Untyped> } = apps) => {
+    peer.set(whom, { reached: Promise.withResolvers(), left: Promise.withResolvers(), answer: Promise.withResolvers() });
+    return app.tools.call({ name: "wait", arguments: { for: whom } });
+  };
+  for (const [headers, variables] of [[signedIn("alice"), { HOLON_PLATFORM: "1" }], [{ "x-holon-context": context({}) }, { HOLON_PLATFORM: "1" }], [{}, {}]] as const) {
+    const caller = new AbortController();
+    const { kept } = await during(t, headers, async () => {
+      const inherited = assert.rejects(wait("the caller"));
+      const kept = [wait("bob", apps.actAs("bob")), wait("the app", apps.asApp())];
+      await Promise.all([...peer.values()].map(({ reached }) => reached.promise));
+      caller.abort();
+      await inherited;
+      await peer.get("the caller")!.left.promise;
+      return { kept };
+    }, { signal: caller.signal, variables });
+    for (const { answer } of peer.values()) answer.resolve();
+    await Promise.all(kept);
+
+    // One nobody waits for goes on when the request that made it is answered.
+    const { unawaited } = await during(t, headers, async () => {
+      const unawaited = wait("nobody");
+      await peer.get("nobody")!.reached.promise;
+      return { unawaited };
+    }, { variables });
+    peer.get("nobody")!.answer.resolve();
+    await unawaited;
+  }
+});
+
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
   const { ping, received } = await dependency(t);
   for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
@@ -355,6 +400,49 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await active;
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+});
+
+test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  const exited = t.mock.method(process, "exit", (() => {}) as typeof process.exit).mock;
+  for (const cut of [false, true]) {
+    const started = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<void>();
+    const handler = createMcpHandler(() => {
+      const server = new McpServer({ name: "app", version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
+      server.registerTool("work", {}, async ctx => {
+        started.resolve(ctx.mcpReq.signal);
+        await answer.promise;
+        return { content: [{ type: "text", text: "done" }] };
+      });
+      return server;
+    });
+    const origin = await start(t, { default: handler });
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp` } });
+    const work = () => app.tools.call({ name: "work", arguments: {} });
+    const working = work();
+    working.catch(() => {});
+    const signal = await started.promise;
+    const { closed } = await (await connectClient(t, `${origin}/mcp`)).listen({ toolsListChanged: true });
+    exited.resetCalls();
+    const exit = new Promise<void>(resolve => exited.mockImplementation((() => resolve()) as typeof process.exit));
+    process.emit("SIGTERM");
+    await closed;
+    t.mock.timers.tick(49_999);
+    await assert.rejects(work());
+    assert.deepEqual([signal.aborted, exited.callCount()], [false, 0]);
+    if (cut) {
+      t.mock.timers.tick(1);
+      await assert.rejects(working);
+      assert.equal(signal.aborted, true);
+    } else {
+      answer.resolve();
+      assert.partialDeepStrictEqual(await working, { content: [{ text: "done" }] });
+    }
+    await exit;
+  }
 });
 
 test("serve closes a connection whose request body the app left unread, and keeps one without a body", { timeout: 10000 }, async t => {
