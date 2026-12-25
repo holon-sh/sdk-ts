@@ -1,6 +1,6 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import { isInputRequiredResult, ProtocolError, type ClientExtension, type InputRequiredResult, type InputResponses } from "@modelcontextprotocol/client";
+import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
 import { base64, sha256 } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
 import type { File } from "./files.js";
@@ -29,36 +29,37 @@ export function written(args: unknown): { json: string; files: Map<string, File>
   return { json, files };
 }
 
-/** Returns arguments with the bytes of their files, once the server says that it takes them. */
-export async function inlined(args: Record<string, unknown> | undefined, { app, tool, connection, options }: { app: string; tool: string; connection: Connection | undefined; options: CallOptions }): Promise<Record<string, unknown> | undefined> {
+/**
+ * Returns arguments with their files, and whether those have their bytes. They go without while Holon's gateway still
+ * wants an account connected or an app allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
+ */
+export async function inlined(args: Record<string, unknown> | undefined, { label, connection, options }: { label: string; connection: Connection | undefined; options: CallOptions }): Promise<{ args: Record<string, unknown> | undefined; ready: boolean }> {
   const { json, files } = written(args);
-  if (!files.size) return args;
-  const refuse = (reason: string): never => { throw new Error(`${app}.${tool}: ${reason}; the tool was not called.`); };
+  if (!files.size) return { args, ready: true };
+  const refuse = (reason: string): never => { throw new Error(`${label}: ${reason}; the tool was not called.`); };
   if (!connection) return refuse("file arguments need an endpoint binding");
-  // A gateway that reads the tool's name asks here for the approvals its call needs.
-  const { capabilities } = await connection.client.request({ method: "server/discover", params: { _meta: { "sh.holon/tool": tool } } }, options);
-  const settings = capabilities.extensions?.[EXTENSION];
-  if (!isObject(settings) || settings.revision != null) return refuse("the server does not accept files");
-  const most = typeof settings.maxInlineBytes === "number" ? settings.maxInlineBytes : 0;
-  const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
-  if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);
+  let ready = true;
+  try {
+    const settings = (await connection.capabilities(options))?.extensions?.[EXTENSION];
+    if (!isObject(settings) || settings.revision != null) return refuse("the server does not accept files");
+    const most = typeof settings.maxInlineBytes === "number" ? settings.maxInlineBytes : 0;
+    const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
+    if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);
+  } catch (error) {
+    if (!ProtocolError.isInstance(error) || (error.code !== 1001 && error.code !== 1002)) throw error;
+    ready = false;
+  }
   const sent = new Map<unknown, FileInput>();
   for (const [place, file] of files) {
-    const name = baseName(file.name), digest = await sha256(file);
+    const name = baseName(file.name), digest = ready ? await sha256(file) : undefined;
     sent.set(place, {
       id: `file-${sent.size + 1}`,
       ...(name !== undefined && { name }),
       mimeType: file.type || "application/octet-stream",
       size: file.size,
       ...(digest !== undefined && { digest: { algorithm: "sha-256", value: digest } }),
-      ...(file.size > 0 && { data: await base64(file) }),
+      ...(ready && file.size > 0 && { data: await base64(file) }),
     });
   }
-  return JSON.parse(json, (_key, value: unknown) => sent.get(value) ?? value) as Record<string, unknown>;
-}
-
-/** Returns what a server asks before it says which files it takes, such as an approval, unless it was answered already. */
-export function asked(error: unknown, answered: InputResponses = {}): InputRequiredResult | undefined {
-  if (!ProtocolError.isInstance(error) || !isInputRequiredResult(error.data)) return undefined;
-  return Object.keys(error.data.inputRequests ?? {}).some(key => Object.hasOwn(answered, key)) ? undefined : error.data;
+  return { args: JSON.parse(json, (_key, value: unknown) => sent.get(value) ?? value) as Record<string, unknown>, ready };
 }

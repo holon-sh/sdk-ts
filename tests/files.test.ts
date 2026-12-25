@@ -256,33 +256,25 @@ test("a caller that does not declare the files extension is offered each functio
   ]);
 });
 
-test("a file's bytes wait for the consent that discovery asks for", { timeout: 10000 }, async t => {
-  const inputRequests = { allow: { method: "elicitation/create", params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" } } };
-  const consent = { error: { code: 1002, message: "Let caller act as you", data: { resultType: "input_required", inputRequests } } };
+test("a server that asks for consent at discovery gets a file's bytes only after consent", { timeout: 10000 }, async t => {
+  const consent = { error: { code: 1002, message: "Let caller act as you" } };
   const supported = { result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EXTENSION]: { maxInlineBytes: 1024 } } } } };
   let discovery: typeof consent | typeof supported | undefined;
   const sent: unknown[] = [];
   environment(t, { FILES_MCP_URL: await scripted(t, ({ method, params }) => {
-    if (method === "server/discover") {
-      assert.equal(params._meta?.["sh.holon/tool"], "save");
-      return discovery;
-    }
+    if (method === "server/discover") return discovery;
     sent.push((params.arguments?.file as { data?: string }).data);
-    return { result: { resultType: "complete", content: [] } };
+    if (params.inputResponses) return { result: { resultType: "complete", content: [] } };
+    return { result: { resultType: "input_required", inputRequests: { allow: { method: "elicitation/create", params: { mode: "url", message: "Let caller act as you", url: "https://console.example/delegations", elicitationId: "allow-1" } } } } };
   }) });
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
-  const file = new Blob(["hello"]);
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.save({ file }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
+    return client.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);
-  assert.deepEqual(sent, [btoa("hello")]);
+  assert.deepEqual(sent.splice(0), [undefined, Buffer.from("hello").toString("base64")]);
   await assert.rejects(save(undefined, { timeout: 150 }), /timed out/i);
-  await assert.rejects(save(consent), /Let caller act as you/);
-  discovery = consent;
-  const asked = await client.tools.call({ name: "save", arguments: { file } });
-  assert.deepEqual(asked.resultType === "input_required" && asked.inputRequests, inputRequests);
-  assert.equal(sent.length, 1);
+  assert.deepEqual(sent.splice(0), [undefined]);
 });
