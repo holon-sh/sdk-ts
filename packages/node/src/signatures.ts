@@ -339,12 +339,11 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   while (!existsSync(join(directory, "tsconfig.json")) && dirname(directory) !== directory) directory = dirname(directory);
   const config = join(directory, "tsconfig.json");
   if (!existsSync(config)) throw new Error(`reading functions from their types needs a tsconfig.json in ${root}`);
-  const excluded = (path: string): boolean => {
-    if (wanted) return false;
+  const included = (path: string): boolean => {
+    if (wanted) return true;
     const rel = relative(root, path);
-    return isAbsolute(rel) || /^\.\.(?:[/\\]|$)/.test(rel) || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path) || /(?:^|[/\\])(?:__tests__|tests?)[/\\]/.test(rel);
+    return !isAbsolute(rel) && !/^\.\.(?:[/\\]|$)/.test(rel) && !/(?:^|[/\\])(?:__tests__|tests?)[/\\]|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
   };
-  const failing = (path: string) => !wanted || path === wanted;
   const { ast } = typescript;
   const files: ReturnType<typeof readProjects> = new Map();
   const client = new typescript.api.API({ cwd: directory });
@@ -360,7 +359,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
       const own = program.getSourceFileNames()
         .filter(name => !/node_modules[/\\]/.test(relative(directory, name)))
         .map(name => resolve(name))
-        .filter(path => !excluded(path))
+        .filter(included)
         .map(path => ({ path, text: readFileSync(path, "utf8") }));
       const homes = new Set(program.getSourceFileNames()
         .filter(name => !/node_modules[/\\]/.test(name))
@@ -374,7 +373,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
           const found = /\bfn\b/.test(text) ? [...homes].map(home => read(typescript, project, home, program.getSourceFile(path)!)) : [];
           files.set(path, { text, signatures: Object.assign({}, ...found) });
         } catch (error) {
-          if (failing(path)) throw error;
+          if (!wanted || path === wanted) throw error;
         }
       }
       if (wanted && files.has(wanted)) return files;
