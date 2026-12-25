@@ -132,7 +132,7 @@ export async function prepare(args: Json | undefined, { label, connection, schem
 }
 
 function nameIn(uri: string): string | undefined {
-  try { return decodeURIComponent(new URL(uri).pathname); } catch { return undefined; }
+  try { return decodeURIComponent(new URL(uri).pathname.split("/").pop()!); } catch { return undefined; }
 }
 
 function embedded(part: CallToolResult["content"][number]): File[] {
