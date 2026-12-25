@@ -12,41 +12,35 @@ function orders() {
   return server;
 }
 
-const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] };
+const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] } as const;
 const identity = { name: "checkout", version: "1" };
 
-test("an explicit binding keeps one session and reconnects after close, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
+test("an explicit binding sends a server one request per call, clients declare on every request that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
-  const { endpoint } = await serve(t, orders, req => authorization.add(req.headers.authorization));
-  // Each new connection starts by discovering the server.
-  let connections = 0;
+  const requests: unknown[] = [];
+  const { endpoint } = await serve(t, orders, req => {
+    authorization.add(req.headers.authorization);
+    requests.push(req.headers["mcp-method"]);
+  });
   const capabilities: unknown[] = [];
-  const counting: typeof fetch = async (input, init) => {
-    if (typeof init?.body === "string") {
-      const { method, params } = JSON.parse(init.body);
-      if (method === "server/discover") connections += 1;
-      capabilities.push(params._meta[CLIENT_CAPABILITIES_META_KEY]);
-    }
+  const recording: typeof fetch = async (input, init) => {
+    if (typeof init?.body === "string") capabilities.push(JSON.parse(init.body).params._meta[CLIENT_CAPABILITIES_META_KEY]);
     return fetch(input, init);
   };
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: counting } });
-  await bound.orders.tools.get_order({ id: "a" });
-  await bound.orders.tools.get_order({ id: "b" });
-  assert.equal(connections, 1);
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, fetch: recording } });
+  await bound.orders.get_order({ id: "a" });
+  await bound.orders.get_order({ id: "b" });
+  assert.deepEqual(requests, ["tools/call", "tools/call"]);
   const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": {} } };
-  assert.deepEqual(capabilities, capabilities.map(() => declared));
-  await bound.orders.close();
-  await bound.orders.tools.get_order({ id: "c" });
-  assert.equal(connections, 2);
-  await bound.orders.close();
+  assert.deepEqual(capabilities, [declared, declared]);
   const apps = createApps(identity, { payments: null });
   process.env.PAYMENTS_MCP_URL = endpoint;
-  // payments has no contract: an untyped client that calls any tool without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
+  // payments has no contract: a client that calls any tool by name without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
   for (const [id, token, header] of [["d", "", undefined], ["e", "secret", "Bearer secret"]]) {
     process.env.PAYMENTS_MCP_TOKEN = token;
     authorization.clear();
-    await apps.payments.callTool({ name: "get_order", arguments: { id } });
+    await apps.payments.tools.call({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
 });
@@ -61,7 +55,7 @@ test("an environment-bound call reaches a 2026-07-28 server that refuses discove
     : { result: { resultType: "complete", content: [], structuredContent: { id: "a" } } }) });
   const { orders: app } = createApps(identity, { orders: contract });
   for (discover of [refuse, abandon]) {
-    const result = await app.callTool({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
+    const result = await app.tools.call({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
     assert.deepEqual(result.structuredContent, { id: "a" });
   }
 });
@@ -74,6 +68,6 @@ test("an environment-bound call follows no redirect, not even within its origin"
     res.writeHead(404).end();
   }));
   environment(t, { ORDERS_MCP_URL: endpoint });
-  await assert.rejects(createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } }));
+  await assert.rejects(createApps(identity, { orders: contract }).orders.tools.call({ name: "get_order", arguments: { id: "a" } }));
   assert.deepEqual(reached, []);
 });

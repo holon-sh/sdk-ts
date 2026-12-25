@@ -5,7 +5,7 @@ import type { Client } from "@modelcontextprotocol/client";
 import type { HolonFn, Sent } from "./app.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { endpointLink } from "./link.js";
-import { bindApps, ToolCallError, type EndpointBinding, type RuntimeClient, type ToolCallOptions } from "./runtime.js";
+import { bindApps, ToolCallError, type AppClient, type EndpointBinding, type ToolCallOptions, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
 /** Whose calls a test makes. */
@@ -31,9 +31,11 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
   : [input?: Input<In>, options?: TestCallOptions];
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
-export interface TestApp extends Pick<RuntimeClient, "callTool" | "listTools" | "close">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
+export interface TestApp extends Pick<AppClient<Untyped>, "tools">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
   /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
+  /** Stops serving the app. */
+  close(): Promise<void>;
 }
 
 /** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
@@ -66,7 +68,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
 
   const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
-    const result = await client.callTool({ name, arguments: input }, {
+    const result = await client.tools.call({ name, arguments: input }, {
       ...options,
       ...(confirm !== undefined && {
         elicit: ({ message }) => {
@@ -84,14 +86,12 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     return result.structuredContent ?? result.downloads?.[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
   };
   const close = async () => {
-    await Promise.all([client.close(), link.close()]);
     http.closeAllConnections();
     await new Promise(resolve => http.close(resolve));
   };
   return {
     call: call as TestApp["call"],
-    callTool: client.callTool,
-    listTools: client.listTools,
+    tools: client.tools,
     readResource: (params, options) => link.connected(options, ({ client }) => client.readResource(params, options)),
     getPrompt: (params, options) => link.connected(options, ({ client }) => client.getPrompt(params, options)),
     close,

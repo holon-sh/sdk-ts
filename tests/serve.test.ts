@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
+import { bindApps, createApps, type AppClient, type CompleteResult, type Untyped } from "holon-sh/runtime";
 import { load } from "holon-sh/serve";
 import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
@@ -163,8 +163,8 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     return server;
   });
   const inspect = async (origin: string, headers: Record<string, string>) => {
-    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
-    const [content] = (await app.callTool({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
+    const [content] = (await app.tools.call({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
     return content?.type === "text" && JSON.parse(content.text);
   };
   const inside = await start(t, { default: handler }, { HOLON_PLATFORM: "1" });
@@ -223,32 +223,33 @@ async function dependency(t: TestContext) {
     return server;
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
-  const { peer } = createApps(identity, { peer: null }, "app");
-  const ping = (client: RuntimeClient = peer) => client.callTool({ name: "ping", arguments: {} });
+  const apps = createApps(identity, { peer: null }, "app");
+  const ping = ({ peer }: { peer: AppClient<Untyped> } = apps) => peer.tools.call({ name: "ping", arguments: {} });
   const received = () => { const seen = [...sent]; sent.clear(); return seen; };
-  return { endpoint, peer, ping, received };
+  return { endpoint, apps, ping, received };
 }
 
 const asApp = ["- - - Bearer peer-secret"];
 
 test("a dependency call acts for the request's caller, actAs's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
-  const { endpoint, peer, ping, received } = await dependency(t);
-  assert.throws(() => peer.actAs("  "), TypeError);
+  const { endpoint, apps, ping, received } = await dependency(t);
+  assert.throws(() => apps.actAs("  "), TypeError);
+  for (const view of [apps.actAs("bob"), apps.asApp()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
   // No request is active here, and nothing in this process serves on Holon.
-  await ping(peer.actAs("bob"));
+  await ping(apps.actAs("bob"));
   assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
   await during(t, alice, async () => {
-    for (const [client, headers] of [
-      [peer, asAlice],
-      [peer.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
-      [peer.asApp(), asApp],
-      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
+    for (const [clients, headers] of [
+      [apps, asAlice],
+      [apps.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
+      [apps.asApp(), asApp],
+      [bindApps(identity, { peer: null }, { peer: { endpoint } }), ["- - - -"]],
     ] as const) {
-      await ping(client);
+      await ping(clients);
       assert.deepEqual(received(), headers);
     }
   });
@@ -260,10 +261,10 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
 });
 
 test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
-  const { peer, ping, received } = await dependency(t);
+  const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
   const { late } = await during(t, signedIn("alice"), async () => ({
-    late: [peer, peer.actAs("bob"), peer.asApp()].map(client => ended.promise.then(() => ping(client))),
+    late: [apps, apps.actAs("bob"), apps.asApp()].map(clients => ended.promise.then(() => ping(clients))),
   }));
   received();
   ended.resolve();
@@ -302,7 +303,8 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return server;
   });
   environment(t, { PEER_MCP_URL: endpoint });
-  const { peer } = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "room.said" }] } });
+  const { peer } = apps;
   const watch = (onChange = () => {}) => {
     const watching = peer.resources[uri].watch(onChange);
     watching.catch(() => {});
@@ -315,10 +317,10 @@ test("an environment-bound subscription or watch ends with its signed-in request
     const read = Promise.withResolvers<void>();
     const watching = watch(read.resolve);
     await read.promise;
-    const implicit = (await peer.ext.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
+    const implicit = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
     await said.emit({ eventId: "during", data: {} });
     assert.equal((await implicit.next()).value.eventId, "during");
-    const explicit = await peer.actAs("alice").ext.events.subscribe("room.said", {}, { signal: stop.signal });
+    const explicit = await apps.actAs("alice").peer.events.subscribe("room.said", {}, { signal: stop.signal });
     return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
   });
   assert.equal((await implicit.next()).done, true);

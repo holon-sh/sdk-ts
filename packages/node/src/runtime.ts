@@ -1,14 +1,14 @@
 import { isInputRequiredResult, ProtocolError } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool, ToolAnnotations } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, jsonSchemaValidator, JsonSchemaValidator, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, prepare } from "./ext/files.client.js";
-import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
-import { RESERVED, ToolCallError } from "./protocol.js";
-import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, Returns, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
+import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
+import { TAKEN, ToolCallError } from "./protocol.js";
+import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonClient, OwnClient, Returned, Returns, SessionClient, SubscribeOptions, Subscription, Task, ToolCall, ToolCallOptions, ToolResult, ToolClient } from "./protocol.js";
+export type { AppClient, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -20,8 +20,6 @@ export interface EndpointBinding {
   fetch?: typeof fetch;
   /** Optional X-Holon-Installation-UID routing header. */
   installationUID?: string;
-  /** Close the session after every call instead of keeping one connection open. */
-  scoped?: boolean;
 }
 type Binding = EndpointBinding | { session: ToolSession };
 /** The calling application. */
@@ -38,104 +36,89 @@ export interface Contract {
 }
 type Listed = { readonly name: string; readonly outputSchema?: object };
 type Contracts = Readonly<Record<string, Contract | null>>;
-type Arguments = Record<string, Record<string, unknown>>;
-type Results = Record<string, unknown>;
-/** A client whose inputs, outputs, resources and events have no types. */
-export type RuntimeClient = ToolClient<Arguments, Results, Results, Arguments, Results>;
-/** An environment-bound client whose inputs, outputs, resources and events have no types. */
-export type RuntimeHolonClient = HolonClient<Arguments, Results, Results, Arguments, Results>;
+type Names<L> = L extends ReadonlyArray<{ readonly name: infer N extends string }> ? N : never;
+type Named<C extends Contract | null> = C extends Contract ? {
+  inputs: Record<Names<C["tools"]>, Record<string, unknown>>;
+  outputs: Record<Names<C["tools"]>, unknown>;
+  returns: {};
+  resources: Record<Names<C["resources"]>, unknown>;
+  subscriptions: Record<Names<C["events"]>, Record<string, unknown>>;
+  occurrences: Record<Names<C["events"]>, unknown>;
+} : Untyped;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
-type Bound<B extends Binding> = B extends EndpointBinding ? RuntimeClient : SessionClient<RuntimeClient>;
+type Bound<B extends Binding, C extends Contract | null> = B extends EndpointBinding ? AppClient<Named<C>> : SessionClient<Named<C>>;
 /** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
 export interface ToolSession {
   callTool(request: CallToolRequest["params"], options?: CallToolRequestOptions): Promise<CallToolResult | InputRequiredResult>;
   readResource(request: ReadResourceRequest["params"], options?: CacheableRequestOptions): Promise<ReadResourceResult>;
 }
-/** Optional validation hook. */
+/** How `bindApps` makes its clients. */
 export interface CreateOptions {
-  /** JSON Schema validator factory. A check may set errors, which a failure reports. */
-  validator?: (schema: object) => { (value: unknown): boolean; errors?: unknown };
+  /** The JSON Schema validator that checks what a server returns against its contract. */
+  validator?: jsonSchemaValidator;
 }
 
-type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
-
-function defaultValidator(schema: object): Check {
-  const compiled = schemas.getValidator(schema);
-  const check: Check = value => {
-    if (value === undefined) {
-      check.errors = "missing structuredContent";
-      return false;
-    }
-    const { valid, errorMessage } = compiled(value);
-    check.errors = errorMessage;
-    return valid;
+/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. A client has a function for each tool of its app's contract, typed by name when the contract is written out. Under the app's own name are its functions, as calls to hand to another app. */
+export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
+  const clients = (override?: IdentityOverride) => {
+    const apps: Record<string, object> = Object.create(null);
+    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name, override)), contract);
+    if (own !== undefined) apps[own] = ownApp(own);
+    return apps;
   };
-  return check;
+  return Object.freeze(Object.assign(clients(), {
+    actAs: (subject: string, options?: { actor?: string }) => {
+      const trimmed = typeof subject === "string" ? subject.trim() : "";
+      if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
+      const rawActor = options?.actor?.trim();
+      return Object.freeze(clients({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
+    },
+    asApp: () => Object.freeze(clients({ kind: "app" })),
+  })) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering. Under the app's own name are its tools, as calls to hand to another app. An app without a contract gets an untyped client. */
-export function createApps<R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): { readonly [A in keyof R]: RuntimeHolonClient } & { readonly [A in O]: OwnClient<Arguments> } {
-  const apps: Record<string, RuntimeHolonClient | OwnClient<Arguments>> = Object.create(null);
-  for (const [name, contract] of Object.entries(requires)) {
-    const view = (override?: IdentityOverride) => client(endpointLink(identity, name, () => environment(name, override)), contract);
-    apps[name] = Object.freeze({
-      ...view(),
-      actAs: (subject: string, options?: { actor?: string }) => {
-        const trimmed = typeof subject === "string" ? subject.trim() : "";
-        if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
-        const rawActor = options?.actor?.trim();
-        return view({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined });
-      },
-      asApp: () => view({ kind: "app" }),
-    });
-  }
-  if (own !== undefined) apps[own] = ownClient(own);
-  return Object.freeze(apps) as ReturnType<typeof createApps<R, O>>;
-}
-
-/** Clients of the apps bound explicitly: a full client for an endpoint, which keeps one session open unless scoped is true, and a SessionClient for a session. Close persistent clients on shutdown. */
-export function bindApps<R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A]> } {
-  const apps: Record<string, SessionClient<RuntimeClient>> = Object.create(null);
+/** Clients of the apps bound explicitly: a full client for an endpoint, and a SessionClient for a session. */
+export function bindApps<const R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }, options?: CreateOptions): { readonly [A in keyof B]: Bound<B[A], A extends keyof R ? R[A] : null> } {
+  const apps: Record<string, object> = Object.create(null);
   for (const [name, binding] of Object.entries<Binding>(bindings)) {
     const link = "session" in binding ? hostedLink(name, binding.session) : endpointLink(identity, name, () => binding);
     apps[name] = client(link, requires[name] ?? null, options);
   }
-  return Object.freeze(apps) as { readonly [A in keyof B]: Bound<B[A]> };
+  return Object.freeze(apps) as ReturnType<typeof bindApps<R, B>>;
 }
 
-function client(link: EndpointLink, contract: Contract | null): RuntimeClient;
-function client(link: Link, contract: Contract | null, options?: CreateOptions): SessionClient<RuntimeClient>;
-function client(link: Link, contract: Contract | null, { validator = defaultValidator }: CreateOptions = {}): SessionClient<RuntimeClient> {
+function client(link: Link, contract: Contract | null, { validator = schemas }: CreateOptions = {}): SessionClient<Untyped> {
   const expect: Expect = (schema, label) => {
-    let check: Check | undefined;
+    let check: JsonSchemaValidator<unknown> | undefined;
     return value => {
       if (!schema) return;
-      check ??= validator(schema);
-      if (!check(value)) throw new Error(`Invalid ${label}: ${JSON.stringify(check.errors)}`);
+      const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= validator.getValidator(schema))(value);
+      if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
     };
   };
-  const { startTask, ...calls } = tools(link, contract, expect);
-  return Object.freeze({
-    ...calls,
-    resources: resources(link, contract, expect),
-    ...(!link.hosted && {
-      startTask,
-      getTask: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
-        const task = await connection.tasks().get(taskId, patient(options)) as Task;
-        return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
-      }, { tasks: true }),
-      updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) =>
-        link.connected(options, ({ client }) => client.request({ method: "tasks/update", params: { taskId, inputResponses } }, unchecked<Result>(), patient(options)), { tasks: true }),
-      cancelTask: (taskId: string, options?: CallOptions) =>
-        link.connected(options, ({ client }) => client.request({ method: "tasks/cancel", params: { taskId } }, unchecked<Result>(), patient(options)), { tasks: true }),
-      listTools: (options?: CallOptions) => link.connected(options, ({ client }) => client.listTools(undefined, patient(options))),
-      ext: Object.freeze({ events: events(link, contract, expect) }),
-      close: link.close,
-    }),
-  });
+  const { functions, call, start } = tools(link, contract, expect);
+  const prepare = prepareNamed(link.name);
+  return Object.freeze(Object.assign(Object.create(null), functions, link.hosted
+    ? { tools: Object.freeze({ call, prepare }), resources: resources(link, contract, expect) } satisfies SessionClient<Untyped>
+    : {
+      tools: Object.freeze({
+        list: async (options?: CallOptions) => (await link.connected(options, ({ client }) => client.listTools(undefined, patient(options)))).tools,
+        call,
+        prepare,
+      }),
+      tasks: Object.freeze({
+        start,
+        get: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
+          const task = await connection.tasks().get(taskId, patient(options)) as Task;
+          return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
+        }, { tasks: true }),
+        update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, connection => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
+        cancel: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
+      }),
+      resources: resources(link, contract, expect),
+      events: events(link, contract, expect),
+    } satisfies Protocol<Untyped>));
 }
-
-const reserved = new Set<string>(RESERVED);
 
 const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
   typeof value === "object" && value !== null && "resultType" in value && value.resultType === "task";
@@ -144,7 +127,7 @@ const HEADER_MISMATCH = -32020;
 
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 
-function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "startTask" | "tools"> {
+function tools(link: Link, contract: Contract | null, expect: Expect) {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
@@ -160,7 +143,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
       let next: typeof request = { ...request, arguments: args };
       let refreshed = false;
       const send = async (): Promise<WireToolResult> => {
-        const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as Tool }) };
+        const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
         if (!connection || !acceptTask) return client.callTool(next, sent);
         const outcome = await connection.tasks().callTool(next, sent);
         return outcome.kind === "task" ? outcome.task : outcome.result;
@@ -191,23 +174,23 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         if (finish && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
-    }, acceptTask ? { tasks: true } : undefined);
+    }, { tasks: acceptTask });
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
     if (!result.isError) tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
-  const checked = (...call: Parameters<typeof invoke>) => {
+  const checked = async (...call: Parameters<typeof invoke>) => {
     const [{ name: tool }] = call;
     const { readOnlyHint, destructiveHint } = contract?.annotations?.[tool] ?? {};
     // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
     if (!readOnlyHint && (readOnlyHint ?? destructiveHint) !== undefined) checkCall(`${name}.${tool}`, destructiveHint === false ? "write" : "destructive");
     return invoke(...call);
   };
-  const callTool = ((request, options) => checked(request, options)) as RuntimeClient["callTool"];
-  const startTask = ((request, options) => checked(request, options, true)) as RuntimeClient["startTask"];
-  const tools: Record<string, RuntimeClient["tools"][string]> = Object.create(null);
-  for (const [toolName, { definition }] of definitions) if (!reserved.has(toolName)) {
-    const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => callTool({ name: toolName, arguments: input }, options).then(result => {
+  const call = ((request, options) => checked(request, options)) as Protocol<Untyped>["tools"]["call"];
+  const start = ((request, options) => checked(request, options, true)) as Protocol<Untyped>["tasks"]["start"];
+  const functions: Record<string, Tool<Record<string, unknown>, unknown>> = Object.create(null);
+  for (const [toolName, { definition }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
+    const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => call({ name: toolName, arguments: input }, options).then(result => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
         case "text": return result.content.length ? result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n") : undefined;
@@ -216,14 +199,14 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     });
-    tools[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
+    functions[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
-  return { startTask, callTool, tools: Object.freeze(tools) };
+  return { functions, call, start };
 }
 
-function resources(link: Link, contract: Contract | null, expect: Expect): SessionClient<RuntimeClient>["resources"] {
+function resources(link: Link, contract: Contract | null, expect: Expect): SessionClient<Named<Contract>>["resources"] {
   const { name } = link;
-  const resources: Record<string, SessionClient<RuntimeClient>["resources"][string]> = Object.create(null);
+  const resources: Record<string, SessionClient<Named<Contract>>["resources"][string]> = Object.create(null);
   for (const { name: uri, outputSchema } of contract?.resources ?? []) {
     const check = expect(outputSchema, `contents from ${name} ${uri}`);
     const parse = (result: ReadResourceResult): unknown => {
@@ -273,7 +256,9 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
 }
 
 const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => ({ app, name, arguments: input });
+const prepareNamed = (app: string): Protocol<Untyped>["tools"]["prepare"] => request => toolCall(app, request.name)(request.arguments);
 
-function ownClient(app: string): OwnClient<Arguments> {
-  return Object.freeze({ tools: new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !reserved.has(name) ? { prepare: toolCall(app, name) } : undefined }) });
+function ownApp(app: string): OwnApp<Untyped> {
+  const namespaces = Object.freeze({ __proto__: null, tools: Object.freeze({ prepare: prepareNamed(app) }) });
+  return new Proxy(namespaces, { get: (own, name) => typeof name === "symbol" || Object.hasOwn(TAKEN, name) ? Reflect.get(own, name) : { prepare: toolCall(app, name) } });
 }
