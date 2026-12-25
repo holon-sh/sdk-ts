@@ -90,17 +90,17 @@ export async function serve(app: App): Promise<Server> {
 export function handle({ default: handler, frontend = handler.frontend }: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
   return (req, res) => {
-    const answered = respond(handler, platform, directory, req, res).catch((error: unknown) => {
+    void respond(handler, platform, directory, req, res).catch((error: unknown) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });
     if (streamed.has(String(req.headers["mcp-method"]))) return;
-    // A request whose connection has closed can't be answered, and one queued behind another never ends then.
+    // A request is over once its answer is sent or its connection has closed, which is all that one queued behind another is told.
     const { socket } = req;
     const over = new Promise<void>(resolve => {
       socket.once("close", resolve);
-      void answered.then(() => {
+      res.once("finish", () => {
         socket.off("close", resolve);
         resolve();
       });
