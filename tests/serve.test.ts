@@ -11,7 +11,6 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
-import { EXTENSION } from "holon-sh/ext/files";
 import { load } from "holon-sh/serve";
 import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
@@ -219,23 +218,20 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
 async function dependency(t: TestContext) {
   const sent = new Set<string>();
   const { endpoint } = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
-    server.registerTool("ping", {}, () => ({ content: [], _meta: { [EXTENSION]: { downloads: [
-      { name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" },
-      { mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" },
-    ] } } }));
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("ping", {}, () => ({ content: [] }));
     return server;
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const { peer } = createApps(identity, { peer: null }, "app");
-  const ping = async (client: RuntimeClient = peer) => await client.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
+  const ping = (client: RuntimeClient = peer) => client.callTool({ name: "ping", arguments: {} });
   const received = () => { const seen = [...sent]; sent.clear(); return seen; };
   return { endpoint, peer, ping, received };
 }
 
 const asApp = ["- - - Bearer peer-secret"];
 
-test("a dependency call acts for the request's caller, actAs's subject, or the app, an explicit binding for none of them, and a file whose target omits credentials is fetched without any", { timeout: 10000 }, async t => {
+test("a dependency call acts for the request's caller, actAs's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
   const { endpoint, peer, ping, received } = await dependency(t);
   assert.throws(() => peer.actAs("  "), TypeError);
   // No request is active here, and nothing in this process serves on Holon.
@@ -252,11 +248,8 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
       [peer.asApp(), asApp],
       [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
     ] as const) {
-      const [, label] = (await ping(client)).downloads!;
+      await ping(client);
       assert.deepEqual(received(), headers);
-      // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#credentials
-      await assert.rejects(label.blob(), /HTTP/);
-      assert.deepEqual(received(), ["- - - -"]);
     }
   });
 
@@ -269,16 +262,14 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
 test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
   const { peer, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
-  const { late, download } = await during(t, signedIn("alice"), async () => ({
+  const { late } = await during(t, signedIn("alice"), async () => ({
     late: [peer, peer.actAs("bob"), peer.asApp()].map(client => ended.promise.then(() => ping(client))),
-    download: (await ping()).downloads![0]!,
   }));
   received();
   ended.resolve();
   await assert.rejects(late[0]!, /after its request has ended/);
   await Promise.all(late.slice(1));
   assert.deepEqual(received().sort(), [...asApp, "bob - - Bearer peer-secret"]);
-  await during(t, signedIn("bob"), () => assert.rejects(download.blob(), /after its request has ended/));
 
   const controller = new AbortController();
   await during(t, signedIn("alice"), request => new Promise<void>(resolve => {

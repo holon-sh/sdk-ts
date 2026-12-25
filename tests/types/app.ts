@@ -1,4 +1,5 @@
 import { App, ask, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
+import type { File } from "holon-sh/ext/files";
 import { testApp } from "holon-sh/testing";
 
 interface Order {
@@ -24,6 +25,8 @@ app.fn.read(count, { idempotent: true });
 app.fn.read(greet, { content: (text: string) => text });
 // @ts-expect-error
 app.fn.read(count, { destructive: false });
+// @ts-expect-error
+app.fn.read((): File => new Blob(), { content: () => "Exported." });
 // @ts-expect-error
 app.fn(remove, { confirm: () => {} });
 // @ts-expect-error

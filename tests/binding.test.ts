@@ -6,7 +6,6 @@ import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { EXTENSION } from "holon-sh/ext/files";
 import { environment, listen, scripted, serve, type Message } from "./helpers.ts";
 
 function orders() {
@@ -37,7 +36,7 @@ test("an explicit binding keeps one session and reconnects after close, clients 
   await bound.orders.tools.get_order({ id: "a" });
   await bound.orders.tools.get_order({ id: "b" });
   assert.equal(connections, 1);
-  const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": { upload: {}, download: {} } } };
+  const declared = { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": {} } };
   assert.deepEqual(capabilities, capabilities.map(() => declared));
   await bound.orders.close();
   await bound.orders.tools.get_order({ id: "c" });
@@ -88,16 +87,14 @@ test("a call reads a result sent under a reason phrase outside ASCII", { timeout
   assert.deepEqual(result.structuredContent, { id: "a" });
 });
 
-const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };
-
-test("an environment-bound call reaches a 2026-07-28 server that refuses discovery, or leaves it unanswered until the caller aborts, with a file in its result", { timeout: 10000 }, async t => {
+test("an environment-bound call reaches a 2026-07-28 server that refuses discovery, or leaves it unanswered until the caller aborts", { timeout: 10000 }, async t => {
   const caller = new AbortController();
   const refuse = () => ({ error: { code: 1001, message: "Connect your account to continue." } });
   const abandon = () => { caller.abort(); return undefined; };
   let discover: typeof refuse | typeof abandon;
   environment(t, { ORDERS_MCP_URL: await scripted(t, ({ method }) => method === "server/discover"
     ? discover()
-    : { result: { resultType: "complete", content: [], structuredContent: { id: "a" }, _meta: labelled } }) });
+    : { result: { resultType: "complete", content: [], structuredContent: { id: "a" } } }) });
   const { orders: app } = createApps(identity, { orders: contract });
   for (discover of [refuse, abandon]) {
     const result = await app.callTool({ name: "get_order", arguments: { id: "a" } }, { signal: caller.signal });
