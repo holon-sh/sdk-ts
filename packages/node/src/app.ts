@@ -378,7 +378,10 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       const given = inputSchema ? [input] : [];
       const returned = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context())) : null;
       if (returned === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
-      if (returned !== null) {
+      if (returned === null) {
+        const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
+        if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
+      } else {
         const asked = typeof returned === "string" ? ask(returned) : returned;
         if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
         if (!raw.mcpReq.envelope && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);

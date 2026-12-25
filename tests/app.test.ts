@@ -337,7 +337,8 @@ test("a caller accepts by typing the text asked for, and is asked nothing when c
   t.mock.method(console, "error", () => {});
   const { call, callTool, close } = await testApp(vault);
   t.after(close);
-  assert.partialDeepStrictEqual(await callTool({ name: "unlock", arguments: {} }), {
+  const asked = await callTool({ name: "unlock", arguments: {} }) as { requestState?: string };
+  assert.partialDeepStrictEqual(asked, {
     inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
   });
   for (const typed of [undefined, "Unlock"]) await assert.rejects(call(unlock, {}, { confirm: "Unlock the vault?", typed }), /unlock was not confirmed, so it did nothing\. Type unlock to confirm\.$/);
@@ -345,6 +346,10 @@ test("a caller accepts by typing the text asked for, and is asked nothing when c
   assert.equal(unlocked, 0);
   await call(unlock, {}, { confirm: "Unlock the vault?", typed: "unlock" });
   asking = null;
+  for (const action of ["decline", "cancel"] as const) {
+    assert.partialDeepStrictEqual(await callTool({ name: "unlock", arguments: {}, requestState: asked.requestState, inputResponses: { confirm: { action } } }), { isError: true }, action);
+  }
+  assert.equal(unlocked, 1);
   await call(unlock);
   assert.equal(unlocked, 2);
 });
