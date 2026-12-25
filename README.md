@@ -136,34 +136,33 @@ It serves MCP at `/mcp` and your app's frontend at every other path. It listens 
 
 ## The caller and the origin
 
-`getContext` tells a tool who called it and which address the app was reached at. Use the address to build links that work wherever the app runs:
+A function's `Context` tells it who called and which address the app was reached at. Use the address to build links that work wherever the app runs:
 
 ```ts
-import { getContext } from "holon-sh/context";
+import { App, type Context } from "holon-sh/app";
 
-server.registerTool("share", { description: "Links to the page" }, ctx => {
-  const { principal, origin } = getContext(ctx.http);
-  return { content: [{ type: "text", text: `${origin}/?by=${principal?.subject}` }] };
-});
+const app = new App();
+export default app;
+
+/** Link to the page. */
+export const share = app.fn.read(({ principal, origin }: Context): string => `${origin}/?by=${principal?.subject ?? "guest"}`);
 ```
 
-`principal` is the signed-in user, or null when there is none.
+`principal` is the signed-in user, or null when there is none. Outside a function, such as in a resource, `getContext` from `holon-sh/context` reads both from the MCP SDK's `ctx.http`.
 
 ## A page in MCP Apps hosts
 
-An MCP Apps host can show your app's page next to a tool's result. Build the page as one HTML file, then attach it with `holon-sh/page` to the tools that should open it:
+An MCP Apps host can show your app's page next to a function's result. Give the app the page that [`holon-ui`](https://github.com/holon-sh/sdk-ui#building-the-page) built, and `page: true` to the functions that should open it:
 
 ```ts
-import { createPage } from "holon-sh/page";
+const app = new App({ page: new URL("./dist/", import.meta.url) });
+export default app;
 
-const page = createPage(new URL("./dist/mcp/index.html", import.meta.url));
-
-function createServer() {
-  const server = new McpServer({ name: "foo", version: "0.1.0" }, { extensions: [page] });
-  server.registerTool("open", { description: "Opens the page", _meta: page.meta }, open);
-  return server;
-}
+/** List the orders. */
+export const list_orders = app.fn.read((): { orders: Order[] } => ({ orders }), { page: true });
 ```
+
+With `page: { visibility: ["app"] }`, hosts keep the function from their model and leave it to the page. Other clients can still call it.
 
 ## Community
 
