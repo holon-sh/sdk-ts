@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
@@ -37,7 +38,7 @@ const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype),
 
 const DEEPEST = 64;
 
-const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType & FileRules }> = {
+const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType & Partial<FileRules> }> = {
   integer: { on: "number", schema: () => ({ type: "integer" }) },
   minimum: { on: "number", schema: values => ({ minimum: Math.max(...values.map(Number)) }) },
   maximum: { on: "number", schema: values => ({ maximum: Math.min(...values.map(Number)) }) },
@@ -80,41 +81,39 @@ const FILE_INPUT: JsonSchemaType = {
 
 const literalsOf = (schema: JsonSchemaType) => ("const" in schema ? [schema.const] : schema.enum);
 const kindsOf = (schema: JsonSchemaType) => literalsOf(schema)?.map(value => typeof value as string) ?? (schema.type && [schema.type === "integer" ? "number" : schema.type]);
-const memberOf = ({ properties = {}, additionalProperties = true }: JsonSchemaType, key: string) => (Object.hasOwn(properties, key) ? properties[key]! : additionalProperties);
+const ANYTHING: JsonSchemaType = {};
+const memberOf = ({ properties = {}, additionalProperties = ANYTHING }: JsonSchemaType, key: string) => (Object.hasOwn(properties, key) ? properties[key]! : additionalProperties);
+const rulesOf = (schema: JsonSchemaType) => ("x-mcp-file" in schema ? schema["x-mcp-file"] as Partial<FileRules> : undefined);
+const isStated = (most: number | undefined): most is number => Number.isSafeInteger(most) && most! > 0;
 
-function mistakesFile(branches: JsonSchemaType[], resolve: (schema: JsonSchemaType) => JsonSchemaType): boolean {
-  const met = new Map<JsonSchemaType, Map<JsonSchemaType, boolean>>();
+const APART = 0, ALIKE = 1, MISTAKEN = 2;
 
-  function overlap(one: JsonSchemaType | boolean, other: JsonSchemaType | boolean): boolean {
-    if (typeof one !== "object" || typeof other !== "object") return one !== false && other !== false;
+function mistakesFile(branches: NonNullable<JsonSchemaType["anyOf"]>, resolve: (schema: JsonSchemaType) => JsonSchemaType): boolean {
+  const met = new Map<JsonSchemaType, Map<JsonSchemaType, number>>();
+
+  function compare(one: JsonSchemaType | boolean, other: JsonSchemaType | boolean): number {
+    if (typeof one !== "object" || typeof other !== "object") return APART;
     const [a, b] = [resolve(one), resolve(other)];
-    const known = met.get(a) ?? new Map<JsonSchemaType, boolean>();
+    const known = met.get(a) ?? new Map<JsonSchemaType, number>();
     met.set(a, known);
-    if (!known.has(b)) known.set(b, true).set(b, compare(a, b));
+    if (!known.has(b)) known.set(b, ALIKE).set(b, shared(a, b));
     return known.get(b)!;
   }
 
-  function compare(a: JsonSchemaType, b: JsonSchemaType): boolean {
-    if (a.anyOf) return a.anyOf.some(part => overlap(part, b));
-    if (b.anyOf) return b.anyOf.some(part => overlap(a, part));
-    const [kinds, others] = [kindsOf(a), kindsOf(b)];
-    if (!kinds || !others) return true;
-    if (!kinds.some(kind => others.includes(kind))) return false;
-    const [values, rest] = [literalsOf(a), literalsOf(b)];
-    if (values && rest) return values.some(value => rest.includes(value));
-    if (a.items && b.items) return overlap(a.items, b.items);
-    return [...(a.required ?? []), ...(b.required ?? [])].every(key => overlap(memberOf(a, key), memberOf(b, key)));
+  function shared(a: JsonSchemaType, b: JsonSchemaType): number {
+    if (a.anyOf) return Math.max(...a.anyOf.map(part => compare(part, b)));
+    if (b.anyOf) return Math.max(...b.anyOf.map(part => compare(a, part)));
+    for (const of of [kindsOf, literalsOf]) {
+      const [some, others] = [of(a), of(b)];
+      if (some && others && !some.some(each => others.includes(each))) return APART;
+    }
+    const members = new Map(Object.keys({ ...a.properties, ...b.properties }).map(key => [key, compare(memberOf(a, key), memberOf(b, key))]));
+    if ([...(a.required ?? []), ...(b.required ?? [])].some(key => members.get(key) === APART)) return APART;
+    const items = a.items || b.items ? compare(a.items ?? ANYTHING, b.items ?? ANYTHING) : ALIKE;
+    return isDeepStrictEqual(rulesOf(a), rulesOf(b)) ? Math.max(ALIKE, items, ...members.values()) : MISTAKEN;
   }
 
-  function takesFile(schema: JsonSchemaType | boolean | undefined, seen = new Set<JsonSchemaType>()): boolean {
-    if (typeof schema !== "object") return false;
-    const held = resolve(schema);
-    if (seen.has(held)) return false;
-    seen.add(held);
-    return "x-mcp-file" in held || [held.items, held.additionalProperties, ...(held.anyOf ?? []), ...Object.values(held.properties ?? {})].some(part => takesFile(part, seen));
-  }
-
-  return branches.some((one, index) => branches.slice(index + 1).some(other => (takesFile(one) || takesFile(other)) && overlap(one, other)));
+  return branches.some((one, index) => branches.slice(index + 1).some(other => compare(one, other) === MISTAKEN));
 }
 
 function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, source: Ast.SourceFile): Signatures {
@@ -170,7 +169,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return holder && ast.isVariableDeclaration(holder) && ast.isVariableDeclarationList(holder.parent) && holder.parent.declarations[0] === holder ? holder.parent.parent : holder;
   }
 
-  function constrained(base: JsonSchemaType, type: Api.Type, where: string, kind = base.type ?? typeof base.const): JsonSchemaType & FileRules {
+  function constrained(base: JsonSchemaType, type: Api.Type, where: string, kind = base.type ?? typeof base.const): JsonSchemaType & Partial<FileRules> {
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     if (!constraints) return base;
     const schema: JsonSchemaType = { ...base };
@@ -198,9 +197,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const isHidden = (node: Ast.Node | undefined) =>
     Boolean(node && (ast.isPropertyDeclaration(node) || ast.isParameterDeclaration(node)) && ast.getCombinedModifierFlags(node) & (ast.ModifierFlags.Private | ast.ModifierFlags.Protected));
 
-  function objectOf(root: Api.Type, place: string, sending: boolean): JsonSchemaType {
+  function objectOf(root: Api.Type, place: string, sending: boolean): [schema: JsonSchemaType, files: number] {
     const defs = new Map<Api.Type, { name?: string; schema?: JsonSchemaType }>();
-    const unions: [where: string, branches: JsonSchemaType[]][] = [];
     let unnamed = 0;
     const free = (type: Api.Type) => {
       const name = type.getSymbol()?.name;
@@ -245,7 +243,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
             ? { type: "boolean" }
             : { ...(kinds.size === 1 && { type: [...kinds][0] }), enum: literals };
         const anyOf = [...(literals.length ? [named] : []), ...schemas.filter(schema => !("const" in schema))];
-        unions.push([where, anyOf]);
         return anyOf.length === 1 ? anyOf[0]! : { anyOf };
       }
 
@@ -304,10 +301,31 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       refuse(place, `must be an object (or union of objects)${sending ? ", string, or void; return a list in an object, such as { items: Item[] }" : " of named arguments"}`);
     }
     const resolve = (each: JsonSchemaType) => [...defs.values()].find(({ name }) => name && each.$ref === `#/$defs/${name}`)?.schema ?? each;
-    if (refused.size === before) for (const [where, branches] of unions) {
-      if (mistakesFile(branches, resolve)) refuse(where, "a file could be read as another type of this union; wrap each type in an object with a required property that only it has");
+    const totals = new Map<JsonSchemaType, number | undefined>();
+    const nested = new Set<JsonSchemaType>();
+
+    function bytesOf(schema: JsonSchemaType | boolean | undefined, where: string): number {
+      if (typeof schema !== "object") return 0;
+      const held = resolve(schema);
+      const rules = rulesOf(held);
+      if (rules) return isStated(rules.maxSize) ? rules.maxSize : (refuse(where, "a File needs its largest size in bytes; add & MaxSize<N>"), 1);
+      if (totals.has(held)) return totals.get(held) ?? (nested.add(held), 0);
+      totals.set(held, undefined);
+      const { anyOf = [], items, maxItems, properties = {}, additionalProperties } = held;
+      const branches = anyOf.map(branch => bytesOf(branch, where));
+      if (branches.some(Boolean) && mistakesFile(anyOf, resolve)) refuse(where, "a file could be read as another type of this union; wrap each type in an object with a required property that only it has");
+      const item = bytesOf(items, `${where}[]`);
+      if (item && !isStated(maxItems)) refuse(where, "a list of files needs its largest length; add & MaxItems<N>");
+      const unlisted = bytesOf(additionalProperties, `${where}[key]`);
+      const members = Object.entries(properties).map(([name, property]) => bytesOf(property, `${where}.${name}`));
+      const total = members.reduce((sum, member) => sum + member, Math.max(0, ...branches) + item * (maxItems ?? 1) + unlisted);
+      if (unlisted || (total && nested.has(held))) refuse(where, "nothing says how many files this type holds; use a list of files & MaxItems<N>");
+      totals.set(held, total);
+      return total;
     }
-    return { type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) };
+
+    const files = refused.size === before ? bytesOf(schema, place) : 0;
+    return [{ type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files];
   }
 
   const brandOf = (type: Api.Type, member: string): Api.Type | undefined => {
@@ -361,7 +379,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     }
     const [input, extra] = parameters;
     if (extra) refuse(name, "second parameter must be Context");
-    if (input) signature.inputSchema = objectOf(input, `${name} input`, false);
+    if (input) {
+      const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
+      Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
+    }
 
     const returned = checker.getReturnTypeOfSignature(callable);
     const result = checker.getAwaitedType(returned) ?? returned;
@@ -376,7 +397,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     } else if (!ast.isFunctionLike(declared) || !declared.type) {
       refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
     } else {
-      signature.outputSchema = objectOf(result, `${name} result`, true);
+      [signature.outputSchema] = objectOf(result, `${name} result`, true);
     }
     return signature;
   }

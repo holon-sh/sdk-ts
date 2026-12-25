@@ -14,5 +14,5 @@ export interface File {
 /** Restricts a `File` a function takes to media types, such as "image/*", or to names that end as given, such as ".heic". */
 export type Accept<T extends string> = Constraint<"accept", T>;
 
-/** Restricts a `File` a function takes to at most `N` bytes. */
+/** Restricts a `File` a function takes to at most `N` bytes. No function takes a `File` without it. */
 export type MaxSize<N extends number> = Constraint<"maxSize", N>;

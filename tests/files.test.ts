@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
-import { App } from "holon-sh/app";
+import { App, type MaxItems } from "holon-sh/app";
 import type { Accept, File, MaxSize } from "holon-sh/ext/files";
 import { bindApps, createApps, type CompleteResult, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -93,15 +93,15 @@ test("the files a result embeds are its downloads, by the base name in their URI
   assert.equal(await read(result.downloads?.[0]), "a,b\n1,2");
 });
 
-const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums", handler: { maxRequestBodySize: 99 } });
+const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
 type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
 interface Page { scan: Photo }
 let ran = 0;
 
 /** Add photos to an album. */
-const add = album.fn.write(async ({ photos, pages = {}, note }: { photos: (Photo | string)[]; pages?: Record<string, Page>; note?: File | null }): Promise<{ added: string[] }> => {
+const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo | string)[] & MaxItems<3>; pages?: Page[] & MaxItems<1>; note?: File & MaxSize<4> | null }): Promise<{ added: string[] }> => {
   ran += 1;
-  const all = [...photos, ...Object.values(pages).map(({ scan }) => scan), ...(note ? [note] : [])];
+  const all = [...photos, ...pages.map(({ scan }) => scan), ...(note ? [note] : [])];
   return { added: await Promise.all(all.map(async photo => typeof photo === "string" ? photo : `${photo.name} ${photo.type} ${photo.size} ${await read(photo)}`)) };
 }, {
   confirm: ({ photos: [first], note }) => {
@@ -111,7 +111,7 @@ const add = album.fn.write(async ({ photos, pages = {}, note }: { photos: (Photo
 });
 
 /** Copy a file. */
-const copy = album.fn.read(({ file }: { file: File; padding?: string }): File => file);
+const copy = album.fn.read(({ file }: { file: File & MaxSize<4000000>; more?: (File & MaxSize<1000000>)[] & MaxItems<2>; padding?: string }): File => file);
 
 /** Export a page. */
 const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([new Uint8Array(bytes)]));
@@ -119,8 +119,13 @@ const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([ne
 /** Say how many calls ran. */
 const count = album.fn.read((): { ran: number } => ({ ran }));
 
-async function serving(t: TestContext) {
-  const client = await testApp(album);
+const archive = new App({ name: "com.example/archive", version: "0.1.0", description: "An archive", handler: { maxRequestBodySize: 1_000_000 } });
+
+/** Keep a file. */
+const keep = archive.fn.write((input: { file: File & MaxSize<1>; padding: string }): void => {});
+
+async function serving(t: TestContext, app = album) {
+  const client = await testApp(app);
   t.after(() => client.close());
   return client;
 }
@@ -139,35 +144,36 @@ test("a function takes files at any depth of its input, and its confirm sees onl
   const logged = t.mock.method(console, "error", () => {});
   const client = await serving(t);
   const asked = { confirm: "Add a.jpg, image/jpeg, 5 bytes?" };
-  const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new globalThis.File([], "c.HEIC")], pages: { one: { scan: new globalThis.File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) } }, note: null }, asked);
+  const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new globalThis.File([], "c.HEIC")], pages: [{ scan: new globalThis.File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
   assert.deepEqual(added, ["a.jpg image/jpeg 5 alpha", "b", "c.HEIC application/octet-stream 0 ", "d.pdf application/pdf;version=2 5 delta"]);
   await assert.rejects(client.call(add, { photos: ["b"], note: jpeg("n.jpg", "note") }), /add failed/);
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /confirm cannot read a file/);
 });
 
-test("a returned file is embedded in the result, and one too large is an error", async t => {
+test("a returned file is embedded in the result, whatever its size", async t => {
   const client = await serving(t);
   const copied = await client.callTool({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
   assert.deepEqual(copied.content, [
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
   ]);
-  const { type, size, stream } = await client.call(print, { bytes: 8388608 });
-  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 8388608, 8388608]);
-  await assert.rejects(client.call(print, { bytes: 8388609 }), /print ran, but the file it returned is 8388609 bytes, over the limit of 8388608/);
+  const { type, size, stream } = await client.call(print, { bytes: 9_000_000 });
+  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
 });
 
-test("a call holds as many bytes of files as the app says it takes, beside its other arguments, and no more", async t => {
-  const client = await serving(t);
+test("an app takes the most bytes of files that one of its functions declares, beside the other arguments, and no more", async t => {
   const connected = await connectClient(t, `${await start(t, { default: album })}/mcp`);
-  const { maxInlineBytes } = connected.getServerCapabilities()?.extensions?.[EXTENSION] as { maxInlineBytes: number };
-  const id = { id: "a", mimeType: "text/plain" };
-  const data = (size: number) => ({ size, data: Buffer.alloc(size, "a").toString("base64") });
-  const large = await connected.callTool({ name: "copy", arguments: { file: { ...id, ...data(maxInlineBytes) }, padding: "a".repeat(4_000_000) } });
-  assert.deepEqual((large.content as object[])[0], { type: "text", text: `file (text/plain, ${maxInlineBytes} bytes)` });
-  const over = await connected.callTool({ name: "copy", arguments: { file: { ...id, ...data(maxInlineBytes + 1) } } });
-  assert.match(JSON.stringify(over.content), /copy did nothing: the files are 8388609 bytes in total, over the limit of 8388608/);
-  await assert.rejects(client.call(copy, { file: new Blob([new Uint8Array(maxInlineBytes + 1)]) }), /the tool was not called/);
+  assert.deepEqual(connected.getServerCapabilities()?.extensions?.[EXTENSION], { maxInlineBytes: 6_000_000 });
+  const file = (id: string, size: number) => ({ id, mimeType: "text/plain", size, data: Buffer.alloc(size, "a").toString("base64") });
+  const most = { file: file("a", 4_000_000), more: [file("b", 1_000_000), file("c", 1_000_000)] };
+  const taken = await connected.callTool({ name: "copy", arguments: { ...most, padding: "a".repeat(4_000_000) } });
+  assert.deepEqual((taken.content as object[])[0], { type: "text", text: "file (text/plain, 4000000 bytes)" });
+  for (const over of [{ file: file("a", 4_000_001) }, { more: [most.more[0], file("c", 1_000_001)] }, { more: [...most.more, file("d", 1)] }]) {
+    assert.equal((await connected.callTool({ name: "copy", arguments: { ...most, ...over } })).isError, true);
+  }
+  const limited = await serving(t, archive);
+  await limited.call(keep, { file: new Blob(["a"]), padding: "a".repeat(900_000) });
+  await assert.rejects(limited.call(keep, { file: new Blob(["a"]), padding: "a".repeat(1_000_000) }), /1000000/);
 });
 
 test("a call whose files are not what the function takes does nothing", async t => {
@@ -178,7 +184,7 @@ test("a call whose files are not what the function takes does nothing", async t 
     [[photo, photo], 'two files have the id "a"'],
     [[{ ...photo, size: 17 }], '"a.jpg" is 17 bytes, over the limit of 16'],
     [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf or image/*'],
-    [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline, up to 8388608 bytes in total'],
+    [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline'],
     [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
     [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
   ] as const) {

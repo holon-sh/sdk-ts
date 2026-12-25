@@ -13,6 +13,7 @@ const served = { _meta: { "io.modelcontextprotocol/serverInfo": { name: "packer"
 const answer = { size: { action: "accept", content: { size: "small" } } } as const;
 const label = "label\n";
 const file = { type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } };
+const bare = { ...task, status: "completed", result: {} };
 const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [file] } };
 
 interface Row {
@@ -45,6 +46,12 @@ const rows: Row[] = [
     returns: label,
   },
   {
+    name: "getTask returns a completed task whose result has no content as the server sent it",
+    act: app => app.getTask(task.taskId),
+    request: `tasks/get ${task.taskId} declared`,
+    returns: { ...bare, ...served },
+  },
+  {
     name: "callTool rejects a task it did not ask for",
     act: app => app.callTool({ name: "pack", arguments: { answer: "task" } }).then(() => "resolved", () => "rejected"),
     request: "tools/call pack undeclared",
@@ -73,7 +80,7 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
     server.registerTool("pack", { inputSchema: z.object({ answer: z.enum(["task", "direct"]) }) }, async ({ answer }) => (answer === "task" ? created : packed) as CallToolResult);
     server.registerTool("route", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => created as unknown as CallToolResult);
     server.registerTool("ping", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => packed);
-    server.server.setRequestHandler("tasks/get", { params }, async () => labelled);
+    server.server.setRequestHandler("tasks/get", { params }, async ({ taskId }) => taskId === labelled.taskId ? labelled : bare);
     server.server.setRequestHandler("tasks/update", { params }, async () => ({}));
     server.server.setRequestHandler("tasks/cancel", { params }, async () => ({}));
     return server;

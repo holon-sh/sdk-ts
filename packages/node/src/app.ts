@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
 import type {
   ClientCapabilities,
   ContentBlock,
@@ -21,7 +21,7 @@ import type {
 } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
-import { embedded, filesExtension, received, refusal, REQUEST_BYTES, takesFiles, unread } from "./ext/files.server.js";
+import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, refuse, runAs, type Effect } from "./holder.js";
@@ -164,11 +164,12 @@ interface Fn extends Write {
   write: Write;
 }
 
-/** What a function's types say: its description, its schemas, and whether it returns text or a file. */
+/** What a function's types say: its description, its schemas, the most bytes of files a call of it carries, and whether it returns text or a file. */
 export interface Signature {
   description: string;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
+  maxInlineBytes?: number;
   text?: boolean;
   file?: boolean;
 }
@@ -187,7 +188,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
    * `server.server.use("tools/call", ...)` sees the calls of functions too.
    */
   setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
-  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes, which an app that takes or returns files raises to hold them. */
+  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. Without that one, an app that takes files raises the default to hold them. */
   handler?: CreateMcpHandlerOptions;
 }
 
@@ -389,9 +390,9 @@ function failed(name: string, error: unknown): ToolErrorResult {
 function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm): (server: McpServer) => void {
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
-  const { description, inputSchema, outputSchema, text, file } = signature;
+  const { description, inputSchema, outputSchema, maxInlineBytes, text, file } = signature;
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
-  const taking = takesFiles(inputSchema) ? inputSchema : undefined;
+  const taking = maxInlineBytes ? inputSchema : undefined;
 
   const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
     try {
@@ -434,7 +435,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   };
   if (!outputSchema) {
     const answer = answering(returned => {
-      if (file) return embedded(name, returned as File);
+      if (file) return embedded(returned as File);
       if (!text || returned === undefined) return { content: [] };
       if (typeof returned !== "string") throw new Error(`${name} returned a ${typeof returned}, and its signature says string`);
       return { content: blocks(returned) };
@@ -498,7 +499,7 @@ export class App implements McpHttpHandler {
   readonly bus: McpHttpHandler["bus"];
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
-  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving, requestState, ...options }: AppConfig = {}) {
+  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving = {}, requestState, ...options }: AppConfig = {}) {
     const { file } = calledFrom();
     const given = givenBundle();
     const written = given ? given.servers?.[keyOf(process.cwd(), file)] : readServerDefaults(file);
@@ -516,13 +517,12 @@ export class App implements McpHttpHandler {
     const confirmed = confirmations();
     const tools: ((server: McpServer) => void)[] = [];
     const asking = new Set<string>();
-    const taking = new Set<string>();
-    let files = false;
+    const taking = new Map<string, number>();
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
     const serve = (request?: McpRequestContext): McpServer => {
-      const server = new McpServer(identity, { openTelemetry: true, ...options, requestState: hook, extensions: [...(page ? [page] : []), ...(files ? [filesExtension(taking)] : []), ...extensions] });
+      const server = new McpServer(identity, { openTelemetry: true, ...options, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...extensions] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools) register(server);
@@ -539,14 +539,16 @@ export class App implements McpHttpHandler {
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       const register = tool(name, effect, run, options, signature, page, confirmed);
+      if (signature.maxInlineBytes) {
+        taking.set(name, signature.maxInlineBytes);
+        const encoded = 4 * Math.ceil(Math.max(...taking.values()) / 3);
+        const { maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE + encoded } = serving;
+        if (maxRequestBodySize <= encoded) throw new TypeError(`${name} takes ${signature.maxInlineBytes} bytes of files in a call, ${encoded} in base64, and the handler of its app has a maxRequestBodySize of ${maxRequestBodySize}; raise that, or lower MaxSize or MaxItems`);
+        handler = served({ bus: this.bus, maxRequestBodySize });
+      }
       register(first);
       tools.push(register);
       if (options.confirm) asking.add(name);
-      if (takesFiles(signature.inputSchema)) taking.add(name);
-      if (!files && (taking.size || signature.file)) {
-        files = true;
-        handler = served({ bus: this.bus, maxRequestBodySize: Math.max(serving?.maxRequestBodySize ?? 0, REQUEST_BYTES) });
-      }
       const declared: Run = (...args) => {
         if (asking.has(name)) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);

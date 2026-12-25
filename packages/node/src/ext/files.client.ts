@@ -151,6 +151,6 @@ function embedded(part: CallToolResult["content"][number]): File[] {
 }
 
 export function downloads<R extends Pick<CallToolResult, "content">>(result: R): R & { downloads?: File[] } {
-  const files = result.content.flatMap(embedded);
-  return files.length ? { ...result, downloads: files } : result;
+  const files = result.content?.flatMap(embedded);
+  return files?.length ? { ...result, downloads: files } : result;
 }
