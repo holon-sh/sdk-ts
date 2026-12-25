@@ -272,10 +272,10 @@ test("a result is what its type declares, or a failure that says nothing of it",
   assert.equal(await call(goodStatus), "ok");
   assert.equal(await call(goodToken), "abc");
   const listed = Object.fromEntries((await listTools()).tools.map(item => [item.name, item]));
-  assert.equal(listed.goodStatus!.outputSchema, undefined);
-  assert.deepEqual(listed.goodStatus!._meta, { "sh.holon/fn": { effect: "read", output: "text", confirm: false } });
-  assert.equal(listed.goodToken!.outputSchema, undefined);
-  assert.deepEqual(listed.goodToken!._meta, { "sh.holon/fn": { effect: "read", output: "text", confirm: false } });
+  for (const name of ["goodStatus", "goodToken"]) {
+    assert.equal(listed[name]!.outputSchema, undefined);
+    assert.deepEqual(listed[name]!._meta, { "sh.holon/fn": { effect: "read", output: "text", confirm: false } });
+  }
   assert.deepEqual(await call(exact), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(alike), { value: { id: "u1" } });
   assert.deepEqual(await call(list), { value: [{ id: "u1" }] });

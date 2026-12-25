@@ -174,7 +174,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const isHidden = (node: Ast.Node | undefined) =>
     Boolean(node && (ast.isPropertyDeclaration(node) || ast.isParameterDeclaration(node)) && ast.getCombinedModifierFlags(node) & (ast.ModifierFlags.Private | ast.ModifierFlags.Protected));
 
-  function schemaFor(root: Api.Type, place: string, sending: boolean, optional: boolean): { schema: JsonSchemaType; defs: Map<Api.Type, { name?: string; schema?: JsonSchemaType }> } {
+  function schemaFor(root: Api.Type, place: string, sending: boolean, asObject = true): JsonSchemaType {
     const defs = new Map<Api.Type, { name?: string; schema?: JsonSchemaType }>();
     let unnamed = 0;
     const free = (type: Api.Type) => {
@@ -276,12 +276,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return def.schema;
     }
 
-    return { schema: schemaOf(root, place, 0, optional), defs };
-  }
-
-  function objectOf(root: Api.Type, place: string, sending: boolean): JsonSchemaType {
     const before = refused.size;
-    const { schema, defs } = schemaFor(root, place, sending, true);
+    const schema = schemaOf(root, place, 0, asObject);
+    if (!asObject) return schema;
     if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && (part.$ref || part.type === "object"))) {
       refuse(place, `must be an object (or union of objects)${sending ? ", string, or void; return a list in an object, such as { items: Item[] }" : " of named arguments"}`);
     }
@@ -338,7 +335,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     }
     const [input, extra] = parameters;
     if (extra) refuse(name, "second parameter must be Context or Confirmed<T>");
-    if (input) signature.inputSchema = objectOf(input, `${name} input`, false);
+    if (input) signature.inputSchema = schemaFor(input, `${name} input`, false);
 
     const returned = checker.getReturnTypeOfSignature(callable);
     const result = checker.getAwaitedType(returned) ?? returned;
@@ -348,12 +345,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (given.length < results.length) {
         refuse(`${name} result`, "cannot be undefined; return a value or throw ToolError");
       } else if (given.every(isText)) {
-        const { schema } = schemaFor(result, `${name} result`, true, false);
+        const schema = schemaFor(result, `${name} result`, true, false);
         signature.text = schema.type === "string" && Object.keys(schema).length === 1 ? true : schema;
       } else if (!ast.isFunctionLike(declared) || !declared.type) {
         refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
       } else {
-        signature.outputSchema = objectOf(result, `${name} result`, true);
+        signature.outputSchema = schemaFor(result, `${name} result`, true);
       }
     }
     return signature;
