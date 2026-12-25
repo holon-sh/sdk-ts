@@ -2,13 +2,13 @@ import { isInputRequiredResult, ProtocolError } from "@modelcontextprotocol/clie
 import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, jsonSchemaValidator, JsonSchemaValidator, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
-import { downloads, isFile, prepare } from "./ext/files.client.js";
+import { inlined, written } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
 import { TAKEN, ToolCallError } from "./protocol.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
-export type { AppClient, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped } from "./protocol.js";
+export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -108,10 +108,7 @@ function client(link: Link, contract: Contract | null, { validator = schemas }: 
       }),
       tasks: Object.freeze({
         start,
-        get: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
-          const task = await connection.tasks().get(taskId, patient(options)) as Task;
-          return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
-        }, { tasks: true }),
+        get: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().get(taskId, patient(options)) as Promise<Task>, { tasks: true }),
         update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, connection => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
         cancel: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
       }),
@@ -136,11 +133,8 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
-      let { arguments: args, finish } = await prepare(request.arguments, {
-        label, connection, options,
-        schema: async ({ client }) => inputSchema ??= (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
-      });
-      let next: typeof request = { ...request, arguments: args };
+      let next = request;
+      let ready = false;
       let refreshed = false;
       const send = async (): Promise<WireToolResult> => {
         const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
@@ -151,6 +145,11 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
       for (let round = 0; ;) {
         let result: WireToolResult;
         try {
+          if (!ready) {
+            const files = await inlined(request.arguments, { label, connection, options });
+            next = { ...next, arguments: files.args };
+            ready = files.ready;
+          }
           result = await send();
         } catch (error) {
           if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
@@ -161,9 +160,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
           }
           throw error;
         }
-        if (isCreateTaskResult(result)) return result;
-        if (!isInputRequiredResult(result)) return downloads(result);
-        if (!elicit || round++ === 10) return result;
+        if (!isInputRequiredResult(result) || !elicit || round++ === 10) return result;
         const inputResponses: InputResponses = {};
         for (const [key, question] of Object.entries(result.inputRequests ?? {})) {
           const answer = question.method === "elicitation/create" ? await elicit(question.params) : undefined;
@@ -171,7 +168,6 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
           inputResponses[key] = answer;
         }
         options.signal?.throwIfAborted();
-        if (finish && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
     }, { tasks: acceptTask });
@@ -256,10 +252,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
 }
 
 const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => {
-  JSON.stringify(input, (_, value: unknown) => {
-    if (isFile(value)) throw new TypeError(`${app}.${name}: a prepared call is data and cannot carry a file; call the tool directly.`);
-    return value;
-  });
+  if (written(input).files.size) throw new TypeError(`${app}.${name}: a prepared call is data and cannot carry a file; call the tool directly.`);
   return { app, name, arguments: input };
 };
 const prepareNamed = (app: string): Protocol<Untyped>["tools"]["prepare"] => request => toolCall(app, request.name)(request.arguments);

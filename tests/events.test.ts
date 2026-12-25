@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, type Contract, type EndpointBinding, type Subscription } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { scripted, serve } from "./helpers.ts";
 
 async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
@@ -92,4 +92,12 @@ test("listing event types from a server that never answers ends at the caller's 
   const { client } = await rooms(t);
   const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
   await assert.rejects(client(null, { fetch: stalled }).list({ timeout: 50 }), { name: "TimeoutError" });
+});
+
+test("a server's refusal of an events request reaches the caller", { timeout: 10_000 }, async t => {
+  const refusal = { code: 1001, message: "Connect your account to continue." };
+  const endpoint = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
+  const { events } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app;
+  await assert.rejects(events.list(), refusal);
+  await assert.rejects(events.subscribe("room.said", {}), refusal);
 });

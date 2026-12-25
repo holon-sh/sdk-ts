@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Client } from "@modelcontextprotocol/client";
 import type { HolonFn, Sent } from "./app.js";
+import { downloads } from "./ext/files.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { endpointLink } from "./link.js";
 import { bindApps, ToolCallError, type AppClient, type EndpointBinding, type ToolCallOptions, type Untyped } from "./runtime.js";
@@ -83,7 +84,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return result.structuredContent ?? result.downloads?.[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
+    return result.structuredContent ?? downloads(result)[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
   };
   const close = async () => {
     http.closeAllConnections();

@@ -9,7 +9,9 @@ export async function base64(file: File): Promise<string> {
   return btoa(binary);
 }
 
-export async function sha256(file: File): Promise<string> {
+export async function sha256(file: File): Promise<string | undefined> {
+  // Browsers leave it out of a page served over plain HTTP from another machine.
+  if (!(crypto as Partial<typeof crypto>).subtle) return undefined;
   const digest = await crypto.subtle.digest("SHA-256", await new Response(file.stream()).arrayBuffer());
   return (await base64(new Blob([digest]))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
 }
