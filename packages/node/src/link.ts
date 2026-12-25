@@ -1,6 +1,7 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
@@ -38,7 +39,8 @@ export interface EndpointLink extends Shared {
 
 export type Link = HostedLink | EndpointLink;
 
-const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
+// Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
+const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
 
 type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal };
 
@@ -75,7 +77,7 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
   const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
-    { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
+    { capabilities: clientCapabilities, extensions, jsonSchemaValidator: schemas, openTelemetry: true },
   );
   const endpoint = new URL(resolved.endpoint);
   const transport = new Transport(endpoint, {
@@ -87,22 +89,17 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
     },
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
   });
-  const prior = options?.extensions ? undefined : peer;
-  const ready = client.connect(transport, prior ? { prior } : undefined);
-  const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
+  const ready = client.connect(transport, { prior: peer });
   const connection: Connection = {
     client,
     ready,
-    capabilities,
+    capabilities: async (call = options?.call) => (await client.discover(call)).capabilities,
     tasks: () => {
       const tasks = new TasksClientExtension();
       tasks.setup({ ...setup, acceptResultType: () => {} });
       return tasks;
     },
     close: async () => {
-      const ended = new AbortController();
-      await Promise.race([transport.terminateSession().catch(() => {}), sleep(DEFAULT_REQUEST_TIMEOUT_MSEC, ended.signal)]);
-      ended.abort();
       await transport.close();
       await ready.catch(() => {});
     },
