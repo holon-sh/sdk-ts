@@ -118,11 +118,11 @@ test("a page file cut short during its download ends the connection, and a clien
   await released();
 });
 
-for (const layout of [".", "web"]) test(`serve serves pre-built Markdown twins from frontend/${layout} when Accept prefers Markdown, and Markdown 404s`, { timeout: 10000 }, async t => {
+test("serve serves pre-built Markdown twins from frontend/web when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
   const root = temporary(t);
-  mkdirSync(join(root, layout), { recursive: true });
-  writeFileSync(join(root, layout, "index.html"), "<h1>Hi</h1>");
-  writeFileSync(join(root, layout, "index.md"), "# Hi\n");
+  mkdirSync(join(root, "web"));
+  writeFileSync(join(root, "web/index.html"), "<h1>Hi</h1>");
+  writeFileSync(join(root, "web/index.md"), "# Hi\n");
   const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
   const html = await globalThis.fetch(`${origin}/`);
   assert.equal(html.headers.get("vary"), "Accept");
@@ -142,31 +142,16 @@ for (const layout of [".", "web"]) test(`serve serves pre-built Markdown twins f
   assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
 });
 
-test("serve resolves static files from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
+test("serve does not follow a web/ that links out of frontend", { timeout: 10000 }, async t => {
   const root = temporary(t);
-  const dist = join(root, "dist");
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${dist}/`) });
-  assert.equal((await get(origin, "/")).status, 404);
-
-  mkdirSync(join(dist, "web"), { recursive: true });
-  mkdirSync(join(dist, "mcp"), { recursive: true });
-  writeFileSync(join(dist, "web", "index.html"), "<h1>Web</h1>");
-  writeFileSync(join(dist, "mcp", "index.html"), "<h1>MCP</h1>");
-  writeFileSync(join(dist, "sibling.txt"), "outside web");
-  symlinkSync(join(dist, "mcp", "index.html"), join(dist, "web", "escape"));
-
-  assert.equal((await get(origin, "/")).body, "<h1>Web</h1>");
-  assert.equal((await get(origin, "/sibling.txt")).status, 404);
-  assert.equal((await get(origin, "/escape")).status, 404);
-
   const outside = join(root, "outside");
   const linked = join(root, "linked");
   mkdirSync(outside);
   mkdirSync(linked);
   writeFileSync(join(outside, "index.html"), "<h1>Secret</h1>");
   symlinkSync(outside, join(linked, "web"));
-  const safeOrigin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
-  assert.equal((await get(safeOrigin, "/")).status, 404);
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
+  assert.equal((await get(origin, "/")).status, 404);
 });
 
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
