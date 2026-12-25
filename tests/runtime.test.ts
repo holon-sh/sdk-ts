@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
-import { environment, serve } from "./helpers.ts";
+import { environment, scripted, serve } from "./helpers.ts";
 
 const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {
   const { id, params } = JSON.parse(String(init?.body));
@@ -144,6 +144,9 @@ test("an endpoint binding reads a resource, and an environment-bound client watc
     return server;
   });
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
+
+  const refusing = await scripted(t, ({ method }) => ({ error: method === "server/discover" ? { code: 1001, message: "Connect your account to continue." } : { code: -32601, message: "Method not found" } }));
+  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: refusing } }).orders.resources[uri].watch(() => {}), { code: 1001 });
 });
 
 test("a session binding passes a call and its signal to the session, and a read rejects contents outside the contract", async () => {

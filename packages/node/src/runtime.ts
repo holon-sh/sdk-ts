@@ -214,7 +214,7 @@ function resources(link: Link, contract: Contract | null): SessionClient<Named<C
         try {
           await untilAborted(current.ready, stopSignal);
           const { client } = current;
-          if (!client.getServerCapabilities()?.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
+          if (!(await client.discover({ signal: stopSignal })).capabilities.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
           let reads = Promise.resolve();
           const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal: stopSignal, cacheMode: "bypass" })))))
             .catch(error => { failure ??= error; return current.close(); }));

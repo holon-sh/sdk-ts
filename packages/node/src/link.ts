@@ -24,7 +24,7 @@ export interface EndpointLink extends Shared {
   readonly hosted: false;
   connected<T>(options: CallOptions | undefined, run: (connection: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
   endpoint(): Endpoint;
-  /** Connects after asking the server what it supports, which `connected` does not do. */
+  /** Connects and, for an extension, first asks the server what it supports, which `connected` does not do. */
   connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
@@ -111,7 +111,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: () => E
     session: (options, run, extension) => connected(options, connection => run(connection.client, connection), extension),
     connected,
     endpoint,
-    connect: (resolved, extension) => connect(identity, resolved, extension),
+    connect: (resolved, extension) => connect(identity, resolved, extension, extension ? undefined : peer),
   };
 }
 
