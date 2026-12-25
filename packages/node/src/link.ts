@@ -1,5 +1,5 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
@@ -108,7 +108,9 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
       return tasks;
     },
     close: async () => {
-      await transport.terminateSession().catch(() => {});
+      const ended = new AbortController();
+      await Promise.race([transport.terminateSession().catch(() => {}), sleep(DEFAULT_REQUEST_TIMEOUT_MSEC, ended.signal)]);
+      ended.abort();
       await transport.close();
       await ready.catch(() => {});
     },
