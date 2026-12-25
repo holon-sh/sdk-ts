@@ -304,6 +304,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   await asksAgain("another function", ada, { ...accepted, name: "purge" });
   state.question = "Really?";
   await asksAgain("another question", ada, accepted);
+  assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm: { action: "decline" } } }), { isError: true }, "a refusal of the earlier question");
   for (const blank of [{ question: " " }, { question: "Go ahead?", typed: " " }]) {
     Object.assign(state, blank);
     assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true }, JSON.stringify(blank));

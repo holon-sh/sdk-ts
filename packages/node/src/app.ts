@@ -264,9 +264,8 @@ function confirmations(): Confirm {
     if (asked === current && answer.kind === "elicit") {
       const sent = raw.mcpReq.inputResponses?.confirm;
       const content = sent instanceof Object && "content" in sent ? sent.content : undefined;
-      const accepted = answer.action === "accept";
-      if (accepted && isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
-      return failure(`${name} was not confirmed, so it did nothing.${accepted && typed !== undefined ? ` Type ${typed} to confirm.` : ""}`);
+      if (isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
+      return failure(`${name} was not confirmed, so it did nothing.${typed === undefined ? "" : ` Type ${typed} to confirm.`}`);
     }
     const properties: Record<string, { type: "string"; title: string }> = typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } };
     return inputRequired({
@@ -376,12 +375,11 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     try {
       const context = (): Context => ({ ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw });
       const given = inputSchema ? [input] : [];
+      const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
+      if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
       const returned = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context())) : null;
       if (returned === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
-      if (returned === null) {
-        const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
-        if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
-      } else {
+      if (returned !== null) {
         const asked = typeof returned === "string" ? ask(returned) : returned;
         if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
         if (!raw.mcpReq.envelope && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
