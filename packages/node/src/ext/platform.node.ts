@@ -53,10 +53,12 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
   return { "x-holon-context": request.token };
 }
 
+const REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
 export async function fetchEndpoint(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) })));
-  const response = await dispatch(fetch, agent, input, init);
-  return new Response(response.body, response);
+  const { body, status, statusText, headers } = await dispatch(fetch, agent, input, init);
+  return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
 export function peerFetch(identity?: IdentityOverride): typeof fetch {

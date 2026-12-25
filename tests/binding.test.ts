@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { json } from "node:stream/consumers";
 import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
 import { EXTENSION } from "holon-sh/ext/files";
-import { environment, listen, scripted, serve } from "./helpers.ts";
+import { environment, listen, scripted, serve, type Message } from "./helpers.ts";
 
 function orders() {
   const server = new McpServer({ name: "orders", version: "1" });
@@ -76,6 +77,15 @@ test("an endpoint binding's OAuth provider discards the credentials its authoriz
   t.after(() => app.close());
   await assert.rejects(app.tools.get_order({ id: "a" }));
   assert.deepEqual(discarded, ["client", "tokens"]);
+});
+
+test("a call reads a result sent under a reason phrase outside ASCII", { timeout: 10000 }, async t => {
+  environment(t, { ORDERS_MCP_URL: await listen(t, createServer(async (req, res) => {
+    const { id } = await json(req) as Message;
+    res.writeHead(200, "Reçu", { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [], structuredContent: { id: "a" } } }));
+  })) });
+  const result = await createApps(identity, { orders: contract }).orders.callTool({ name: "get_order", arguments: { id: "a" } });
+  assert.deepEqual(result.structuredContent, { id: "a" });
 });
 
 const labelled = { [EXTENSION]: { downloads: [{ mimeType: "text/plain", size: 1, path: "/label.txt", credentials: "omit" }] } };
