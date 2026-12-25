@@ -115,6 +115,16 @@ const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo
 /** Copy a file. */
 const copy = album.fn.read(({ file }: { file: File & MaxSize<4000000>; more?: (File & MaxSize<1000000>)[] & MaxItems<2>; padding?: string }): File => file);
 
+interface Spot { x: number; within?: Spot }
+interface Report { text: string; at?: Spot; screenshot?: File & MaxSize<4>; cover?: (File & MaxSize<4>) | null; pages?: Page[] & MaxItems<1> }
+interface Search { text: string; like?: File & MaxSize<4> }
+
+/** Report a problem. */
+const report = album.fn.write((input: Report): void => {});
+
+/** Find a photo. */
+const find = album.fn.read((input: Search | { like: File & MaxSize<4> }): void => {});
+
 /** Export a page. */
 const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([new Uint8Array(bytes)]));
 
@@ -217,13 +227,22 @@ test("a call whose files are not what the function takes does nothing", async t 
   assert.equal((await client.call(count)).ran, before);
 });
 
-test("a caller that does not declare the files extension is not offered the functions that take files", async t => {
+test("a caller that does not declare the files extension is offered each function without the files it can do without", async t => {
   const client = await serving(t);
   const tools = await client.tools.list();
-  assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "print", "count"]);
-  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "file", "object"]);
+  assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
+  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "file", "object"]);
+  const [, , report, find, ...rest] = tools;
+  assert.deepEqual(Object.keys(report!.inputSchema.properties!), ["text", "at", "screenshot", "cover", "pages"]);
+  const at = { $ref: "#/$defs/Spot" };
+  const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
+  const $defs = { Spot: { type: "object", properties: { x: { type: "number" }, within: at }, required: ["x"], additionalProperties: false } };
   const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
-  assert.deepEqual((await undeclared.listTools()).tools.map(({ name }) => name), ["print", "count"]);
+  assert.deepEqual((await undeclared.listTools()).tools, [
+    { ...report, inputSchema: { ...text, properties: { ...text.properties, at }, $defs } },
+    { ...find, inputSchema: { type: "object", anyOf: [text] } },
+    ...rest,
+  ]);
 });
 
 test("a server that asks for consent at discovery gets a file's bytes only after consent, and never with state bound to the call without them", { timeout: 10000 }, async t => {
