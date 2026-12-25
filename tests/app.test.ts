@@ -12,7 +12,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
-import { bindApps, type RuntimeClient } from "holon-sh/runtime";
+import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
 import { connectClient, start, temporary } from "./helpers.ts";
@@ -113,7 +113,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   const anonymous = await testApp(shop);
   t.after(() => anonymous.close());
 
-  const tools = Object.fromEntries((await ada.listTools()).tools.map(tool => [tool.name, tool]));
+  const tools = Object.fromEntries((await ada.tools.list()).map(tool => [tool.name, tool]));
   const order = {
     type: "object",
     properties: {
@@ -155,9 +155,9 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   const sent = { ...lamp, placedAt: "2026-01-15T10:00:00.000Z" };
   assert.deepEqual(await ada.call(mine), { orders: [sent] });
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "mine", arguments: {} }), { content: [{ type: "text", text: "first placed 2026-01-15" }] });
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "mine", arguments: {} }), { content: [{ type: "text", text: "first placed 2026-01-15" }] });
   assert.deepEqual(await ada.call(lookup, { id: "ada-1" }), { found: true, order: sent });
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "lookup", arguments: { id: "eve-1" } }), {
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "lookup", arguments: { id: "eve-1" } }), {
     structuredContent: { found: false, id: "eve-1" },
     content: [{ type: "text", text: '{"found":false,"id":"eve-1"}' }],
   });
@@ -197,8 +197,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
   const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
-  t.after(() => hosted.close());
-  assert.partialDeepStrictEqual(await hosted.callTool({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
+  assert.partialDeepStrictEqual(await hosted.tools.call({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
 
   assert.equal(await eve.call(whoami), "eve");
   await eve.close();
@@ -279,10 +278,10 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   t.after(() => elsewhere.close());
 
   const call = { name: "wipe", arguments: { table: "users", rows: { from: 1, to: 2 } } };
-  const { requestState } = await ada.callTool(call) as { requestState?: string };
+  const { requestState } = await ada.tools.call(call) as { requestState?: string };
   const accepted = { ...call, requestState, inputResponses: { confirm: { action: "accept" as const } } };
-  const asksAgain = async (what: string, client: Pick<typeof ada, "callTool">, request: typeof accepted) =>
-    assert.partialDeepStrictEqual(await client.callTool(request), { resultType: "input_required" }, what);
+  const asksAgain = async (what: string, client: Pick<typeof ada, "tools">, request: typeof accepted) =>
+    assert.partialDeepStrictEqual(await client.tools.call(request), { resultType: "input_required" }, what);
 
   for (const [what, options] of [
     ["another person", { principal: { subject: "eve" }, caller }],
@@ -297,19 +296,19 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     await asksAgain(what, other, accepted);
   }
   await asksAgain("another server of the app", elsewhere, accepted);
-  const receipt = await ada.callTool({ name: "pay", arguments: {} }) as { requestState?: string };
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "pay", arguments: {}, requestState: receipt.requestState }), { content: [{ text: "paid" }] });
+  const receipt = await ada.tools.call({ name: "pay", arguments: {} }) as { requestState?: string };
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "pay", arguments: {}, requestState: receipt.requestState }), { content: [{ text: "paid" }] });
   await asksAgain("the state of a tool in setup", ada, { ...accepted, requestState: receipt.requestState });
-  for (const forged of [requestState, "paid"]) await assert.rejects(ada.callTool({ name: "pay", arguments: {}, requestState: forged }), /Invalid or expired requestState/);
+  for (const forged of [requestState, "paid"]) await assert.rejects(ada.tools.call({ name: "pay", arguments: {}, requestState: forged }), /Invalid or expired requestState/);
   await asksAgain("an answer nobody asked for", ada, { ...accepted, requestState: undefined });
   await asksAgain("other arguments", ada, { ...accepted, arguments: { ...call.arguments, table: "orders" } });
   await asksAgain("another function", ada, { ...accepted, name: "purge" });
   state.question = "Really?";
   await asksAgain("another question", ada, accepted);
-  assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm: { action: "decline" } } }), { isError: true }, "a refusal of the earlier question");
+  assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, inputResponses: { confirm: { action: "decline" } } }), { isError: true }, "a refusal of the earlier question");
   for (const blank of [{ question: " " }, { question: "Go ahead?", typed: " " }]) {
     Object.assign(state, blank);
-    assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true }, JSON.stringify(blank));
+    assert.partialDeepStrictEqual(await ada.tools.call(call), { isError: true }, JSON.stringify(blank));
   }
   Object.assign(state, { question: "Go ahead?", typed: "users" });
   await asksAgain("a question that now wants text typed", ada, accepted);
@@ -318,7 +317,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   await asksAgain("an expired question", ada, accepted);
   t.mock.timers.reset();
   for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
-    assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
+    assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
   }
   const host = async (mode: "auto" | "legacy", capabilities: ClientCapabilities, extra: object = {}) => {
     const [near, far] = InMemoryTransport.createLinkedPair();
@@ -341,7 +340,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     ["an older client whose call denies what its handshake declared", "legacy", { elicitation: {} }, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: {} } }, { structuredContent: { wiped: "users" } }],
   ] as const) assert.partialDeepStrictEqual(await host(mode, capabilities, extra), expected, what);
   assert.deepEqual(state.wiped.splice(0), ["users by undefined", "users by undefined"]);
-  assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
+  assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
   assert.deepEqual(state.wiped, ["users by ada"]);
 });
 
@@ -355,9 +354,9 @@ const forget = vault.fn.write((): void => void unlocked++, { confirm: (() => {})
 
 test("a caller accepts by typing the text asked for, and is asked nothing when confirm returns null", async t => {
   t.mock.method(console, "error", () => {});
-  const { call, callTool, close } = await testApp(vault);
+  const { call, tools, close } = await testApp(vault);
   t.after(close);
-  const asked = await callTool({ name: "unlock", arguments: {} }) as { requestState?: string };
+  const asked = await tools.call({ name: "unlock", arguments: {} }) as { requestState?: string };
   assert.partialDeepStrictEqual(asked, {
     inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
   });
@@ -367,7 +366,7 @@ test("a caller accepts by typing the text asked for, and is asked nothing when c
   await call(unlock, {}, { confirm: "Unlock the vault?", typed: "unlock" });
   asking = null;
   for (const action of ["decline", "cancel"] as const) {
-    assert.partialDeepStrictEqual(await callTool({ name: "unlock", arguments: {}, requestState: asked.requestState, inputResponses: { confirm: { action } } }), { isError: true }, action);
+    assert.partialDeepStrictEqual(await tools.call({ name: "unlock", arguments: {}, requestState: asked.requestState, inputResponses: { confirm: { action } } }), { isError: true }, action);
   }
   assert.equal(unlocked, 1);
   await call(unlock);
@@ -485,43 +484,55 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
 /** Clear the stock. */
 const clear = stockroom.fn.write((): void => { stock = 0; });
 
-let catalog: RuntimeClient;
-let vague: RuntimeClient;
+const stocked = (["reserve", "clear", "events"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
+const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
+  about,
+  {
+    catalog: { tools: stocked, annotations: { reserve: { destructiveHint: false }, clear: { readOnlyHint: false }, events: { readOnlyHint: false } } },
+    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } },
+  },
+  { catalog: { endpoint }, vague: { endpoint } },
+);
+let apps: ReturnType<typeof bind>;
 const counter = new App(about);
 /** Say what an order would be. */
-const preview = counter.fn.read((): void => void catalog.callTool({ name: "reserve", arguments: { quantity: 1 } }));
+const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
+/** Say what happened to the stock. */
+const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
-const begin = counter.fn.read(async (): Promise<void> => void (await catalog.startTask({ name: "reserve", arguments: { quantity: 1 } })));
+const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
-const empty = counter.fn.write(async (): Promise<void> => void (await catalog.tools.clear!()), { destructive: false });
+const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
-const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await catalog.tools.reserve!({ quantity }).catch(relay)), { destructive: false });
+const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity }).catch(relay)), { destructive: false });
+/** Say why each way to order is refused. */
+const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
+  const heard: string[] = [];
+  const hear = ({ message }: Error) => { heard.push(message); };
+  await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.reserve({ quantity: 1 }).catch(hear);
+  return { heard };
+});
 /** Call what does not say that it changes anything. */
 const trust = counter.fn.read(async (): Promise<void> => {
-  await vague.tools.reserve!({ quantity: 1 });
-  await vague.tools.clear!();
+  await apps.vague.reserve({ quantity: 1 });
+  await apps.vague.clear();
 });
 
-test("a function calls only tools of its own effect or weaker, and relay passes on what another app says", async t => {
+test("a function calls only tools of its own effect or weaker, by any way of calling one, and relay passes on what another app says", async t => {
   const logged = t.mock.method(console, "error", () => {});
   const endpoint = `${await start(t, { default: stockroom })}/mcp`;
-  const { tools } = await (await connectClient(t, endpoint)).listTools();
-  const annotations = { reserve: { destructiveHint: false }, clear: { readOnlyHint: false } };
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
-  const copied: typeof import("holon-sh/runtime") = await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href);
-  ({ catalog, vague } = copied.bindApps(
-    about,
-    { catalog: { tools, annotations }, vague: { tools, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } } },
-    { catalog: { endpoint }, vague: { endpoint } },
-  ));
-  t.after(() => Promise.all([catalog.close(), vague.close()]));
+  apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
   const { call, close } = await testApp(counter);
   t.after(close);
 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
+    [history, "history is declared read and called catalog.events, which may be destructive"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
     [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
@@ -529,6 +540,8 @@ test("a function calls only tools of its own effect or weaker, and relay passes 
     assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
     logged.mock.resetCalls();
   }
+  const why = "refusals is declared read and called catalog.reserve, which is not read-only";
+  assert.deepEqual(await call(refusals), { heard: [why, why, why] });
   assert.equal(stock, 2);
   await assert.rejects(call(order, { quantity: 3 }), { text: "Only 2 left.", data: { left: 2 } });
   const offline = Object.assign(new Error("offline"), { text: "SELECT" });
@@ -564,7 +577,7 @@ test("a cancelled call aborts its function's signal, and a confirmed function th
   await waiting.promise;
   cancelling.abort();
   await assert.rejects(call);
-  await client.listTools();
+  await client.tools.list();
   const closing = performance.now();
   await client.close();
   assert.ok(performance.now() - closing < 1000);

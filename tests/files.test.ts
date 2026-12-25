@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import { App, type MaxItems } from "holon-sh/app";
 import type { Accept, File, MaxSize } from "holon-sh/ext/files";
-import { bindApps, createApps, type CompleteResult, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
+import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { press } from "./fixtures/press.ts";
 import { connectClient, environment, scripted, serve, start } from "./helpers.ts";
@@ -34,8 +34,7 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
     return server;
   });
   const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint } });
-  t.after(() => client.close());
-  return { calls, save: async (input: Record<string, unknown>) => await client.tools.save(input) as CompleteResult<unknown> };
+  return { calls, save: async (input: Record<string, unknown>) => await client.save(input) as CompleteResult<unknown> };
 }
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
@@ -45,22 +44,24 @@ const read = (file: File | undefined) => new Response(file?.stream()).text();
 
 type FileInput = { id: string; name?: string; mimeType: string; size: number };
 type Json = null | string | Json[] | { [key: string]: Json };
-void (({ tools, callTool, startTask }: ToolClient<{ save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }, {}, {}, {}, {}>, blob: Blob) => {
-  tools.save();
+void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileInput; more?: Array<string | FileInput>; pair?: [string, FileInput?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, blob: Blob) => {
+  save();
   // @ts-expect-error
-  tools.open();
-  tools.save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
-  tools.save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
-  callTool({ name: "save", arguments: { file: blob } });
-  startTask({ name: "save", arguments: { file: blob } });
+  open();
+  save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
+  save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
+  tools.call({ name: "save", arguments: { file: blob } });
+  tasks.start({ name: "save", arguments: { file: blob } });
   // @ts-expect-error
-  tools.save.prepare({ file: blob });
+  save.prepare({ file: blob });
   // @ts-expect-error
-  tools.save({ file: "note" });
+  tools.prepare({ name: "save", arguments: { file: blob } });
   // @ts-expect-error
-  tools.save({ pair: [blob, "note"] });
+  save({ file: "note" });
   // @ts-expect-error
-  tools.save({ note: blob });
+  save({ pair: [blob, "note"] });
+  // @ts-expect-error
+  save({ note: blob });
 });
 
 test("small files travel inline with their digest when the schema requires it, and files the server cannot take never leave", { timeout: 10000 }, async t => {
@@ -86,7 +87,7 @@ test("a file argument is found behind a chain of schema references too long to f
 
 test("the files a result embeds are its downloads, by the base name in their URI", { timeout: 10000 }, async t => {
   const embedded = (uri: string, blob: string) => ({ type: "resource" as const, resource: { uri, mimeType: "text/csv", blob } });
-  const content = [embedded("file:///a%2Fq3%20orders.csv", btoa("a,b\n1,2")), embedded("file:///%", ""), { type: "text" as const, text: "Exported." }];
+  const content = [embedded("file:///%FF/a%2FC:q3%20orders.csv", btoa("a,b\n1,2")), embedded("file:///%", ""), { type: "text" as const, text: "Exported." }];
   const { save } = await files(t, {}, () => ({ content }));
   const result = await save({});
   assert.deepEqual(result.content, content);
@@ -163,7 +164,7 @@ test("a function takes files at any depth of its input, and its confirm sees onl
 
 test("a returned file is embedded in the result, whatever its size", async t => {
   const client = await serving(t);
-  const copied = await client.callTool({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
+  const copied = await client.tools.call({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
   assert.deepEqual(copied.content, [
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
@@ -189,6 +190,14 @@ test("an app takes the most bytes of files that one of its functions declares, b
   await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
 });
 
+test("a function is given a file's name without its folders and drives", async t => {
+  const client = await serving(t);
+  for (const [name, given] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]]) {
+    const { content } = await client.tools.call({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
+    assert.partialDeepStrictEqual(content, [{ text: `${given} (text/plain, 0 bytes)` }]);
+  }
+});
+
 test("a call whose files are not what the function takes does nothing", async t => {
   const client = await serving(t);
   const { ran: before } = await client.call(count);
@@ -201,16 +210,16 @@ test("a call whose files are not what the function takes does nothing", async t 
     [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
     [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
   ] as const) {
-    const refused = await client.callTool({ name: "add", arguments: { photos } });
+    const refused = await client.tools.call({ name: "add", arguments: { photos } });
     assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: `add did nothing: ${why}.` }]]);
   }
-  for (const wrong of [{ data: null }, { id: "" }, { size: -1 }]) assert.equal((await client.callTool({ name: "add", arguments: { photos: [{ ...photo, ...wrong }] } })).isError, true);
+  for (const wrong of [{ data: null }, { id: "" }, { size: -1 }]) assert.equal((await client.tools.call({ name: "add", arguments: { photos: [{ ...photo, ...wrong }] } })).isError, true);
   assert.equal((await client.call(count)).ran, before);
 });
 
 test("a caller that does not declare the files extension is not offered the functions that take files", async t => {
   const client = await serving(t);
-  const { tools } = await client.listTools();
+  const tools = await client.tools.list();
   assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "print", "count"]);
   assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "file", "object"]);
   const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
@@ -232,7 +241,7 @@ test("a server that asks for consent at discovery gets a file's bytes only after
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.tools.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
+    return client.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);

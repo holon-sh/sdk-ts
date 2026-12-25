@@ -29,14 +29,13 @@ test("a call without a timeout outlasts the MCP and HTTP clients' own timers, pr
     });
     return server;
   });
-  const contract = { tools: [{ name: "build", inputSchema: { type: "object" } }] };
+  const contract = { tools: [{ name: "build", inputSchema: { type: "object" } }] } as const;
   const identity = { name: "script", version: "1" };
   const { builds } = bindApps(identity, { builds: contract }, { builds: { endpoint } });
-  t.after(() => builds.close());
   environment(t, { BUILDS_MCP_URL: endpoint });
 
   for (const app of [builds, createApps(identity, { builds: contract }).builds]) {
-    const unbounded = app.tools.build({ progress: false });
+    const unbounded = app.build({ progress: false });
     const resume = await reached();
     clock.tick(320_000);
     resume();
@@ -44,7 +43,7 @@ test("a call without a timeout outlasts the MCP and HTTP clients' own timers, pr
   }
 
   let progressed: () => void;
-  const kept = builds.tools.build({ progress: true }, { timeout: 400_000, onprogress: () => progressed() });
+  const kept = builds.build({ progress: true }, { timeout: 400_000, onprogress: () => progressed() });
   let resume = await reached();
   clock.tick(320_000);
   await Promise.race([kept, new Promise<void>(resolve => { progressed = resolve; resume(); })]);
@@ -53,14 +52,14 @@ test("a call without a timeout outlasts the MCP and HTTP clients' own timers, pr
   resume();
   await kept;
 
-  const ended = builds.tools.build({ progress: false }, { timeout: 400_000 });
+  const ended = builds.build({ progress: false }, { timeout: 400_000 });
   resume = await reached();
   clock.tick(400_000);
   await assert.rejects(ended, /timed out/);
   resume();
 });
 
-test("a result waits no longer than the MCP client's default timeout for a server to end its session", { timeout: 10000 }, async t => {
+test("an earlier-revision server that never ends its session holds a refused event listing no longer than the MCP client's default timeout", { timeout: 10000 }, async t => {
   const clock = install({ toFake: ["setTimeout", "clearTimeout"] });
   t.after(() => clock.uninstall());
   let ending: () => void;
@@ -69,14 +68,14 @@ test("a result waits no longer than the MCP client's default timeout for a serve
     if (req.method !== "POST") return void (req.method === "DELETE" ? ending() : res.writeHead(405).end());
     const { id, method } = await json(req) as Message;
     if (id === undefined) return void res.writeHead(202).end();
-    const answer = method === "server/discover"
-      ? { error: { code: -32601, message: "Method not found" } }
-      : { result: method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "builds", version: "1" } } : { content: [{ type: "text", text: "built" }] } };
+    const answer = method === "initialize"
+      ? { result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "builds", version: "1" } } }
+      : { error: { code: -32601, message: "Method not found" } };
     res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "one" }).end(JSON.stringify({ jsonrpc: "2.0", id, ...answer }));
   }));
-  const { builds } = bindApps({ name: "script", version: "1" }, { builds: null }, { builds: { endpoint, scoped: true } });
-  const built = builds.callTool({ name: "build", arguments: {} });
+  const { builds } = bindApps({ name: "script", version: "1" }, { builds: null }, { builds: { endpoint } });
+  const listed = assert.rejects(builds.events.list());
   await asked;
   clock.tick(DEFAULT_REQUEST_TIMEOUT_MSEC);
-  assert.deepEqual((await built).content, [{ type: "text", text: "built" }]);
+  await listed;
 });

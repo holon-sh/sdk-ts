@@ -1,9 +1,9 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
-import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
-import type { Contract, RuntimeClient } from "../runtime.js";
+import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
+import type { Contract } from "../runtime.js";
 
-export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
+export function events(link: EndpointLink, contract: Contract | null, expect: Expect): Protocol<Untyped>["events"] {
   const { name } = link;
 
   const list = async (options?: CallOptions): Promise<EventType[]> => {
@@ -86,5 +86,5 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     };
   };
 
-  return Object.freeze({ list, subscribe: subscribe as RuntimeClient["ext"]["events"]["subscribe"] });
+  return Object.freeze({ list, subscribe: subscribe as Protocol<Untyped>["events"]["subscribe"] });
 }

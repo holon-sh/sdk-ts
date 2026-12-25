@@ -1,4 +1,4 @@
-import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, ListToolsResult, OAuthClientProvider, RequestOptions, Result } from "@modelcontextprotocol/client";
+import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, OAuthClientProvider, RequestOptions, Tool as ListedTool } from "@modelcontextprotocol/client";
 import type { File } from "./ext/files.js";
 
 export type Constraint<K extends string, V extends string | number = "true"> = {
@@ -51,7 +51,7 @@ function json(text: string | undefined): unknown {
   try { return text === undefined ? undefined : JSON.parse(text); } catch { return undefined; }
 }
 
-/** Error thrown by the tools convenience methods for error or input_required results. A failure's message carries its text; `data` is what the server said in a form to branch on. Pass elicit to answer questions in place, or continue later through callTool. */
+/** Error thrown by a tool's function for error or input_required results. A failure's message carries its text; `data` is what the server said in a form to branch on. Pass elicit to answer questions in place, or continue later through `tools.call`. */
 export class ToolCallError extends Error {
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
   /** The failure's text content, its text blocks joined by newlines. Undefined for questions left unanswered. */
@@ -109,63 +109,111 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
   cancel(): void;
 }
 
-export const RESERVED = ["then", "toJSON", "toString", "valueOf", "toLocaleString"] as const;
-type Reserved = (typeof RESERVED)[number];
+/** A tool call as data, to hand to another app that makes it later. */
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
 type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
-interface Preparable<P> { readonly prepare: (...input: Input<P>) => ToolCall }
-export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
 
 type FileInput = { id: string; mimeType: string; size: number };
 type WithFiles<T> = T extends FileInput ? T | File : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
 type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
 
-/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, its events' arguments and data, and what its functions return. Transport, validation, and protocol errors reject the returned promises. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
-export interface ToolClient<I, O, R, A, D, F = {}> {
-  /** Close the client's connection to its endpoint. */
-  readonly close: () => Promise<void>;
-  /** Fetch the live tool catalog. */
-  readonly listTools: (options?: CallOptions) => Promise<ListToolsResult>;
-  /** Experimental MCP extensions. They follow drafts that are still changing, so what is here may change with them. */
-  readonly ext: {
-    /**
-     * MCP Events (SEP-3415, protocol revision 2026-07-28 and later). subscribe resolves once the server has
-     * confirmed the subscription, then reconnects and resumes from its cursor by itself, and rejects when the server
-     * offers no such event. A server that refuses or ends the subscription rejects it, or iterating it, with a
-     * ProtocolError carrying the server's code and data. A contract types an event's arguments and data by its name,
-     * and its data is checked against the contract. Without one, the data is unknown.
-     */
-    readonly events: {
-      readonly list: (options?: CallOptions) => Promise<EventType[]>;
-      readonly subscribe: <K extends keyof A & string>(name: K, args: A[K], options?: SubscribeOptions) => Promise<Subscription<K extends keyof D ? D[K] : unknown>>;
-    };
-  };
-  /** Contracted JSON resources. read validates the first text content as JSON. watch needs a server that supports subscriptions; it reads the initial value, then listens for updates until aborted. */
-  readonly resources: { readonly [U in keyof R]: {
-    readonly read: (options?: CallOptions) => Promise<R[U]>;
-    readonly watch: (onChange: (value: R[U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
-  } };
-  /** Convenience methods returning what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result, with its content blocks typed, for one without an output schema. Error results throw ToolCallError, as do questions left unanswered. Reserved object method names remain callable through callTool. */
-  readonly tools: { readonly [K in Exclude<keyof I, Reserved>]: ((...input: [...Input<I[K], WithFiles<I[K]>>, options?: ToolCallOptions]) => Promise<K extends keyof Returned<O, F> ? Returned<O, F>[K] : CompleteResult<unknown>>) & Preparable<I[K]> };
-  /** Return the full MCP result, preserving error results and questions left unanswered. Successful output is contract-validated; the server validates arguments. */
-  readonly callTool: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown>>;
-  /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
-  readonly startTask: <K extends keyof I & string>(request: CallMetadata & { name: K; arguments: WithFiles<I[K]> }, options?: ToolCallOptions) => Promise<ToolResult<K extends keyof O ? O[K] : unknown> | CreateTaskResult>;
+/** One server's contract as types. Every client type takes this and nothing else. */
+export interface Server {
+  /** Each tool's arguments, by tool name. */
+  inputs: object;
+  /** Each tool's structured output, by tool name. */
+  outputs: object;
+  /** What each function declared with `app.fn` returns when that is not an object, by tool name. */
+  returns: object;
+  /** Each contracted resource's JSON contents, by URI. */
+  resources: object;
+  /** Each event's subscription arguments, by event name. */
+  subscriptions: object;
+  /** Each event's data, by event name. */
+  occurrences: object;
+}
+
+/** A server without a generated contract. Its client has no tool functions: call its tools by name with `tools.call`. */
+export interface Untyped extends Server {
+  inputs: Record<string, Record<string, unknown>>;
+  outputs: Record<string, unknown>;
+  returns: {};
+  resources: {};
+  subscriptions: Record<string, Record<string, unknown>>;
+  occurrences: Record<string, unknown>;
+}
+
+type Of<Map, K> = K extends keyof Map ? Map[K] : unknown;
+type CallRequest<Name, Arguments> = CallMetadata & { name: Name; arguments: Arguments };
+
+/** A tool whose call can be built without making it. */
+export interface Preparable<I> {
+  /** Builds the call as data, to hand to another app that makes it later. */
+  readonly prepare: (...input: Input<I>) => ToolCall;
+}
+/** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
+export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I, WithFiles<I>>, options?: Options]) => Promise<O>) & Preparable<I>;
+
+interface ToolMethods<S extends Server> {
+  /** The tools the server lists now. */
+  readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
+  /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
+  readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
+  /** Builds a call to a tool by name as data, to hand to another app that makes it later. */
+  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: S["inputs"][K] }) => ToolCall;
+}
+interface TaskMethods<S extends Server> {
+  /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
+  readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
-  readonly getTask: (taskId: string, options?: CallOptions) => Promise<Task>;
+  readonly get: (taskId: string, options?: CallOptions) => Promise<Task>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */
-  readonly updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => Promise<Result>;
+  readonly update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => Promise<void>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-cancellation */
-  readonly cancelTask: (taskId: string, options?: CallOptions) => Promise<Result>;
+  readonly cancel: (taskId: string, options?: CallOptions) => Promise<void>;
+}
+type ResourceMethods<S extends Server> = { readonly [U in keyof S["resources"]]: {
+  /** Reads the resource's first text content as JSON, checked against the contract. */
+  readonly read: (options?: CallOptions) => Promise<S["resources"][U]>;
+  /** Reads the resource, then again whenever the server says it changed, until aborted. Needs a server that supports subscriptions. */
+  readonly watch: (onChange: (value: S["resources"][U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
+} };
+interface EventMethods<S extends Server> {
+  /** The event types the server offers. */
+  readonly list: (options?: CallOptions) => Promise<EventType[]>;
+  /** Resolves once the server has confirmed the subscription, which then reconnects and resumes from its cursor by itself, and rejects when the server offers no such event. A server that refuses or ends the subscription rejects it, or iterating it, with a ProtocolError carrying the server's code and data. An occurrence's data is checked against the contract. */
+  readonly subscribe: <K extends keyof S["subscriptions"] & string>(name: K, args: S["subscriptions"][K], options?: SubscribeOptions) => Promise<Subscription<Of<S["occurrences"], K>>>;
+}
+/** MCP's own namespaces. These are all the names Holon puts on a client, and they win over a tool of the same name. */
+export interface Protocol<S extends Server> {
+  /** MCP's `tools/call` and `tools/list`, and a call to a tool as data. */
+  readonly tools: ToolMethods<S>;
+  /** MCP's tasks extension. */
+  readonly tasks: TaskMethods<S>;
+  /** The contracted JSON resources, by URI. */
+  readonly resources: ResourceMethods<S>;
+  /** MCP Events (SEP-3415, protocol revision 2026-07-28 and later), a draft that may still change. */
+  readonly events: EventMethods<S>;
 }
 
-/** An environment-bound client, which inherits the caller of the current request by default and can narrow or override identity per view. */
-export interface HolonClient<I, O, R, A, D, F = {}> extends ToolClient<I, O, R, A, D, F> {
-  /** Return a client view that calls this app on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app; naming this app's own name is omitted. */
-  readonly actAs: (subject: string, options?: { actor?: string }) => ToolClient<I, O, R, A, D, F>;
-  /** Return a client view that calls this app as this application itself, with no user principal. */
-  readonly asApp: () => ToolClient<I, O, R, A, D, F>;
-}
+type Taken = keyof Protocol<Server> | "then" | "toJSON" | "toString" | "valueOf" | "toLocaleString";
+export const TAKEN: Readonly<Record<Taken, true>> = { tools: true, tasks: true, resources: true, events: true, then: true, toJSON: true, toString: true, valueOf: true, toLocaleString: true };
+type Literal<K> = string extends K ? never : K;
+type Result<S extends Server, K> = K extends keyof Returned<S["outputs"], S["returns"]> ? Returned<S["outputs"], S["returns"]>[K] : CompleteResult<unknown>;
+/** A server's tools as the functions of its client, by name: what to hand to code that only calls them. */
+export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
 
-/** What the client C can do through a session something else owns, such as an MCP Apps host relaying for a view: call its tools and read its resources. */
-export type SessionClient<C extends ToolClient<any, any, any, any, any, any>> = Pick<C, "tools" | "callTool"> & { readonly resources: { readonly [U in keyof C["resources"]]: Pick<C["resources"][U], "read"> } };
+/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises. */
+export type AppClient<S extends Server> = Tools<S> & Protocol<S>;
+/** This app's own functions, as calls to hand to another app. `tools.prepare` builds the call to one by name. */
+export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Preparable<S["inputs"][K]> } & { readonly tools: Pick<ToolMethods<S>, "prepare"> };
+/** What a client can do through a session something else owns, such as an MCP Apps host relaying for a view: call the server's tools and read its resources. */
+export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<ToolMethods<S>, "call" | "prepare">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<ResourceMethods<S>[U], "read"> } };
+
+/** An app's clients, which act for the caller of the current request. `actAs` and `asApp` return the same clients acting for someone else. */
+export type HolonApps<Apps> = Apps & {
+  /** The same clients, calling on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app. */
+  readonly actAs: (subject: string, options?: { actor?: string }) => Apps;
+  /** The same clients, calling as this app itself, with no user. */
+  readonly asApp: () => Apps;
+};
