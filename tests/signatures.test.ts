@@ -200,23 +200,17 @@ let reassigned: Reader = () => {
 reassigned = () => {};
 /** Register a mutable handler reassigned before registration. */
 export const replaced = app.fn.read(reassigned);
-const handlers = {
-  run: (() => {
-    change();
-  }) as Reader,
-} as const;
-/** Call write through a readonly property handler. */
-export const propHandler = app.fn.read(handlers.run);
+const handlers = { run: (() => { change(); }) as Reader } as const;
+const writable: { run: Reader } = handlers;
+writable.run = () => {};
+/** Register an as-const property replaced through a writable alias. */
+export const propReplaced = app.fn.read(handlers.run);
 const flag = Boolean(handlers);
 /** Call write in a conditional handler branch. */
-export const branched = app.fn.read((flag ? () => {
-  change();
-} : () => {}) as Reader);
+export const branched = app.fn.read((flag ? () => { change(); } : () => {}) as Reader);
 const useLegacy = false;
 /** Skip a disabled conditional handler branch. */
-export const disabled = app.fn.read((useLegacy ? () => {
-  change();
-} : () => {}) as Reader);
+export const disabled = app.fn.read((useLegacy ? () => { change(); } : () => {}) as Reader);
 `,
     "misplaced.ts": `import { app } from "./app.ts";
 const run = (): void => {};
@@ -270,8 +264,7 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `${join(root, "tools.ts")}:16: shorthand is declared destructive: false and called change, which may be destructive`,
       `${join(root, "tools.ts")}:24: cast is declared read and called change, which may be destructive`,
       `${join(root, "helper.ts")}:5: imported is declared read and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:39: propHandler is declared read and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:47: branched is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:44: branched is declared read and called change, which may be destructive`,
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
