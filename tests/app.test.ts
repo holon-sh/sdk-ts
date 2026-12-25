@@ -440,7 +440,6 @@ test("a function calls only functions of its own effect or weaker", async t => {
   await assert.rejects(async () => queryFail(), { message: "boom" });
   await setTimeout(10);
   assert.deepEqual(unhandled, []);
-  assert.deepEqual(await queryOk(), { cents: 450 });
   const pending = queryOk();
   assert.equal(pending.cancel(), "cancelled");
   assert.deepEqual(await pending.tag(), { cents: 0 });

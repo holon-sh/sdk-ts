@@ -48,18 +48,16 @@ export function checkCall(called: string, effect: Effect): void {
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as PromiseLike<unknown>).then === "function";
 
-function wrapThenable<T extends object>(target: T, call: Running, end: () => void): T {
+function wrapThenable<T extends PromiseLike<unknown>>(target: T, call: Running, end: () => void): T {
+  const settle = () => running.run(call, () => Promise.resolve(target).finally(end));
   const descriptor = Object.getOwnPropertyDescriptor(target, "then");
-  if (descriptor && !descriptor.configurable && !descriptor.writable) {
-    return Promise.resolve(target as unknown as PromiseLike<unknown>).finally(end) as unknown as T;
-  }
+  if (descriptor && !descriptor.configurable && !descriptor.writable) return settle() as unknown as T;
   let settled: Promise<unknown> | undefined;
   const proxy: T = new Proxy(target, {
     get(current, prop, receiver) {
       if (prop === "then") {
         return (onfulfilled?: ((value: unknown) => unknown) | null, onrejected?: ((reason: unknown) => unknown) | null) =>
-          (settled ??= running.run(call, () => Promise.resolve(current as unknown as PromiseLike<unknown>).finally(end)))
-            .then(onfulfilled, onrejected);
+          (settled ??= settle()).then(onfulfilled, onrejected);
       }
       const value = Reflect.get(current, prop, current);
       if (typeof value !== "function") return value;
@@ -78,22 +76,21 @@ export function runAs<T>(name: string, effect: Effect, run: () => T | PromiseLik
     call.ended = true;
     call.within = live(call.within);
   };
-  let async = false;
+  let pending = false;
   try {
-    return running.run(call, () => {
-      const returned = run();
-      if (returned instanceof Promise) {
-        async = true;
-        return returned.finally(end);
-      }
-      if (isThenable(returned)) {
-        async = true;
-        return wrapThenable(returned as unknown as object, call, end) as T;
-      }
-      return returned as T;
-    });
+    const returned = running.run(call, run);
+    if (returned instanceof Promise) {
+      pending = true;
+      return returned.finally(end);
+    }
+    if (isThenable(returned)) {
+      const wrapped = wrapThenable(returned, call, end) as T;
+      pending = true;
+      return wrapped;
+    }
+    return returned as T;
   } finally {
-    if (!async) end();
+    if (!pending) end();
   }
 }
 
