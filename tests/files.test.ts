@@ -80,6 +80,8 @@ void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileIn
   // @ts-expect-error
   save.prepare({ file: blob });
   // @ts-expect-error
+  tools.prepare({ name: "save", arguments: { file: blob } });
+  // @ts-expect-error
   save({ file: "note" });
   // @ts-expect-error
   save({ pair: [blob, "note"] });

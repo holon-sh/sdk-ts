@@ -9,7 +9,7 @@ interface Mail {
   occurrences: { "mail.arrived": { subject: string } };
 }
 interface Notes {
-  inputs: { remind: { at: string } };
+  inputs: { remind: { at: string }; events: { since: string } };
   outputs: {};
   returns: {};
   resources: {};
@@ -25,6 +25,8 @@ export const refreshed: void = await apps.mail.refresh();
 export const archived: CompleteResult<unknown> = await apps.mail.archive({ id: "1" });
 export const search: ToolCall = apps.mail.search.prepare({ query: "invoices" });
 export const reminder: ToolCall = apps.asApp().notes.remind.prepare({ at: "09:00" });
+export const listing: ToolCall = apps.mail.tools.prepare({ name: "tasks", arguments: { list: "inbox" } });
+export const recap: ToolCall = apps.notes.tools.prepare({ name: "events", arguments: { since: "monday" } });
 export const open: ToolResult<{ open: number }> = await apps.mail.tools.call({ name: "tasks", arguments: { list: "inbox" } });
 export const started: ToolResult<{ threads: string[] }> | CreateTaskResult = await apps.mail.tasks.start({ name: "search", arguments: { query: "invoices" } });
 export const { count }: { count: number } = await apps.mail.resources["mail://unread"].read();
@@ -56,7 +58,13 @@ apps.mail.search.prepare(draft);
 // @ts-expect-error
 apps.notes.remind({ at: "09:00" });
 // @ts-expect-error
-apps.notes.tools;
+apps.notes.events.prepare({ since: "monday" });
+// @ts-expect-error
+apps.notes.tools.call({ name: "remind", arguments: { at: "09:00" } });
+// @ts-expect-error
+apps.mail.tools.prepare({ name: "tasks", arguments: {} });
+// @ts-expect-error
+apps.mail.tools.prepare({ name: "send", arguments: {} });
 // @ts-expect-error
 apps.mail.close();
 // @ts-expect-error

@@ -91,7 +91,7 @@ await apps.video.tasks.start({ name: "render", arguments: { scene: "intro" } });
 await apps.chat.resources["chat://messages"].read();
 ```
 
-`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function and is called with `tools.call`.
+`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`.
 
 ## Events
 

@@ -155,6 +155,8 @@ interface ToolMethods<S extends Server> {
   readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
   /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
   readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
+  /** Builds a call to a tool by name as data, to hand to another app that makes it later. */
+  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: S["inputs"][K] }) => ToolCall;
 }
 interface TaskMethods<S extends Server> {
   /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
@@ -180,7 +182,7 @@ interface EventMethods<S extends Server> {
 }
 /** MCP's own namespaces. These are all the names Holon puts on a client, and they win over a tool of the same name. */
 export interface Protocol<S extends Server> {
-  /** MCP's `tools/call` and `tools/list`. */
+  /** MCP's `tools/call` and `tools/list`, and a call to a tool as data. */
   readonly tools: ToolMethods<S>;
   /** MCP's tasks extension. */
   readonly tasks: TaskMethods<S>;
@@ -196,12 +198,12 @@ type Literal<K> = string extends K ? never : K;
 type Result<S extends Server, K> = K extends keyof Returned<S["outputs"], S["returns"]> ? Returned<S["outputs"], S["returns"]>[K] : CompleteResult<unknown>;
 type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
 
-/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function and is called with `tools.call`. Transport, validation, and protocol errors reject the returned promises, and a failure before a call completes says whether the tool did not run or the outcome is unknown. */
+/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises, and a failure before a call completes says whether the tool did not run or the outcome is unknown. */
 export type AppClient<S extends Server> = Tools<S> & Protocol<S>;
-/** This app's own functions, as calls to hand to another app. */
-export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Preparable<S["inputs"][K]> };
+/** This app's own functions, as calls to hand to another app. `tools.prepare` builds the call to one by name. */
+export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Preparable<S["inputs"][K]> } & { readonly tools: Pick<ToolMethods<S>, "prepare"> };
 /** What a client can do through a session something else owns, such as an MCP Apps host relaying for a view: call the server's tools and read its resources. */
-export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<ToolMethods<S>, "call">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<ResourceMethods<S>[U], "read"> } };
+export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<ToolMethods<S>, "call" | "prepare">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<ResourceMethods<S>[U], "read"> } };
 
 /** An app's clients, which act for the caller of the current request. `actAs` and `asApp` return the same clients acting for someone else. */
 export type HolonApps<Apps> = Apps & {

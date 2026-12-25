@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
-import { createApps, bindApps, type CompleteResult, type SessionClient, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
 import { atEnd, environment, serve } from "./helpers.ts";
 
 const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {
@@ -69,7 +69,7 @@ test("a typed call returns what its function returned, and the complete result o
   assert.deepEqual(await shop.tools.call({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
 });
 
-test("a tool named as a namespace or as a method JavaScript calls has no function and is called by name, and a client without a contract has no functions", async () => {
+test("a tool named as a namespace or as a method JavaScript calls has no function and is called and prepared by name, and a client without a contract has no functions", async () => {
   const namespaces = ["tools", "tasks", "resources", "events"];
   const language = ["then", "toJSON", "toString", "valueOf", "toLocaleString"];
   const contract = { tools: [...namespaces, ...language, "constructor", "ship"].map(name => ({ name, inputSchema: { type: "object" } })) };
@@ -80,12 +80,15 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
   assert.deepEqual(Object.keys(orders).sort(), ["constructor", "events", "resources", "ship", "tasks", "tools"]);
   assert.deepEqual(Object.keys(hosted).sort(), ["constructor", "resources", "ship", "tools"]);
   assert.deepEqual([Object.keys(bare).sort(), Reflect.get(bare, "ship")], [["events", "resources", "tasks", "tools"], undefined]);
-  assert.deepEqual([Object.keys(orders.tools).sort(), Object.keys(hosted.tools)], [["call", "list"], ["call"]]);
-  for (const client of [orders, hosted]) {
+  assert.deepEqual([Object.keys(orders.tools).sort(), Object.keys(hosted.tools).sort()], [["call", "list", "prepare"], ["call", "prepare"]]);
+  for (const [app, client] of Object.entries({ orders, hosted })) {
     assert.deepEqual(namespaces.map(name => typeof Reflect.get(client, name) === "function"), [false, false, false, false]);
     assert.deepEqual(language.map(name => Reflect.get(client, name)), [undefined, undefined, undefined, undefined, undefined]);
     assert.equal(await client, client);
-    for (const name of [...namespaces, ...language]) assert.partialDeepStrictEqual(await client.tools.call({ name, arguments: {} }), named(name));
+    for (const name of [...namespaces, ...language]) {
+      assert.partialDeepStrictEqual(await client.tools.call({ name, arguments: {} }), named(name));
+      assert.deepEqual(client.tools.prepare({ name, arguments: { id: "o1" } }), { app, name, arguments: { id: "o1" } });
+    }
   }
 });
 
@@ -167,7 +170,7 @@ test("a session binding passes a call and its signal to the session, and a custo
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
 });
 
-test("a prepared call reaches the tool it is handed to as the tool-call object, and an app's own functions can only be prepared", async () => {
+test("a prepared call reaches the tool it is handed to as the tool-call object, and an app's own functions can only be prepared, by name too", async () => {
   const sent: unknown[] = [];
   const session: ToolSession = {
     callTool: async request => { sent.push(request.arguments); return { content: [] }; },
@@ -175,10 +178,11 @@ test("a prepared call reaches the tool it is handed to as the tool-call object, 
   };
   const identity = { name: "com.example/checkout", version: "1" };
   const { orders } = bindApps(identity, { orders: { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] } }, { orders: { session } });
-  const { checkout } = createApps(identity, {}, "checkout");
-  await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" })] });
-  assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }] }]);
-  assert.deepEqual([typeof checkout.reorder, checkout.tools, checkout.then], ["object", undefined, undefined]);
+  type Checkout = OwnApp<{ inputs: { reorder: { orderId: string }; events: { since: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>;
+  const { checkout } = createApps(identity, {}, "checkout") as unknown as { checkout: Checkout };
+  await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "events", arguments: { since: "o1" } })] });
+  assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "events", arguments: { since: "o1" } }] }]);
+  assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["events", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
 });
 
 test("a call without a timeout waits past the MCP client's default, and progress restarts a timeout", { timeout: 10000 }, async t => {

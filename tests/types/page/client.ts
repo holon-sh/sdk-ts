@@ -12,6 +12,7 @@ await hosted.search({ query: "invoices" });
 await remote.search({ query: "invoices" });
 await remote.tools.list();
 await bare.tools.call({ name: "search", arguments: {} });
+hosted.tools.prepare({ name: "search", arguments: { query: "invoices" } });
 
 // @ts-expect-error
 await hosted.serach({ query: "invoices" });

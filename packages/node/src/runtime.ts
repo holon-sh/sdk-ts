@@ -5,7 +5,7 @@ import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { TAKEN, ToolCallError } from "./protocol.js";
-import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, Preparable, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
+import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
 
 export { ToolCallError } from "./protocol.js";
 export type { AppClient, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
@@ -49,7 +49,6 @@ type Named<C extends Contract | null> = C extends Contract ? {
   subscriptions: Record<Names<C["events"]>, Record<string, unknown>>;
   occurrences: Record<Names<C["events"]>, unknown>;
 } : Untyped;
-type Own = Readonly<Record<string, Preparable<Record<string, unknown>>>>;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding, C extends Contract | null> = B extends EndpointBinding ? AppClient<Named<C>> : SessionClient<Named<C>>;
 /** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
@@ -82,7 +81,7 @@ function defaultValidator(schema: object): Check {
 }
 
 /** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. A client has a function for each tool of its app's contract, typed by name when the contract is written out. Under the app's own name are its functions, as calls to hand to another app. */
-export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: Own }> {
+export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
   const clients = (override?: IdentityOverride) => {
     const apps: Record<string, object> = Object.create(null);
     for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name, override)), contract);
@@ -122,12 +121,14 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
     };
   };
   const { functions, call, start } = tools(link, contract, expect);
+  const prepare = prepareNamed(link.name);
   return Object.freeze(Object.assign(Object.create(null), functions, link.hosted
-    ? { tools: Object.freeze({ call }), resources: resources(link, contract, expect) } satisfies SessionClient<Untyped>
+    ? { tools: Object.freeze({ call, prepare }), resources: resources(link, contract, expect) } satisfies SessionClient<Untyped>
     : {
       tools: Object.freeze({
         list: async (options?: CallOptions) => (await link.connected(options, ({ client }) => client.listTools(undefined, patient(options)))).tools,
         call,
+        prepare,
       }),
       tasks: Object.freeze({
         start,
@@ -295,7 +296,9 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
 }
 
 const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => ({ app, name, arguments: input });
+const prepareNamed = (app: string): Protocol<Untyped>["tools"]["prepare"] => request => toolCall(app, request.name)(request.arguments);
 
-function ownApp(app: string): Own {
-  return new Proxy(Object.freeze({}), { get: (_, name) => typeof name === "string" && !Object.hasOwn(TAKEN, name) ? { prepare: toolCall(app, name) } : undefined });
+function ownApp(app: string): OwnApp<Untyped> {
+  const namespaces = Object.freeze({ tools: Object.freeze({ prepare: prepareNamed(app) }) });
+  return new Proxy(namespaces, { get: (_, name) => name === "tools" ? namespaces.tools : typeof name === "string" && !Object.hasOwn(TAKEN, name) ? { prepare: toolCall(app, name) } : undefined });
 }
