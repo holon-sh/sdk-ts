@@ -7,6 +7,7 @@ export interface File {
   readonly type: string;
   /** Size in bytes. */
   readonly size: number;
+  /** Its bytes, from the first one at each call. */
   stream(): ReadableStream<Uint8Array>;
 }
 

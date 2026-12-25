@@ -186,7 +186,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
    * `server.server.use("tools/call", ...)` sees the calls of functions too.
    */
   setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
-  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. */
+  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes, which an app that takes or returns files raises to hold them. */
   handler?: CreateMcpHandlerOptions;
 }
 
@@ -542,7 +542,7 @@ export class App implements McpHttpHandler {
       if (takesFiles(signature.inputSchema)) taking.add(name);
       if (!files && (taking.size || signature.file)) {
         files = true;
-        handler = served({ maxRequestBodySize: REQUEST_BYTES, bus: this.bus });
+        handler = served({ bus: this.bus, maxRequestBodySize: Math.max(serving?.maxRequestBodySize ?? 0, REQUEST_BYTES) });
       }
       const declared: Run = (...args) => {
         if (asking.has(name)) refuse(`${name} asks its caller first, so it runs only as a tool call`);
@@ -552,7 +552,7 @@ export class App implements McpHttpHandler {
       return Object.defineProperty(declared, "name", { value: name });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
-    const served = (raised?: CreateMcpHandlerOptions) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...raised, ...serving });
+    const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
     let handler = served();
     ({ notify: this.notify, bus: this.bus } = handler);
     this.close = () => handler.close();

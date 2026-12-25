@@ -93,7 +93,7 @@ test("the files a result embeds are its downloads, by the base name in their URI
   assert.equal(await read(result.downloads?.[0]), "a,b\n1,2");
 });
 
-const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
+const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums", handler: { maxRequestBodySize: 99 } });
 type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
 interface Page { scan: Photo }
 let ran = 0;
@@ -125,6 +125,14 @@ async function serving(t: TestContext) {
   return client;
 }
 
+test("an app that takes files still tells its subscribers what changed", { timeout: 10000 }, async t => {
+  const client = await connectClient(t, `${await start(t, { default: album })}/mcp`);
+  const changed = new Promise<void>(resolve => client.setNotificationHandler("notifications/tools/list_changed", () => resolve()));
+  await client.listen({ toolsListChanged: true });
+  album.notify.toolsChanged();
+  await changed;
+});
+
 const jpeg = (name: string, body: string) => new globalThis.File([body], name, { type: "image/jpeg" });
 
 test("a function takes files at any depth of its input, and its confirm sees only what they are", async t => {
@@ -144,9 +152,9 @@ test("a returned file is embedded in the result, and one too large is an error",
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
   ]);
-  const { type, size, stream } = await client.call(print, { bytes: 524288 });
-  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 524288, 524288]);
-  await assert.rejects(client.call(print, { bytes: 524289 }), /print ran, but the file it returned is 524289 bytes/);
+  const { type, size, stream } = await client.call(print, { bytes: 8388608 });
+  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 8388608, 8388608]);
+  await assert.rejects(client.call(print, { bytes: 8388609 }), /print ran, but the file it returned is 8388609 bytes, over the limit of 8388608/);
 });
 
 test("a call holds as many bytes of files as the app says it takes, beside its other arguments, and no more", async t => {
@@ -156,9 +164,9 @@ test("a call holds as many bytes of files as the app says it takes, beside its o
   const id = { id: "a", mimeType: "text/plain" };
   const data = (size: number) => ({ size, data: Buffer.alloc(size, "a").toString("base64") });
   const large = await connected.callTool({ name: "copy", arguments: { file: { ...id, ...data(maxInlineBytes) }, padding: "a".repeat(4_000_000) } });
-  assert.match(JSON.stringify(large.content), /copy ran, but the file it returned is 2097152 bytes/);
+  assert.deepEqual((large.content as object[])[0], { type: "text", text: `file (text/plain, ${maxInlineBytes} bytes)` });
   const over = await connected.callTool({ name: "copy", arguments: { file: { ...id, ...data(maxInlineBytes + 1) } } });
-  assert.match(JSON.stringify(over.content), /copy did nothing: the files are 2097153 bytes in total/);
+  assert.match(JSON.stringify(over.content), /copy did nothing: the files are 8388609 bytes in total, over the limit of 8388608/);
   await assert.rejects(client.call(copy, { file: new Blob([new Uint8Array(maxInlineBytes + 1)]) }), /the tool was not called/);
 });
 
@@ -170,7 +178,7 @@ test("a call whose files are not what the function takes does nothing", async t 
     [[photo, photo], 'two files have the id "a"'],
     [[{ ...photo, size: 17 }], '"a.jpg" is 17 bytes, over the limit of 16'],
     [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf or image/*'],
-    [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline, up to 2097152 bytes in total'],
+    [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline, up to 8388608 bytes in total'],
     [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
     [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
   ] as const) {

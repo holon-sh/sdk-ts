@@ -121,7 +121,7 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
     ...(!link.hosted && {
       startTask,
       getTask: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
-        const task = await connection.tasks.get(taskId, patient(options)) as Task;
+        const task = await connection.tasks().get(taskId, patient(options)) as Task;
         return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
       }, { tasks: true }),
       updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) =>
@@ -162,7 +162,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
       const send = async (): Promise<WireToolResult> => {
         const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as Tool }) };
         if (!connection || !acceptTask) return client.callTool(next, sent);
-        const outcome = await connection.tasks.callTool(next, sent);
+        const outcome = await connection.tasks().callTool(next, sent);
         return outcome.kind === "task" ? outcome.task : outcome.result;
       };
       for (let round = 0; ;) {

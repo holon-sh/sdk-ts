@@ -140,13 +140,14 @@ const fileArgument = (rules: object) => ({
 test("derive reads the files that a function takes, at any depth, and returns", t => {
   const root = project(t, {
     "server.ts": `
-import { App } from "holon-sh/app";
+import { App, type Json } from "holon-sh/app";
 import type { Accept, File, MaxSize } from "holon-sh/ext/files";
 type Photo = File & Accept<"image/*" | ".heic"> & MaxSize<20971520>;
 interface Page { scan: File & MaxSize<9> & MaxSize<5> }
+interface Folder { holds: (File | Folder)[] }
 const app = ${made};
 /** Add photos. */
-const add = app.fn((input: { photos: Photo[]; /** Shown first. */ cover?: Photo; source: File | string; note: File | null; pages: Record<string, Page> }): void => {});
+const add = app.fn((input: { photos: Photo[]; /** Shown first. */ cover?: Photo; source: File | string; note: File | null; pages: Record<string, Page>; link: File | { url: string } | Record<string, string> | string[]; folder: Folder; tagged: { is: "file"; of: File } | { is: "json"; of: Json } }): void => {});
 /** Export photos. */
 const save = app.fn.read(async (): Promise<File> => new Blob([]));
 `,
@@ -162,8 +163,14 @@ const save = app.fn.read(async (): Promise<File> => new Blob([]));
           source: { anyOf: [{ type: "string" }, fileArgument({})] },
           note: { anyOf: [{ type: "null" }, fileArgument({})] },
           pages: { type: "object", properties: {}, additionalProperties: { $ref: "#/$defs/Page" } },
-        }, ["photos", "source", "note", "pages"]),
-        $defs: { Page: object({ scan: fileArgument({ maxSize: 5 }) }) },
+          link: { anyOf: [{ type: "array", items: { type: "string" } }, fileArgument({}), { type: "object", properties: {}, additionalProperties: { type: "string" } }, object({ url: { type: "string" } })] },
+          folder: { $ref: "#/$defs/Folder" },
+          tagged: { anyOf: [object({ is: { const: "file" }, of: fileArgument({}) }), object({ is: { const: "json" }, of: {} })] },
+        }, ["photos", "source", "note", "pages", "link", "folder", "tagged"]),
+        $defs: {
+          Page: object({ scan: fileArgument({ maxSize: 5 }) }),
+          Folder: object({ holds: { type: "array", items: { anyOf: [fileArgument({}), { $ref: "#/$defs/Folder" }] } } }),
+        },
       },
     },
     save: { description: "Export photos.", file: true },
@@ -202,6 +209,8 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(): string[] => []", "result: must be an object"],
   ['(input: { a: File; b: File & Accept<"text/csv">; c: Blob[] }): void => {}', `input.a: File ${importFile}`, `input.b: File ${importFile}`, `input.c[]: Blob ${importFile}`],
   ["(input: { a: string & MaxSize<5>; b: Attachment & Minimum<1> }): void => {}", "input.a: maxSize only applies to file", "input.b: minimum only applies to number"],
+  ["(input: { a: Attachment & { name: string } }): void => {}", "input.a: only Accept and MaxSize narrow a File"],
+  ["(input: { a: Record<string, Json> | Attachment; b: (Attachment | Json)[]; c: { d: Attachment } | { d: Record<string, Json> }; e: Attachment | (Attachment & MaxSize<5>); f: Attachment[] | Record<string, Json>[] }): void => {}", ...["a", "b[]", "c", "e", "f"].map(at => `input.${at}: a file could be read as another type of this union`)],
   ["(input: Attachment): void => {}", "input: must be an object"],
   ["(): File => new File([], '')", `result: File ${importFile}`],
   ["(): Attachment | null => null", `result: ${onlyFile}`],

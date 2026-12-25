@@ -1,14 +1,13 @@
 // Server side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import { CLIENT_CAPABILITIES_META_KEY, DEFAULT_MAX_REQUEST_BODY_SIZE } from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import type { CallToolResult, ClientCapabilities, ListToolsResult, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
 import { ToolError } from "../app.js";
 import { EXTENSION, fileOf, type FileInput, type FileRules } from "./files.shared.js";
 import type { File } from "./files.js";
 
-const INLINE_BYTES = 2097152;
-export const REQUEST_BYTES: number = DEFAULT_MAX_REQUEST_BODY_SIZE + Math.ceil(INLINE_BYTES / 3) * 4;
-const RETURNED_BYTES = 524288;
+const INLINE_BYTES = 8388608;
+export const REQUEST_BYTES: number = 4194304 + 4 * Math.ceil(INLINE_BYTES / 3);
 
 function declares({ mcpReq }: ServerContext): boolean {
   const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } = mcpReq.envelope ?? {};
@@ -63,7 +62,7 @@ export const received = (file: FileInput): File => fileOf(file, () => new Blob([
 
 export async function embedded(name: string, file: File): Promise<CallToolResult> {
   const { size } = file;
-  if (size > RETURNED_BYTES) throw new ToolError(`${name} ran, but the file it returned is ${size} bytes, over the limit of ${RETURNED_BYTES}.`);
+  if (size > INLINE_BYTES) throw new ToolError(`${name} ran, but the file it returned is ${size} bytes, over the limit of ${INLINE_BYTES}.`);
   const bytes = Buffer.from(await new Response(file.stream()).arrayBuffer());
   if (bytes.length !== size) throw new Error(`the file holds ${bytes.length} bytes, not its size of ${size}`);
   const label = file.name || "file";
