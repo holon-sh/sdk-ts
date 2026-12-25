@@ -20,7 +20,6 @@ type Settings = Json | "deferred";
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const isPlain = (value: unknown): value is Json => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const present = (value: unknown): Json | undefined => isObject(value) ? Object.fromEntries(Object.entries(value).filter(([, member]) => member !== null)) : undefined;
 const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
 const quoted = (name: string | undefined) => name === undefined ? "a file" : JSON.stringify(name);
 
@@ -63,15 +62,15 @@ function expand(schemas: unknown[], root: unknown): Json[] {
   return [...seen];
 }
 
-interface Found { file: File; schema: Json; input: FileInput }
+interface Found { file: File; digested: boolean; input: FileInput }
 
 function replace(value: unknown, schemas: unknown[], root: unknown, path: string, found: Found[], label: string): unknown {
   if (isFile(value)) {
-    const schema = expand(schemas, root).find(schema => "x-mcp-file" in schema);
-    if (!schema) throw new Error(`${label}: the file at ${path || "/"} is not a file argument of the tool; the tool was not called.`);
+    const taking = expand(schemas, root).filter(schema => "x-mcp-file" in schema);
+    if (!taking.length) throw new Error(`${label}: the file at ${path || "/"} is not a file argument of the tool; the tool was not called.`);
     const name = baseName(value.name);
     const input: FileInput = { id: crypto.randomUUID(), ...(name !== undefined && { name }), mimeType: value.type || "application/octet-stream", size: value.size };
-    found.push({ file: value, schema, input });
+    found.push({ file: value, digested: taking.some(({ required }) => list(required).includes("digest")), input });
     return input;
   }
   if (Array.isArray(value)) {
@@ -121,10 +120,8 @@ export async function prepare(args: Json | undefined, { label, connection, schem
   const root = await schema(connection);
   const found: Found[] = [];
   const replaced = replace(args, [root], root, "", found, label) as Json;
-  await Promise.all(found.map(async ({ file, schema, input }) => {
-    const descriptor = present(schema["x-mcp-file"]) ?? {};
-    if (typeof descriptor.maxSize === "number" && input.size > descriptor.maxSize) throw new Error(`${label}: ${quoted(input.name)} is ${input.size} bytes, over the tool's limit of ${descriptor.maxSize}; the tool was not called.`);
-    if (list(schema.required).includes("digest")) input.digest = { algorithm: "sha-256", value: await sha256(file) };
+  await Promise.all(found.map(async ({ file, digested, input }) => {
+    if (digested) input.digest = { algorithm: "sha-256", value: await sha256(file) };
   }));
   const encodeInline = async (advertised: Settings): Promise<DeferredFiles | undefined> => {
     if (advertised === "deferred") return async () => encodeInline(await discover());

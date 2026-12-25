@@ -17,7 +17,7 @@ const schema = {
     file: { $ref: "#/$defs/file" },
     more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
     bag: { type: "object", properties: { named: { type: "string" } }, additionalProperties: { $ref: "#/$defs/file" } },
-    checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] },
+    checked: { anyOf: [fileInput, { ...fileInput, required: [...fileInput.required, "digest"] }] },
     bucket: { type: "string", "x-mcp-header": "Bucket" },
   },
   $defs: { file: fileInput },
@@ -71,7 +71,7 @@ test("small files travel inline with their digest when the schema requires it, a
   assert.deepEqual({ ...more[1], id: typeof more[1].id }, { id: "string", mimeType: "application/octet-stream", size: 0 });
   assert.equal(bag.extra.data, Buffer.from("ok").toString("base64"));
   assert.equal(bag.constructor.data, Buffer.from("c").toString("base64"));
-  for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(save(input));
+  for (const input of [{ file: new Blob(["123456789"]) }, { other: new Blob(["x"]) }]) await assert.rejects(save(input));
   assert.equal(calls.length, 1);
 });
 
@@ -123,7 +123,7 @@ const count = album.fn.read((): { ran: number } => ({ ran }));
 const archive = new App({ name: "com.example/archive", version: "0.1.0", description: "An archive", handler: { maxRequestBodySize: 1_000_000 } });
 
 /** Keep a file. */
-const keep = archive.fn.write((input: { file: File & MaxSize<1>; padding: string }): void => {});
+const keep = archive.fn.write((input: { page: { is: "thumbnail"; scan: File & MaxSize<1> } | { is: "original"; scan: File & MaxSize<4> }; padding?: string }): void => {});
 
 async function serving(t: TestContext, app = album) {
   const client = await testApp(app);
@@ -183,8 +183,10 @@ test("an app takes the most bytes of files that one of its functions declares, b
     assert.equal((await connected.callTool({ name: "copy", arguments: { ...most, ...over } })).isError, true);
   }
   const limited = await serving(t, archive);
-  await limited.call(keep, { file: new Blob(["a"]), padding: "a".repeat(900_000) });
-  await assert.rejects(limited.call(keep, { file: new Blob(["a"]), padding: "a".repeat(1_000_000) }), /1000000/);
+  const scan = new Blob(["scan"]);
+  await limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(900_000) });
+  await assert.rejects(limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(1_000_000) }), /1000000/);
+  await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
 });
 
 test("a call whose files are not what the function takes does nothing", async t => {
