@@ -21,7 +21,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Confirmed, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import { App, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
 import type { Caller, Principal } from "holon-sh/context";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
@@ -221,7 +221,7 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
-      "14: second: second parameter must be Context or Confirmed<T>",
+      "14: second: second parameter must be Context",
       `16: third: app.fn.read ${notOne}`,
       "18: undocumented: needs a doc comment",
       "20: $price: is not a name a function can have",
@@ -288,11 +288,10 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
 
 test("a function that its app cannot run is refused at its line", async t => {
   const cases: [declared: string, why: RegExp][] = [
-    ["it = app.fn.write((_: Confirmed): void => {})", /it: a confirm callback and a Confirmed<T> parameter go together/],
-    ['it = app.fn.write((): void => {}, { confirm: () => "Sure?" })', /it: a confirm callback and a Confirmed<T> parameter go together/],
     ['it = app.fn.write((): void => {}, { confrim: () => "Sure?" })', /it: app\.fn\.write has no option confrim/],
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
     ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
+    ["it = app.fn.read((_: Context & { principal: object }): void => {})", /it: context parameter must be Context, not a narrower type/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
@@ -304,7 +303,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", set
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Confirmed } from "holon-sh/app";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context } from "holon-sh/app";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};
