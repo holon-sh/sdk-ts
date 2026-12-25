@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { json } from "node:stream/consumers";
+import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { McpServer, CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { environment, listen, scripted, serve } from "./helpers.ts";
+import { environment, listen, scripted, serve, type Message } from "./helpers.ts";
 
 function orders() {
   const server = new McpServer({ name: "orders", version: "1" });
@@ -43,6 +45,39 @@ test("an explicit binding sends a server one request per call, clients declare o
     await apps.payments.tools.call({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
+});
+
+test("an endpoint binding's OAuth provider discards the credentials its authorization server refuses", { timeout: 10000 }, async t => {
+  const endpoint = await listen(t, createServer((req, res) => req.url === "/token"
+    ? res.writeHead(400, { "content-type": "application/json" }).end('{"error":"invalid_client"}')
+    : res.writeHead(req.url === "/mcp" ? 401 : 404).end()));
+  const { origin } = new URL(endpoint);
+  const discarded: string[] = [];
+  const authProvider: OAuthClientProvider = {
+    sdkLogger: {},
+    redirectUrl: "http://localhost/callback",
+    clientMetadata: { redirect_uris: ["http://localhost/callback"] },
+    discoveryState: () => ({ authorizationServerUrl: origin, authorizationServerMetadata: { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, response_types_supported: ["code"] } }),
+    clientInformation: () => ({ client_id: "checkout" }),
+    tokens: () => ({ access_token: "stale", token_type: "Bearer", refresh_token: "stale" }),
+    saveTokens: () => {},
+    invalidateCredentials: scope => void discarded.push(scope),
+    redirectToAuthorization: () => {},
+    saveCodeVerifier: () => {},
+    codeVerifier: () => "",
+  };
+  const { orders: app } = bindApps(identity, { orders: contract }, { orders: { endpoint, authProvider } });
+  await assert.rejects(app.get_order({ id: "a" }));
+  assert.deepEqual(discarded, ["client", "tokens"]);
+});
+
+test("a call reads a result sent under a reason phrase outside ASCII", { timeout: 10000 }, async t => {
+  environment(t, { ORDERS_MCP_URL: await listen(t, createServer(async (req, res) => {
+    const { id } = await json(req) as Message;
+    res.writeHead(200, "Reçu", { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [], structuredContent: { id: "a" } } }));
+  })) });
+  const result = await createApps(identity, { orders: contract }).orders.tools.call({ name: "get_order", arguments: { id: "a" } });
+  assert.deepEqual(result.structuredContent, { id: "a" });
 });
 
 test("an environment-bound call reaches a 2026-07-28 server that refuses discovery, or leaves it unanswered until the caller aborts", { timeout: 10000 }, async t => {

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
-import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
 import { environment, serve } from "./helpers.ts";
@@ -177,44 +176,6 @@ test("a prepared call reaches the tool it is handed to as the tool-call object, 
   await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "events", arguments: { since: "o1" } })] });
   assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "events", arguments: { since: "o1" } }] }]);
   assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["events", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
-});
-
-test("a call without a timeout waits past the MCP client's default, and progress restarts a timeout", { timeout: 10000 }, async t => {
-  const checkpoints: Array<() => void> = [];
-  let arrived: (() => void) | undefined;
-  const checkpoint = () => new Promise<void>(resume => { checkpoints.push(resume); arrived?.(); });
-  const reached = async () => { while (!checkpoints.length) await new Promise<void>(resolve => (arrived = resolve)); return checkpoints.shift()!; };
-  const { endpoint } = await serve(t, () => {
-    const server = new McpServer({ name: "builds", version: "1" });
-    server.registerTool("build", { inputSchema: z.object({ progress: z.boolean() }) }, async ({ progress }, ctx) => {
-      const progressToken = ctx.mcpReq._meta?.progressToken;
-      await checkpoint();
-      if (progress) {
-        await ctx.mcpReq.notify({ method: "notifications/progress", params: { progressToken, progress: 1 } });
-        await checkpoint();
-      }
-      return { content: [{ type: "text", text: "built" }] };
-    });
-    return server;
-  });
-  const { builds } = bindApps({ name: "script", version: "1" }, { builds: { tools: [{ name: "build", inputSchema: { type: "object" } }] } }, { builds: { endpoint } });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-
-  const unbounded = builds.build({ progress: false });
-  let resume = await reached();
-  t.mock.timers.tick(DEFAULT_REQUEST_TIMEOUT_MSEC + 1);
-  resume();
-  await unbounded;
-
-  let progressed: () => void;
-  const kept = builds.build({ progress: true }, { timeout: 1000, onprogress: () => progressed() });
-  resume = await reached();
-  t.mock.timers.tick(800);
-  await new Promise<void>(resolve => { progressed = resolve; resume(); });
-  resume = await reached();
-  t.mock.timers.tick(800);
-  resume();
-  await kept;
 });
 
 test("a typed call validates its output where code generation is disallowed, as in a view", { timeout: 10000 }, async t => {

@@ -1,9 +1,9 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
+import { fetchEndpoint, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -83,7 +83,7 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
     fetch: (input, init) => {
       const headers = new Headers(init?.headers);
       propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
-      return (resolved.fetch ?? fetch)(input, { ...init, headers });
+      return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
     },
     requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
   });
@@ -100,7 +100,9 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
       return tasks;
     },
     close: async () => {
-      await transport.terminateSession().catch(() => {});
+      const ended = new AbortController();
+      await Promise.race([transport.terminateSession().catch(() => {}), sleep(DEFAULT_REQUEST_TIMEOUT_MSEC, ended.signal)]);
+      ended.abort();
       await transport.close();
       await ready.catch(() => {});
     },
