@@ -11,7 +11,7 @@ export async function base64(file: File): Promise<string> {
   return Buffer.from(await new Response(file.stream()).arrayBuffer()).toString("base64");
 }
 
-export async function sha256(file: File): Promise<string> {
+export async function sha256(file: File): Promise<string | undefined> {
   const hash = createHash("sha256");
   for await (const chunk of file.stream()) hash.update(chunk);
   return hash.digest("base64url");

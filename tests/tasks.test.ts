@@ -2,6 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { InsufficientScopeError, ProtocolError, SdkHttpError } from "@modelcontextprotocol/client";
+import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, ToolError, type Context } from "holon-sh/app";
@@ -44,7 +45,7 @@ const rows: Row[] = [
     name: "tasks.get gives a completed task's files as downloads",
     act: async app => {
       const got = await app.tasks.get(labelled.taskId);
-      return got.status === "completed" && new Response(got.result.downloads?.[0]?.stream()).text();
+      return got.status === "completed" && new Response(downloads(got.result)[0]?.stream()).text();
     },
     request: `tasks/get ${labelled.taskId} declared`,
     returns: label,

@@ -25,14 +25,14 @@ interface ConnectOptions {
 interface Shared {
   readonly name: string;
   /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. */
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options?: CallOptions, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options?: CallOptions) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
   /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
   endpoint(kept?: boolean): Endpoint;
   connect(binding: Endpoint, options?: ConnectOptions): Connection;
@@ -119,7 +119,7 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
 }
 
 export function hostedLink(name: string, session: ToolSession): HostedLink {
-  return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session, options); } };
+  return { name, hosted: true, session: async (options = {}, run) => { options.signal?.throwIfAborted(); return run(session, options); } };
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
@@ -127,11 +127,11 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
     given?.signal?.throwIfAborted();
     const resolved = endpoint(mode?.tasks);
     throwIfScopeEnded(resolved.scopeSignal);
-    const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given;
-    options?.signal?.throwIfAborted();
+    const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
+    options.signal?.throwIfAborted();
     const active = connect(identity, resolved, { ...mode, call: options });
     try {
-      await untilAborted(active.ready, options?.signal);
+      await untilAborted(active.ready, options.signal);
       return await run(active, options);
     } finally {
       await active.close();

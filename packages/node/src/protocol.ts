@@ -34,8 +34,6 @@ export type CallMetadata = Omit<CallToolRequest["params"], "name" | "arguments">
 type Fields<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] };
 type Completed = Omit<Fields<CallToolResult>, "structuredContent" | "isError"> & {
   resultType: "complete";
-  /** The files among the content the tool returned: its embedded blob resources. */
-  downloads?: File[];
 };
 /** Successful tool result with contract-typed structured content. */
 export type CompleteResult<Output> = Completed & { isError?: false; structuredContent: Output };
@@ -56,7 +54,7 @@ interface TaskFields { taskId: string; statusMessage?: string; createdAt: string
 export type DetailedTask = TaskFields & (
   | { status: "working" | "cancelled" }
   | { status: "input_required"; inputRequests: InputRequests }
-  | { status: "completed"; result: CallToolResult & Pick<Completed, "downloads"> }
+  | { status: "completed"; result: CallToolResult }
   | { status: "failed"; error: JSONRPCErrorResponse["error"] }
 );
 /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
@@ -161,10 +159,11 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
 
 /** A tool call as data, to hand to another app that makes it later. */
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
-type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
+type Input<P> = {} extends P ? [input?: P] : [input: P];
 
-type WithFiles<T, As = File> = T extends File ? As : T extends Pick<FileInput, "id" | "mimeType" | "size"> ? T | Extract<As, File> : T extends (infer E)[] ? E[] extends T ? WithFiles<E, As>[] : MembersWithFiles<T, As> : T extends object ? MembersWithFiles<T, As> : T;
-type MembersWithFiles<T, As> = { [K in keyof T]: WithFiles<T[K], As> };
+/** Arguments as data: at each file argument, the record that a call sends for the file in place of the `File`. */
+export type AsData<T> = T extends File ? FileInput : T extends (infer E)[] ? E[] extends T ? AsData<E>[] : MembersAsData<T> : T extends object ? MembersAsData<T> : T;
+type MembersAsData<T> = { [K in keyof T]: AsData<T[K]> };
 
 /** One server's contract as types. Every client type takes this and nothing else. */
 export interface Server {
@@ -202,35 +201,35 @@ type CallRequest<Name, Arguments> = CallMetadata & { name: Name; arguments: Argu
 /** A tool whose call can be built without making it. */
 export interface Preparable<I> {
   /** Builds the call as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
-  readonly prepare: (...input: Input<I, WithFiles<I, FileInput>>) => ToolCall;
+  readonly prepare: (...input: Input<AsData<I>>) => ToolCall;
 }
 /** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
-export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I, WithFiles<I>>, options?: Options]) => Promise<O>) & Preparable<I>;
+export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
 
 /** What a function marked `task: true` has beside its call. */
 export interface Startable<I, O> {
   /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. */
-  readonly start: (...input: [...Input<I, WithFiles<I>>, options?: ToolCallOptions]) => Promise<Task<O>>;
+  readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;
   /** The task that `start` gave this id, without asking whether it exists. */
   readonly task: (id: string) => Task<O>;
 }
 /** What a function declared with `app.fn.read` has beside its call. */
 export interface Watchable<I, O> {
   /** Calls the function, then again whenever its app says that something changed and at least once a minute, and calls `onChange` with each answer that differs from the last. Resolves when `signal` aborts. It rejects when the first call fails, when a later one is refused, and with what `onChange` throws. It goes on through anything else, such as a deploy. */
-  readonly watch: (input: WithFiles<I>, onChange: (value: O) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
+  readonly watch: (input: I, onChange: (value: O) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
 }
 
 interface ToolMethods<S extends Server> {
   /** The tools the server lists now. */
   readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
   /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
-  readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
+  readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
   /** Builds a call to a tool by name as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
-  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: WithFiles<S["inputs"][K], FileInput> }) => ToolCall;
+  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: AsData<S["inputs"][K]> }) => ToolCall;
 }
 interface TaskMethods<S extends Server> {
   /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
-  readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, WithFiles<S["inputs"][K]>>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
+  readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
   readonly get: (taskId: string, options?: CallOptions) => Promise<DetailedTask>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */
