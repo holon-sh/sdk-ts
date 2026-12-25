@@ -1,16 +1,18 @@
-/** Identifier of the MCP files extension (draft), the key under which a client and a server declare it in their capabilities. */
-export const EXTENSION = "io.modelcontextprotocol/files";
+import type { Constraint } from "../protocol.js";
 
-/** A file a tool returned for the caller to fetch. Its fields come from the server: they have the types below, but their values are untrusted. */
-export interface Download {
+/** A file that a function takes or returns, or that a call's result holds. A `Blob` is one. */
+export interface File {
   readonly name?: string;
-  readonly mimeType: string;
+  /** Its media type. */
+  readonly type: string;
   /** Size in bytes. */
   readonly size: number;
-  /** SHA-256 of the file, base64url without padding. */
-  readonly digest?: { algorithm: "sha-256"; value: string };
-  /** RFC 3339 time after which the file can no longer be fetched. */
-  readonly expiresAt?: string;
-  /** Fetch the file. Rejects, keeping no bytes, when it has expired, its target breaks the extension's rules, or the bytes do not match size or digest. */
-  blob(options?: { signal?: AbortSignal }): Promise<Blob>;
+  /** Its bytes, from the first one at each call. */
+  stream(): ReadableStream<Uint8Array>;
 }
+
+/** Restricts a `File` a function takes to media types, such as "image/*", or to names that end as given, such as ".heic". */
+export type Accept<T extends string> = Constraint<"accept", T>;
+
+/** Restricts a `File` a function takes to at most `N` bytes. No function takes a `File` without it. */
+export type MaxSize<N extends number> = Constraint<"maxSize", N>;

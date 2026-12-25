@@ -1,8 +1,8 @@
-import { isInputRequiredResult, ProtocolError, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
+import { isInputRequiredResult, ProtocolError } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Result, Tool, ToolAnnotations } from "@modelcontextprotocol/client";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
-import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
+import { downloads, prepare } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
 import { RESERVED, ToolCallError } from "./protocol.js";
 import type { AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonClient, OwnClient, Returns, SessionClient, Task, ToolCall, ToolCallOptions, ToolClient, ToolResult } from "./protocol.js";
@@ -22,8 +22,6 @@ export interface EndpointBinding {
   installationUID?: string;
   /** Close the session after every call instead of keeping one connection open. */
   scoped?: boolean;
-  /** Origins the server may name as file upload or download targets, e.g. "https://storage.example.com". Unset, any https origin on a globally reachable address is allowed; set, only these, which may also be http on loopback or have a non-global address. */
-  fileOrigins?: string[];
 }
 type Binding = EndpointBinding | { session: ToolSession };
 /** The calling application. */
@@ -124,7 +122,7 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
       startTask,
       getTask: (taskId: string, options?: CallOptions) => link.connected(options, async connection => {
         const task = await connection.tasks().get(taskId, patient(options)) as Task;
-        return task.status === "completed" ? { ...task, result: await downloads(task.result, connection) } : task;
+        return task.status === "completed" ? { ...task, result: downloads(task.result) } : task;
       }, { tasks: true }),
       updateTask: (taskId: string, inputResponses: InputResponses, options?: CallOptions) =>
         link.connected(options, ({ client }) => client.request({ method: "tasks/update", params: { taskId, inputResponses } }, unchecked<Result>(), patient(options)), { tasks: true }),
@@ -144,7 +142,7 @@ const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
 
 const HEADER_MISMATCH = -32020;
 
-type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
+type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 
 function tools(link: Link, contract: Contract | null, expect: Expect): Pick<RuntimeClient, "callTool" | "startTask" | "tools"> {
   const { name } = link;
@@ -155,16 +153,15 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
     const label = `${name}.${request.name}`;
     const result = await link.session(options, async (client, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
-      let { arguments: args, files, finish } = await prepare(request.arguments, {
+      let { arguments: args, finish } = await prepare(request.arguments, {
         label, connection, options,
         schema: async ({ client }) => inputSchema ??= (await client.listTools(undefined, patient(options))).tools.find(({ name }) => name === request.name)?.inputSchema,
       });
-      let next: typeof request = files.size ? { ...request, arguments: args } : request;
-      let uploaded = false;
+      let next: typeof request = { ...request, arguments: args };
       let refreshed = false;
       const send = async (): Promise<WireToolResult> => {
         const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as Tool }) };
-        if (!connection || !files.size && !acceptTask) return client.callTool(next, sent);
+        if (!connection || !acceptTask) return client.callTool(next, sent);
         const outcome = await connection.tasks().callTool(next, sent);
         return outcome.kind === "task" ? outcome.task : outcome.result;
       };
@@ -173,28 +170,17 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
         try {
           result = await send();
         } catch (error) {
-          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && !uploaded && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
+          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
             refreshed = true;
             const { tools } = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
             inputSchema = tools.find(({ name }) => name === request.name)?.inputSchema ?? inputSchema;
             continue;
           }
-          if (uploaded) throw new Error(`${label}: the outcome is unknown; the tool may have run (${error instanceof Error ? error.message : String(error)}).`, { cause: error });
           throw error;
         }
-        if (connection && isUploadRequiredResult(result)) {
-          if (uploaded) throw new Error(`${label}: the server asked for a second upload; the tool did not run.`);
-          const requestState = await upload(result, files, connection, options.signal, label);
-          uploaded = true;
-          const { inputResponses, ...retry } = next;
-          next = { ...retry, requestState };
-          continue;
-        }
-        if (isCreateTaskResult(result) && acceptTask) return result;
-        if (isCreateTaskResult(result) || isUploadRequiredResult(result)) {
-          throw new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type '${result.resultType}' for tools/call`, { resultType: result.resultType, method: "tools/call" });
-        }
-        if (!elicit || !isInputRequiredResult(result) || round++ === 10) return connection ? downloads(result, connection) : result;
+        if (isCreateTaskResult(result)) return result;
+        if (!isInputRequiredResult(result)) return downloads(result);
+        if (!elicit || round++ === 10) return result;
         const inputResponses: InputResponses = {};
         for (const [key, question] of Object.entries(result.inputRequests ?? {})) {
           const answer = question.method === "elicitation/create" ? await elicit(question.params) : undefined;
@@ -202,7 +188,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): Pick<Runt
           inputResponses[key] = answer;
         }
         options.signal?.throwIfAborted();
-        if (finish && !uploaded && result.requestState === undefined) finish = await finish();
+        if (finish && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
     }, acceptTask ? { tasks: true } : undefined);

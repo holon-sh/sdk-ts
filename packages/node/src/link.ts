@@ -10,11 +10,8 @@ import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
 export interface Connection {
   client: Client;
-  resolved: EndpointBinding;
-  authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  /** Call a tool that may answer with a task or an upload request, or read a task. */
   tasks(): TasksClientExtension;
   close(): Promise<void>;
 }
@@ -87,7 +84,6 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     authProvider: resolved.authProvider,
     fetch: (input, init) => {
       const headers = new Headers(init?.headers);
-      if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
       propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
       return (resolved.fetch ?? fetch)(input, { ...init, headers });
     },
@@ -99,7 +95,6 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
   const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
-    resolved,
     ready,
     capabilities,
     tasks: () => {

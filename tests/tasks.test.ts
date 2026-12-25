@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
-import { EXTENSION } from "holon-sh/ext/files";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -13,8 +12,9 @@ const created = { resultType: "task", status: "working", ...task };
 const served = { _meta: { "io.modelcontextprotocol/serverInfo": { name: "packer", version: "1" } } };
 const answer = { size: { action: "accept", content: { size: "small" } } } as const;
 const label = "label\n";
-const file = { name: "label.txt", mimeType: "text/plain", size: label.length, path: "/label.txt", credentials: "omit" };
-const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [], _meta: { [EXTENSION]: { downloads: [file] } } } };
+const file = { type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } };
+const bare = { ...task, status: "completed", result: {} };
+const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [file] } };
 
 interface Row {
   name: string;
@@ -40,10 +40,16 @@ const rows: Row[] = [
     name: "getTask gives a completed task's files as downloads",
     act: async app => {
       const got = await app.getTask(labelled.taskId);
-      return got.status === "completed" && (await got.result.downloads?.[0]?.blob())?.text();
+      return got.status === "completed" && new Response(got.result.downloads?.[0]?.stream()).text();
     },
     request: `tasks/get ${labelled.taskId} declared`,
     returns: label,
+  },
+  {
+    name: "getTask returns a completed task whose result has no content as the server sent it",
+    act: app => app.getTask(task.taskId),
+    request: `tasks/get ${task.taskId} declared`,
+    returns: { ...bare, ...served },
   },
   {
     name: "callTool rejects a task it did not ask for",
@@ -70,18 +76,17 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
   const tenantHeaders: Array<string | null> = [];
   const params = z.object({ taskId: z.string() });
   const handler = createMcpHandler(() => {
-    const server = new McpServer({ name: "packer", version: "1" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
+    const server = new McpServer({ name: "packer", version: "1" });
     server.registerTool("pack", { inputSchema: z.object({ answer: z.enum(["task", "direct"]) }) }, async ({ answer }) => (answer === "task" ? created : packed) as CallToolResult);
     server.registerTool("route", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => created as unknown as CallToolResult);
     server.registerTool("ping", { inputSchema: z.object({ tenant: z.string().meta({ "x-mcp-header": "Tenant" }) }) }, async () => packed);
-    server.server.setRequestHandler("tasks/get", { params }, async () => labelled);
+    server.server.setRequestHandler("tasks/get", { params }, async ({ taskId }) => taskId === labelled.taskId ? labelled : bare);
     server.server.setRequestHandler("tasks/update", { params }, async () => ({}));
     server.server.setRequestHandler("tasks/cancel", { params }, async () => ({}));
     return server;
   });
   const fetch = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
     const request = new Request(input, init);
-    if (request.url.endsWith(file.path)) return new Response(label);
     if (request.headers.get("mcp-method") === "tools/call") tenantHeaders.push(request.headers.get("mcp-param-tenant"));
     if (request.headers.get("mcp-method") === "tools/list" && !request.headers.has("x-workspace")) return new Response(null, { status: 403 });
     const body = request.method === "POST" ? await request.clone().json() as { method?: string; params?: { inputResponses?: unknown; _meta?: Record<string, ClientCapabilities> } } : undefined;
