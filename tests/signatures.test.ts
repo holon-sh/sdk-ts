@@ -22,7 +22,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 
 const imports = `
 import { App, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
-import type { Caller, Principal } from "holon-sh/context";
+import type { Caller, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/ext/files";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
 
@@ -124,6 +124,54 @@ export default app;
   });
 });
 
+// https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#file-arguments
+const fileArgument = (rules: object) => ({
+  "x-mcp-file": rules,
+  ...sent({
+    id: { type: "string", minLength: 1, maxLength: 128 },
+    name: { type: "string" },
+    mimeType: { type: "string" },
+    size: { type: "integer", minimum: 0 },
+    digest: sent({ algorithm: { const: "sha-256" }, value: { type: "string" } }),
+    data: { type: "string" },
+  }, ["id", "mimeType", "size"]),
+});
+
+test("derive reads the files that a function takes, at any depth, and returns", t => {
+  const root = project(t, {
+    "server.ts": `
+import { App } from "holon-sh/app";
+import type { Accept, File, MaxSize } from "holon-sh/ext/files";
+type Photo = File & Accept<"image/*" | ".heic"> & MaxSize<20971520>;
+interface Page { scan: File & MaxSize<9> & MaxSize<5> }
+const app = ${made};
+/** Add photos. */
+const add = app.fn((input: { photos: Photo[]; /** Shown first. */ cover?: Photo; source: File | string; note: File | null; pages: Record<string, Page> }): void => {});
+/** Export photos. */
+const save = app.fn.read(async (): Promise<File> => new Blob([]));
+`,
+  });
+  const photo = fileArgument({ accept: [".heic", "image/*"], maxSize: 20971520 });
+  assert.deepEqual(derive(join(root, "server.ts")), {
+    add: {
+      description: "Add photos.",
+      inputSchema: {
+        ...object({
+          photos: { type: "array", items: photo },
+          cover: { description: "Shown first.", ...photo },
+          source: { anyOf: [{ type: "string" }, fileArgument({})] },
+          note: { anyOf: [{ type: "null" }, fileArgument({})] },
+          pages: { type: "object", properties: {}, additionalProperties: { $ref: "#/$defs/Page" } },
+        }, ["photos", "source", "note", "pages"]),
+        $defs: { Page: object({ scan: fileArgument({ maxSize: 5 }) }) },
+      },
+    },
+    save: { description: "Export photos.", file: true },
+  });
+});
+
+const importFile = `is the platform's own class; import type { File } from "holon-sh/ext/files"`;
+const onlyFile = "a function that returns a file returns exactly a File";
 const noInput = "a caller cannot say who it is in an argument; take Context as the last parameter";
 const notOne = "takes one function of (input: { ... }, ctx: Context), with both types written";
 const misplaced = "a function is named by its const, so write it at the top level of the file as export const name = app.fn.read(...)";
@@ -152,6 +200,12 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(): { a: string } | undefined => undefined", "result: cannot be undefined"],
   ["(): any => ''", "result: any says nothing"],
   ["(): string[] => []", "result: must be an object"],
+  ['(input: { a: File; b: File & Accept<"text/csv">; c: Blob[] }): void => {}', `input.a: File ${importFile}`, `input.b: File ${importFile}`, `input.c[]: Blob ${importFile}`],
+  ["(input: { a: string & MaxSize<5>; b: Attachment & Minimum<1> }): void => {}", "input.a: maxSize only applies to file", "input.b: minimum only applies to number"],
+  ["(input: Attachment): void => {}", "input: must be an object"],
+  ["(): File => new File([], '')", `result: File ${importFile}`],
+  ["(): Attachment | null => null", `result: ${onlyFile}`],
+  ["(): { a: Attachment } => ({ a: new Blob([]) })", `result.a: ${onlyFile}`],
 ];
 
 test("derive refuses, by place, everything that it cannot describe", t => {

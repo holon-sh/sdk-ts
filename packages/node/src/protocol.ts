@@ -1,5 +1,9 @@
 import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, ListToolsResult, OAuthClientProvider, RequestOptions, Result } from "@modelcontextprotocol/client";
-import type { Download } from "./ext/files.js";
+import type { File } from "./ext/files.js";
+
+export type Constraint<K extends string, V extends string | number = "true"> = {
+  readonly "~holon.constraints"?: { readonly [P in K]?: { readonly [L in `${V}`]?: true } };
+};
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
@@ -15,8 +19,8 @@ export type CallMetadata = Omit<CallToolRequest["params"], "name" | "arguments">
 type Fields<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] };
 type Completed = Omit<Fields<CallToolResult>, "structuredContent" | "isError"> & {
   resultType: "complete";
-  /** Files the tool returned, from a server with the files extension. Their targets are removed from _meta, and a file whose fields do not have their types is left out. */
-  downloads?: Download[];
+  /** The files among the content the tool returned: its embedded blob resources. */
+  downloads?: File[];
 };
 /** Successful tool result with contract-typed structured content. */
 export type CompleteResult<Output> = Completed & { isError?: false; structuredContent: Output };
@@ -113,10 +117,10 @@ interface Preparable<P> { readonly prepare: (...input: Input<P>) => ToolCall }
 export interface OwnClient<P> { readonly tools: { readonly [K in Exclude<keyof P, Reserved>]: Preparable<P[K]> } }
 
 type FileInput = { id: string; mimeType: string; size: number };
-type WithFiles<T> = T extends FileInput ? T | Blob : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
+type WithFiles<T> = T extends FileInput ? T | File : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
 type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
 
-/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, its events' arguments and data, and what its functions return. Transport, validation, and protocol errors reject the returned promises. A Blob at a file argument (x-mcp-file) is sent with the files extension: inline when the server takes it, else uploaded to the target the server names. A failure before the call completes says whether the tool did not run or the outcome is unknown. */
+/** The client of a server, typed by its tools' inputs and outputs, its resources' contents, its events' arguments and data, and what its functions return. Transport, validation, and protocol errors reject the returned promises. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export interface ToolClient<I, O, R, A, D, F = {}> {
   /** Close the client's connection to its endpoint. */
   readonly close: () => Promise<void>;

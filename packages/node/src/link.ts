@@ -10,12 +10,9 @@ import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
 export interface Connection {
   client: Client;
-  resolved: EndpointBinding;
-  authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  /** Call a tool that may answer with a task or an upload request, or read a task. */
-  tasks(): TasksClientExtension;
+  tasks: TasksClientExtension;
   close(): Promise<void>;
 }
 
@@ -75,9 +72,8 @@ class Transport extends StreamableHTTPClientTransport {
 export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
 
 function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: Connection) => void, options?: ConnectOptions): Connection {
-  let setup!: Parameters<ClientExtension["setup"]>[0];
-  const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
-  const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
+  const tasks = new TasksClientExtension();
+  const extensions: ClientExtension[] = [filesExtension, ...(options?.tasks ? [tasks] : []), ...(options?.extensions ?? [])];
   const client = new Client(
     { name: identity.name, version: identity.version },
     { capabilities: clientCapabilities, extensions, versionNegotiation: { mode: "auto" }, jsonSchemaValidator: schemas, openTelemetry: true },
@@ -87,7 +83,6 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
     authProvider: resolved.authProvider,
     fetch: (input, init) => {
       const headers = new Headers(init?.headers);
-      if (String(input) === endpoint.href) connection.authorization = headers.get("authorization") ?? undefined;
       propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
       return (resolved.fetch ?? fetch)(input, { ...init, headers });
     },
@@ -99,14 +94,9 @@ function connect(identity: Identity, resolved: Endpoint, onclose?: (connection: 
   const capabilities = prior ? async (call = options?.call) => (await client.discover(call)).capabilities : async () => client.getServerCapabilities();
   const connection: Connection = {
     client,
-    resolved,
     ready,
     capabilities,
-    tasks: () => {
-      const tasks = new TasksClientExtension();
-      tasks.setup({ ...setup, acceptResultType: () => {} });
-      return tasks;
-    },
+    tasks,
     close: async () => {
       await transport.terminateSession().catch(() => {});
       await transport.close();

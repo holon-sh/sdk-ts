@@ -6,6 +6,7 @@ import type { JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./app.js";
+import type { FileRules } from "./ext/files.shared.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
 import { readServerDefaults, type ServerDefaults } from "./manifest.js";
 
@@ -36,7 +37,7 @@ const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype),
 
 const DEEPEST = 64;
 
-const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType }> = {
+const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType & FileRules }> = {
   integer: { on: "number", schema: () => ({ type: "integer" }) },
   minimum: { on: "number", schema: values => ({ minimum: Math.max(...values.map(Number)) }) },
   maximum: { on: "number", schema: values => ({ maximum: Math.min(...values.map(Number)) }) },
@@ -46,6 +47,8 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   maxLength: { on: "string", schema: values => ({ maxLength: Math.min(...values.map(Number)) }) },
   minItems: { on: "array", schema: values => ({ minItems: Math.max(...values.map(Number)) }) },
   maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...values.map(Number)) }) },
+  accept: { on: "file", schema: accept => ({ accept }) },
+  maxSize: { on: "file", schema: values => ({ maxSize: Math.min(...values.map(Number)) }) },
   format: {
     on: "string",
     schema: ([format, ...others]) => {
@@ -60,6 +63,19 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
       return patterns.length === 1 ? { pattern: patterns[0] } : { allOf: patterns.map(pattern => ({ pattern })) };
     },
   },
+};
+
+// https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#file-arguments
+const FILE_INPUT: JsonSchemaType = {
+  properties: {
+    id: { type: "string", minLength: 1, maxLength: 128 },
+    name: { type: "string" },
+    mimeType: { type: "string" },
+    size: { type: "integer", minimum: 0 },
+    digest: { type: "object", properties: { algorithm: { const: "sha-256" }, value: { type: "string" } }, required: ["algorithm", "value"] },
+    data: { type: "string" },
+  },
+  required: ["id", "mimeType", "size"],
 };
 
 function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, source: Ast.SourceFile): Signatures {
@@ -86,6 +102,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const contextType = typeOf("Context");
   const identityFile = checker.getPropertyOfType(contextType, "caller")?.declarations[0]?.path;
   const json = partsOf(typeOf("Json"));
+  const file = checker.getDeclaredTypeOfSymbol(checker.getAliasedSymbol(checker.resolveName("File", SymbolFlags.Type, home.declarations[0]!.resolve(project), true)!));
+  const isFile = (type: Api.Type) => type === file || (type.isIntersectionType() && type.getTypes().includes(file));
 
   const isJson = (type: Api.Type) => {
     const parts = present(type);
@@ -113,14 +131,14 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return holder && ast.isVariableDeclaration(holder) && ast.isVariableDeclarationList(holder.parent) && holder.parent.declarations[0] === holder ? holder.parent.parent : holder;
   }
 
-  function constrained(base: JsonSchemaType, type: Api.Type, where: string): JsonSchemaType {
+  function constrained(base: JsonSchemaType, type: Api.Type, where: string, kind = base.type ?? typeof base.const): JsonSchemaType & FileRules {
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     if (!constraints) return base;
     const schema: JsonSchemaType = { ...base };
     for (const keyword of membersOf(constraints)) {
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
       try {
-        if (on !== (base.type ?? typeof base.const)) throw new Error(`${keyword.name} only applies to ${on}`);
+        if (on !== kind) throw new Error(`${keyword.name} only applies to ${on}`);
         const values = membersOf(keyword).map(({ name }) => name);
         if (!values.length) throw new Error(`${keyword.name} needs a literal type; add \`as const\` to the value it comes from`);
         Object.assign(schema, described(values));
@@ -164,6 +182,11 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (flags & TypeFlags.Boolean) return { type: "boolean" };
       if (flags & TypeFlags.Null) return { type: "null" };
 
+      if (isFile(type)) {
+        if (sending) return refuse(where, "a function that returns a file returns exactly a File");
+        return { type: "object", ...{ "x-mcp-file": constrained({}, type, where, "file") }, ...FILE_INPUT };
+      }
+
       if (type.isIntersectionType()) {
         const base = type.getTypes().find(part => !(part.flags & TypeFlags.Object) || checker.isArrayType(part));
         if (base) return constrained(schemaOf(base, where, inside), type, where);
@@ -198,7 +221,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
         return refuse(where, "comes from a schema, whose rules its type does not carry; write the type out, with constraints such as Minimum<1>, and check the rest in the function");
       }
       if (properties.some(property => property.flags & SymbolFlags.Method)) {
-        return sending && type.getSymbol()?.name === "Date" ? { type: "string", format: "date-time" } : refuse(where, `${checker.typeToString(type)} has methods, so it is not JSON`);
+        if (sending && type.getSymbol()?.name === "Date") return { type: "string", format: "date-time" };
+        const global = (type.isIntersectionType() ? type.getTypes() : [type]).map(part => part.getSymbol()?.name).find(name => name === "File" || name === "Blob");
+        return refuse(where, global ? `${global} is the platform's own class; import type { File } from "holon-sh/ext/files"` : `${checker.typeToString(type)} has methods, so it is not JSON`);
       }
       const [index, ...others] = checker.getIndexInfosOfType(type);
       if (others.length || (index && !(index.keyType.flags & TypeFlags.String))) return refuse(where, "index signature keys must be string");
@@ -232,7 +257,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
     const before = refused.size;
     const schema = schemaOf(root, place, 0, true);
-    if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && (part.$ref || part.type === "object"))) {
+    if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object"))) {
       refuse(place, `must be an object (or union of objects)${sending ? ", string, or void; return a list in an object, such as { items: Item[] }" : " of named arguments"}`);
     }
     return { type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) };
@@ -295,7 +320,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const result = checker.getAwaitedType(returned) ?? returned;
     const results = partsOf(result);
     const given = results.filter(({ flags }) => !(flags & (TypeFlags.Void | TypeFlags.Undefined)));
-    if (given.every(isText)) {
+    if (results.length === 1 && result === file) {
+      signature.file = true;
+    } else if (given.every(isText)) {
       if (given.length) signature.text = true;
     } else if (given.length < results.length) {
       refuse(`${name} result`, "cannot be undefined; return an object or throw ToolError");
