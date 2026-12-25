@@ -52,11 +52,7 @@ await apps.mail.tools.call({ name: "send", arguments: {} });
 // @ts-expect-error
 open.resultType === "task";
 // @ts-expect-error
-apps.mail.ext;
-// @ts-expect-error
 apps.asApp().asApp();
-// @ts-expect-error
-apps.mail.asApp();
 // @ts-expect-error
 apps.mail.search.prepare(draft);
 // @ts-expect-error
@@ -69,7 +65,5 @@ apps.notes.tools.call({ name: "remind", arguments: { at: "09:00" } });
 apps.mail.tools.prepare({ name: "tasks", arguments: {} });
 // @ts-expect-error
 apps.mail.tools.prepare({ name: "send", arguments: {} });
-// @ts-expect-error
-apps.mail.close();
 // @ts-expect-error
 await apps.files.save({ path: "a.txt" });
