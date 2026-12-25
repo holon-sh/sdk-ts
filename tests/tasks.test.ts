@@ -6,7 +6,7 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToo
 import { z } from "zod";
 import { App, ToolError, type Context } from "holon-sh/app";
 import { bindApps, createApps, NotATask, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, type AppClient, type Untyped } from "holon-sh/runtime";
-import { environment, holon, start } from "./helpers.ts";
+import { environment, holon, scripted, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -149,6 +149,13 @@ const report = reports.fn.write(async ({ store }: { store: string }, { signal }:
   return { rows: 3 };
 }, { task: true });
 
+const { archive } = createApps({ name: "reports", version: "1" }, { archive: null });
+/** Archive the reports with another app. */
+const store = reports.fn.write(async (): Promise<void> => {
+  steps.push("began store");
+  await archive.tools.call({ name: "put", arguments: {} });
+}, { task: true });
+
 /** Clear every report. */
 const clear = reports.fn.write((): string => "cleared", { task: true, confirm: () => "Clear every report?" });
 
@@ -159,10 +166,11 @@ const contract = {
   tools: [
     { name: "report", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { rows: { type: "integer" } }, required: ["rows"] } },
     { name: "clear", inputSchema: { type: "object" } },
+    { name: "store", inputSchema: { type: "object" } },
     { name: "count", inputSchema: { type: "object" }, outputSchema: { type: "object" } },
   ],
-  returns: { clear: "text" },
-  tasks: { report: true, clear: true, count: true },
+  returns: { clear: "text", store: "void" },
+  tasks: { report: true, clear: true, store: true, count: true },
 } as const;
 
 async function running(t: TestContext) {
@@ -223,6 +231,13 @@ test("a cancelled task ends when its function has returned, and as completed whe
   const stubborn = await client.report.start({ store: "stubborn" });
   await stubborn.cancel();
   assert.deepEqual(await stubborn.result(), { rows: 3 });
+
+  environment(t, { ARCHIVE_MCP_URL: await scripted(t, () => undefined) });
+  const storing = await client.store.start();
+  assert.equal(steps.at(-1), "began store");
+  await storing.cancel();
+  await assert.rejects(storing.result(), { name: "TaskCancelled" });
+
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
   await assert.rejects(alone.tasks.cancel(cut.id), { code: -32602 });

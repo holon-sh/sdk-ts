@@ -21,8 +21,10 @@ export function watching(link: EndpointLink) {
     const { promise: tried, resolve } = Promise.withResolvers<void>();
     const tell = () => { for (const wake of watchers) wake(); };
     const attempt = async () => {
-      const { ready, client, close } = link.connect(resolved);
+      let close: (() => Promise<void>) | undefined;
       try {
+        const { ready, client, ...connection } = link.connect(resolved);
+        close = connection.close;
         await untilAborted(ready, ended.signal);
         client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === CHANGES) tell(); });
         const { honoredFilter, closed } = await client.listen({ resourceSubscriptions: [CHANGES] }, { signal: ended.signal });
@@ -35,7 +37,7 @@ export function watching(link: EndpointLink) {
         // The reads go on without notices, and they say what is wrong.
       } finally {
         resolve();
-        await close();
+        await close?.();
       }
     };
     void (async () => {

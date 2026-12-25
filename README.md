@@ -93,9 +93,106 @@ await apps.chat.resources["chat://messages"].read();
 
 `tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
 
+## Tasks
+
+A call lasts as long as its caller waits. Mark a function `task: true` when its work should go on without the caller:
+
+```ts
+import { App, type Context } from "holon-sh/app";
+
+export const app = new App();
+
+/** Export a store's orders to a file. */
+export const exportOrders = app.fn.write(
+  async ({ store }: { store: string }, { signal }: Context): Promise<{ url: string }> => upload(await db.allOrders(store, { signal })),
+  { destructive: false, task: true },
+);
+```
+
+The function itself has no task code. Another app, or your page, can call it as before or start it:
+
+```ts
+const { url } = await apps.reports.exportOrders({ store: "sf" }); // one call, which stops when its caller leaves
+
+const started = await apps.reports.exportOrders.start({ store: "sf" }); // resolves as soon as Holon has the task
+await db.exports.insert({ store: "sf", task: started.id });
+```
+
+Whoever has the id can collect the result later, in another request or another process:
+
+```ts
+const exporting = apps.reports.exportOrders.task(id);
+const { url } = await exporting.result(); // waits
+
+const state = await exporting.status(); // asks once
+console.log(state.done ? state.value.url : (state.message ?? "Still exporting"));
+
+await exporting.cancel(); // aborts the function's signal
+```
+
+`result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
+
+| Error | What happened |
+| --- | --- |
+| `TaskCancelled` | Someone cancelled the task, and the function has returned. |
+| `TaskInterrupted` | A crash, a deploy or a restart cut the task. What it did before is unknown, and nobody runs it again. |
+| `TaskTimedOut` | The task ran for too long. It is also a `TaskInterrupted`. |
+| `TaskGone` | Holon has no such task for you: its result expired, or someone else started it. |
+| `TaskLimitError` | Too many tasks are running (`limit: "tasks"`, from `start`), or the result is too large to keep (`limit: "result"`). |
+| `NotATask` | From `start`: the function is not a task, so nothing ran. |
+
+Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task that runs for more than 5 minutes calls other apps with [`actAs(...)` or `asApp()`](#acting-on-behalf-of-a-user-or-the-app).
+
+## Watching a read
+
+Every function declared with `app.fn.read` can be watched, with nothing added to it. `watch` calls back with the answer, and again each time the answer is different:
+
+```ts
+const stop = new AbortController();
+await apps.shop.orders.watch({ store: "sf" }, ({ orders }) => render(orders), { signal: stop.signal });
+```
+
+When a function declared with `app.fn.write` ends, the app tells its watchers to read again. Say so yourself after a change that no such function made:
+
+```ts
+webhooks.on("payment", async payment => {
+  await db.markPaid(payment);
+  app.changed();
+});
+```
+
+A watch also reads again after a reconnect and once a minute. It goes on when a read fails, and ends with a `ToolCallError` when the function refuses with a `ToolError`.
+
 ## Events
 
-Register event types on your server with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
+A read is an event source when it takes the place to go on from, as `since?: Cursor`, and says with `now` where a new subscriber starts. Each new row is an event:
+
+```ts
+import type { Cursor } from "holon-sh/app";
+
+/** Orders placed in a store, oldest first. */
+export const orderPlaced = app.fn.read(
+  async ({ store, since }: { store: string; since?: Cursor }): Promise<{ orders: Order[] }> =>
+    ({ orders: await db.ordersAfter(store, since, { limit: 100 }) }), // WHERE id > since ORDER BY id
+  { now: ({ store }) => db.newestOrderId(store) }, // null when the store has no orders
+);
+```
+
+Return the rows after `since`, oldest first, in one list. Each row has an `id`, which is text or a whole number and rises in the order that rows become visible. Holon calls the function again after each write of the app and hands every new row to the subscribers.
+
+A client subscribes and reads events as they arrive:
+
+```ts
+const subscription = await apps.shop.events.subscribe("orderPlaced", { store: "sf" }, { cursor: await db.loadCursor() });
+for await (const { data: order } of subscription) {
+  await handle(order);
+  await db.saveCursor(subscription.cursor);
+}
+```
+
+If the connection drops, the client reconnects and picks up where it left off. With a saved `cursor`, so does a new process.
+
+A server that is not an `App` can register event types with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
 
 ```ts
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
@@ -113,15 +210,6 @@ const server = new McpServer({ name: "rooms", version: "1.0.0" }, { extensions: 
 
 await said.emit({ data: { text: "hello" }, _meta: { room: "lobby" } });
 ```
-
-A client subscribes and reads events as they arrive:
-
-```ts
-const subscription = await apps.rooms.events.subscribe("room.said", { room: "lobby" });
-for await (const { data } of subscription) console.log(data.text);
-```
-
-If the connection drops, the client reconnects and picks up where it left off.
 
 ## Acting on behalf of a user or the app
 
@@ -146,6 +234,8 @@ await serve(await import("./server.ts"));
 ```
 
 It serves MCP at `/mcp` and your app's frontend at every other path. It listens on 127.0.0.1:3000 unless you set `PORT` or `HOST`.
+
+On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or after 50 seconds.
 
 ## The caller and the origin
 
