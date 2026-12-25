@@ -10,6 +10,7 @@ import type { Signature, Signatures } from "./app.js";
 import type { FileRules } from "./ext/files.shared.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
 import { readServerDefaults, type ServerDefaults } from "./manifest.js";
+import { TAKEN } from "./protocol.js";
 
 export type { ServerDefaults } from "./manifest.js";
 
@@ -34,7 +35,7 @@ interface TypeScript {
 
 const HOME = "holon-sh/app";
 const VALID_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
-const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), "prototype", "then", "toJSON"]);
+const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), "prototype", ...Object.keys(TAKEN)]);
 
 const DEEPEST = 64;
 

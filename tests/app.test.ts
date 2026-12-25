@@ -483,8 +483,6 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
 });
 /** Clear the stock. */
 const clear = stockroom.fn.write((): void => { stock = 0; });
-/** Forget what happened to the stock. */
-const events = stockroom.fn.write((): void => {});
 
 const stocked = (["reserve", "clear", "events"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
 const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(

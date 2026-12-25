@@ -187,6 +187,8 @@ const noInput = "a caller cannot say who it is in an argument; take Context as t
 const notOne = "takes one function of (input: { ... }, ctx: Context), with both types written";
 const misplaced = "a function is named by its const, so write it at the top level of the file as export const name = app.fn.read(...)";
 
+const reserved = ["then", "tools", "tasks", "resources", "events"];
+
 const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: string & Minimum<1> }): void => {}", "input.a: minimum only applies to number"],
   ["(input: { a: number & Minimum<10> & Maximum<5> }): void => {}", "input.a: unsatisfiable bounds: at least 10 and at most 5"],
@@ -279,8 +281,7 @@ const third = app.fn.read((input: { a: string }, ctx: Context, more: string): vo
 const undocumented = app.fn.read((): void => {});
 /** Have a name that no tool can have. */
 const $price = app.fn.read((): void => {});
-/** Be a promise. */
-const then = app.fn.read((): void => {});
+${reserved.map(name => `/** Have a name that a client gives another meaning. */\nconst ${name} = app.fn.read((): void => {});`).join("\n")}
 ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn.read(${declared});`).join("\n")}
 `,
   });
@@ -297,8 +298,8 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `19: third: app.fn.read ${notOne}`,
       "21: undocumented: needs a doc comment",
       "23: $price: is not a name a function can have",
-      "25: then: is not a name a function can have",
-      ...refusals.flatMap(([, ...why], index) => why.map(line => `${27 + 2 * index}: r${index} ${line}`)),
+      ...reserved.map((name, index) => `${25 + 2 * index}: ${name}: is not a name a function can have`),
+      ...refusals.flatMap(([, ...why], index) => why.map(line => `${25 + 2 * (reserved.length + index)}: r${index} ${line}`)),
     ].map(line => `${join(root, "server.ts")}:${line}`)],
   ] as const) {
     assert.throws(() => derive(join(root, file)), ({ message }: Error) => {
