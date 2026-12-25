@@ -6,7 +6,7 @@ import type { CallOptions, DetailedTask, Protocol, Task, TaskStatus, ToolResult,
 // SEP-3415's resource_exhausted, which Holon answers with when a limit on tasks is reached.
 const RESOURCE_EXHAUSTED = -32025;
 
-// About three minutes of growing waits, which outlast a restart of Holon.
+// Growing waits of one and a half to three minutes in all, which outlast a restart of Holon.
 const MOST_FAILURES = 10;
 
 interface Told { reason?: string; limit?: "tasks" | "result"; status?: number; challenge?: string }
