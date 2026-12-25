@@ -364,6 +364,8 @@ const drain: () => Promise<void> = shelf.fn.read(async (): Promise<void> => {
 const wait = shelf.fn.read(async (): Promise<void> => { watch(); await left; });
 /** Start only when awaited. */
 const query = shelf.fn.read((): PromiseLike<void> => ({ then: (...then) => Promise.resolve().then(raise).then(...then) }));
+/** Access a getter when checking for then. */
+const queryGetter = shelf.fn.read((): PromiseLike<void> => ({ get then(): PromiseLike<void>["then"] { raise(); return (...then) => Promise.resolve().then(...then); } }));
 /** Resolve through a custom thenable. */
 const queryOk = shelf.fn.read((): PromiseLike<{ cents: number }> & { cancel(): string; tag(): PromiseLike<{ cents: number }> } => {
   let cancelled = false;
@@ -432,6 +434,7 @@ test("a function calls only functions of its own effect or weaker", async t => {
   assert.deepEqual(logged.mock.calls.map(({ arguments: [line] }) => line), [`hide ${priceChanged}`]);
   await assert.rejects(peek(), { message: `peek ${priceChanged}` });
   await assert.rejects(async () => query(), { message: `query ${priceChanged}` });
+  assert.throws(() => queryGetter(), { message: `queryGetter ${priceChanged}` });
   await assert.rejects(outerQuery(), { message: `query ${priceChanged}` });
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => unhandled.push(reason);

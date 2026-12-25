@@ -78,17 +78,19 @@ export function runAs<T>(name: string, effect: Effect, run: () => T | PromiseLik
   };
   let pending = false;
   try {
-    const returned = running.run(call, run);
-    if (returned instanceof Promise) {
-      pending = true;
-      return returned.finally(end);
-    }
-    if (isThenable(returned)) {
-      const wrapped = wrapThenable(returned, call, end) as T;
-      pending = true;
-      return wrapped;
-    }
-    return returned as T;
+    return running.run(call, () => {
+      const returned = run();
+      if (returned instanceof Promise) {
+        pending = true;
+        return returned.finally(end);
+      }
+      if (isThenable(returned)) {
+        const wrapped = wrapThenable(returned, call, end) as T;
+        pending = true;
+        return wrapped;
+      }
+      return returned as T;
+    });
   } finally {
     if (!pending) end();
   }
