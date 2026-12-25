@@ -3,8 +3,8 @@ import type { Download } from "./ext/files.js";
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
-/** Answers a server's question so the call that asked can complete. `params.mode` tells a form from a URL to open. */
-export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | Promise<ElicitResult>;
+/** Answers a server's question so the call that asked can complete. `params.mode` tells a form from a URL to open. Returning nothing leaves the question unanswered. */
+export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | undefined | Promise<ElicitResult | undefined>;
 
 /** MCP request options, including AbortSignal and timeout in milliseconds. A request without a timeout waits for its answer; progress from the server restarts a timeout. Input-required responses are enabled by the runtime. */
 export type CallOptions = Omit<RequestOptions, "allowInputRequired">;
