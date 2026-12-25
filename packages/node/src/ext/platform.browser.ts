@@ -22,6 +22,10 @@ export function peerScopeSignal(): AbortSignal | undefined {
   return undefined;
 }
 
+export function fetchEndpoint(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  return fetch(input, init);
+}
+
 export function peerFetch(): typeof fetch {
   return fetch;
 }

@@ -53,13 +53,17 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
   return { "x-holon-context": request.token };
 }
 
+export async function fetchEndpoint(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
+  const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) })));
+  return dispatch(fetch, agent, input, init);
+}
+
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
   const request = identity ? undefined : holder.getStore();
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     const headers = new Headers(init.headers);
     if (init.credentials !== "omit") for (const [name, value] of Object.entries(callerHeaders(identity, request))) headers.set(name, value);
-    const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent() })));
-    return dispatch(fetch, agent, input, { ...init, headers });
+    return fetchEndpoint(input, { ...init, headers });
   };
 }
 
