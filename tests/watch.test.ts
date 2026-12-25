@@ -27,6 +27,11 @@ const place = shop.fn.write(async ({ id }: { id: string }): Promise<void> => {
   if (id === "sf-lost") throw new Error("no database");
 });
 
+/** Clear the orders with a query, which runs when it is awaited, as those of some database clients do. */
+const clear = shop.fn.write((): PromiseLike<void> => ({
+  then: (done, failed) => pause(20).then(() => { placed.length = 0; }).then(done, failed),
+}));
+
 const contract = {
   tools: [
     { name: "orders", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { ids: { type: "array" } }, required: ["ids"] } },
@@ -86,13 +91,13 @@ test("a watched read calls back with each answer that changed, and all watches o
   ];
   await until(() => Object.values(seen).every(({ length }) => length === 1), "first answers");
   await client.place({ id: "sf-1" });
-  await until(() => seen.total!.length === 2, "a write");
+  await until(() => seen.total!.length === 2 && seen.sf!.length === 2, "a write");
   await assert.rejects(client.place({ id: "sf-lost" }), { name: "ToolCallError" });
-  await until(() => seen.total!.length === 3, "a write that failed after it changed something");
+  await until(() => seen.total!.length === 3 && seen.sf!.length === 3, "a write that failed after it changed something");
   await pause(300);
   placed.push("la-1");
   shop.changed();
-  await until(() => seen.total!.length === 4, "changed()");
+  await until(() => seen.total!.length === 4 && seen.la!.length === 2, "changed()");
   assert.deepEqual(seen, { sf: [[], ["sf-1"], ["sf-1", "sf-lost"]], la: [[], ["la-1"]], total: ["0", "1", "2", "3"] });
   assert.equal(listens.length, 1);
   stop.abort();
@@ -121,6 +126,14 @@ test("an app sends the first notice of a change at once, the last always, and on
   await client.callTool({ name: "orders", arguments: { store: "sf" } });
   await pause(300);
   assert.ok(notices.length <= 5, "a read tells nobody");
+
+  const before = notices.length;
+  const cleared = clear();
+  await pause(0);
+  assert.equal(notices.length, before, "a query that has not ended");
+  await cleared;
+  assert.equal(placed.length, 0);
+  await until(() => notices.length === before + 1, "a query that ended");
 });
 
 test("a refusal ends a watch and a failure does not, unless it is the first answer", { timeout: 20_000 }, async t => {

@@ -247,9 +247,9 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      const { scopeSignal } = resolved;
+      const { scopeSignal, callSignal } = resolved;
       throwIfScopeEnded(scopeSignal, signal);
-      const stopSignal = scopedSignal(signal, scopeSignal);
+      const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
       for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
         const current = link.connect(resolved);
         let failure: unknown;
@@ -274,6 +274,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
         }
         if (signal?.aborted) return;
         throwIfScopeEnded(scopeSignal, signal);
+        callSignal?.throwIfAborted();
         if (failure && !established) throw failure;
       }
     };

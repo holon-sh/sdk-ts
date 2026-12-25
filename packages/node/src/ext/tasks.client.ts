@@ -1,5 +1,5 @@
 import { extractWWWAuthenticateParams, InsufficientScopeError, ProtocolError, ProtocolErrorCode, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
-import { isPassing, retryDelay, sleep, type EndpointLink } from "../link.js";
+import { isPassing, retryDelay, scopedSignal, sleep, type EndpointLink } from "../link.js";
 import { NOT_A_TASK, NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "../protocol.js";
 import type { CallOptions, DetailedTask, Protocol, Task, TaskStatus, ToolResult, Untyped } from "../protocol.js";
 
@@ -63,14 +63,15 @@ export function taskHandle(link: EndpointLink, { get, cancel }: Pick<Protocol<Un
   return Object.freeze({
     id,
     result: async ({ signal }: { signal?: AbortSignal } = {}) => {
-      for (let failures = 0; ; signal?.throwIfAborted()) {
-        const asked = await now({ signal }).catch((error: unknown) => {
+      const stopSignal = scopedSignal(signal, link.endpoint(true).callSignal);
+      for (let failures = 0; ; stopSignal?.throwIfAborted()) {
+        const asked = await now({ signal: stopSignal }).catch((error: unknown) => {
           if (failures === MOST_FAILURES || !isPassing(error)) throw error;
         });
         failures = asked ? 0 : failures + 1;
         const state = asked && read(asked);
         if (state?.done) return state.value;
-        await sleep(asked ? asked.pollIntervalMs ?? 1000 : retryDelay(failures), signal);
+        await sleep(asked ? asked.pollIntervalMs ?? 1000 : retryDelay(failures), stopSignal);
       }
     },
     status: async (options?: CallOptions) => read(await now(options)),

@@ -327,6 +327,32 @@ test("a call to another app stops when the caller of the request that made it ha
   }
 });
 
+test("a wait for a task and a watch of a read stop between two requests too, when their caller hangs up", { timeout: 10000 }, async t => {
+  const asked: string[] = [];
+  const working = { resultType: "complete", taskId: "1", status: "working", createdAt: "2026-11-26T15:04:05Z", lastUpdatedAt: "2026-11-26T15:04:05Z", ttlMs: null, pollIntervalMs: 60_000 };
+  environment(t, { PEER_MCP_URL: await scripted(t, ({ method }) => {
+    asked.push(method);
+    if (method === "tasks/get") return { result: working };
+    return method === "tools/call" ? { result: { resultType: "complete", content: [{ type: "text", text: "1" }] } } : { error: { code: -32601, message: "Method not found" } };
+  }) });
+  const tools = ["pack", "count"].map(name => ({ name, inputSchema: { type: "object" } }) as const);
+  const { peer } = createApps(identity, { peer: { tools, returns: { pack: "text", count: "text" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
+    pack: { task(id: string): { result(): Promise<unknown> } };
+    count: { watch(input: {}, onChange: (count: unknown) => void): Promise<void> };
+  } };
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<unknown>();
+    const waits = [peer.pack.task("1").result(), peer.count.watch({}, read.resolve)].map(wait => assert.rejects(wait, { name: "AbortError" }));
+    assert.equal(await read.promise, "1");
+    while (!asked.includes("tasks/get")) await turn();
+    await pause(50);
+    caller.abort();
+    await Promise.all(waits);
+  }, { signal: caller.signal });
+  assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
+});
+
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
   const { ping, received } = await dependency(t);
   for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
@@ -372,6 +398,18 @@ test("an environment-bound subscription or watch ends with its signed-in request
   await assert.rejects(watching.settled, /after its request has ended/);
   await said.emit({ eventId: "after", data: {} });
   assert.equal((await explicit.next()).value.eventId, "after");
+
+  // Those of an anonymous request end when its caller hangs up.
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<void>();
+    const watching = watch(read.resolve);
+    await read.promise;
+    const next = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]().next();
+    caller.abort();
+    assert.equal((await next).done, true);
+    await assert.rejects(watching, { name: "AbortError" });
+  }, { signal: caller.signal });
 
   // A watch that is still discovering its server ends too.
   const discovering = Promise.withResolvers<undefined>();

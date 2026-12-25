@@ -176,6 +176,7 @@ interface Fn extends Write {
 /** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns text or a file. */
 export interface Signature {
   description: string;
+  /** Whether every form of its input takes `since?: Cursor`. */
   cursor?: boolean;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
@@ -403,8 +404,8 @@ interface Source {
   now: (...args: unknown[]) => unknown;
 }
 
-function sourceOf(name: string, now: Source["now"], { cursor, inputSchema, outputSchema }: Signature): Source {
-  if (!cursor || inputSchema?.required?.includes("since")) throw new TypeError(`${name} has now, so it takes the place to go on from as since?: Cursor`);
+function sourceOf(name: string, now: Source["now"], { cursor, outputSchema }: Signature): Source {
+  if (!cursor) throw new TypeError(`${name} has now, so it takes the place to go on from as since?: Cursor`);
   const members = Object.entries(outputSchema?.properties ?? {});
   const lists = members.filter(([, held]) => typeof held === "object" && held.type === "array");
   const [[list, { items }] = ["", {}]] = lists as [string, JsonSchemaType][];
@@ -412,7 +413,8 @@ function sourceOf(name: string, now: Source["now"], { cursor, inputSchema, outpu
   const id = typeof row === "object" && row.required?.includes("id") && row.properties?.id;
   const [always, ...others] = outputSchema?.required ?? [];
   if (lists.length !== 1 || always !== list || others.length) throw new TypeError(`${name} has now, so it always returns one list and requires nothing beside it, such as { orders: Order[] }`);
-  if (typeof id !== "object" || !["string", "number", "integer"].includes(String(id.type))) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
+  const kinds = typeof id === "object" ? id.anyOf ?? [id] : [];
+  if (!kinds.length || !kinds.every(kind => typeof kind === "object" && ["string", "number", "integer"].includes(String(kind.type ?? typeof kind.const)))) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
   return { list, now };
 }
 
@@ -635,12 +637,14 @@ export class App implements McpHttpHandler {
       this.notify.resourceUpdated(CHANGES);
     };
     const changing = (run: Run): Run => (...args) => {
-      let returned: unknown;
+      let settling: Promise<unknown> | undefined;
       try {
-        returned = run(...args);
-        return returned instanceof Promise ? returned.finally(this.changed) : returned;
+        const returned = run(...args);
+        // The query of some database clients is no Promise, and it runs when something awaits it.
+        if (typeof (returned as PromiseLike<unknown> | null | undefined)?.then !== "function") return returned;
+        return settling = Promise.resolve(returned).finally(this.changed);
       } finally {
-        if (!(returned instanceof Promise)) this.changed();
+        if (!settling) this.changed();
       }
     };
     const declare = (read: boolean, given: Run, options: Declaration = {}): Run => {

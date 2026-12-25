@@ -52,9 +52,9 @@ export function watching(link: EndpointLink) {
 
   return async (ask: (options: { signal?: AbortSignal }) => Promise<ToolResult<unknown>>, finished: (result: ToolResult<unknown>) => unknown, onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}): Promise<void> => {
     const resolved = link.endpoint();
-    const { scopeSignal } = resolved;
+    const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal);
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
     if (stopSignal?.aborted) return;
     let notice = new AbortController();
     const wake = () => notice.abort();

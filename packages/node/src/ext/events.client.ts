@@ -28,9 +28,9 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
   ): Promise<Subscription> => {
     signal?.throwIfAborted();
     const resolved = link.endpoint(true);
-    const { scopeSignal } = resolved;
+    const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal);
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, { extensions: [ext] });
 

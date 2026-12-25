@@ -389,8 +389,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (extra) refuse(name, "second parameter must be Context");
     if (input) {
       const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
-      const since = checker.getPropertyOfType(input, "since");
-      const cursor = since && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
+      const cursor = present(input).every(part => {
+        const since = checker.getPropertyOfType(part, "since");
+        return since && since.flags & SymbolFlags.Optional && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
+      });
       Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
     }
 
