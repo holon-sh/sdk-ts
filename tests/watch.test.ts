@@ -10,6 +10,7 @@ const shop = new App({ name: "com.example/shop", version: "1.0.0", description: 
 const placed: string[] = [];
 let trouble: Error | undefined;
 let reads = 0;
+let clearing = false;
 
 /** List the orders of a store. */
 const orders = shop.fn.read(({ store }: { store: string }): { ids: string[] } => {
@@ -29,7 +30,10 @@ const place = shop.fn.write(async ({ id }: { id: string }): Promise<void> => {
 
 /** Clear the orders with a query, which runs when it is awaited, as those of some database clients do. */
 const clear = shop.fn.write((): PromiseLike<void> => ({
-  then: (done, failed) => pause(20).then(() => { placed.length = 0; }).then(done, failed),
+  then: (done, failed) => {
+    clearing = true;
+    return pause(20).then(() => { placed.length = 0; }).then(done, failed);
+  },
 }));
 
 const contract = {
@@ -128,12 +132,19 @@ test("an app sends the first notice of a change at once, the last always, and on
   assert.ok(notices.length <= 5, "a read tells nobody");
 
   const before = notices.length;
-  const cleared = clear();
-  await pause(0);
+  const cleared = client.callTool({ name: "clear", arguments: {} });
+  await until(() => clearing, "a query that began");
   assert.equal(notices.length, before, "a query that has not ended");
   await cleared;
   assert.equal(placed.length, 0);
   await until(() => notices.length === before + 1, "a query that ended");
+
+  placed.push("sf-1");
+  const unsent = clear();
+  await pause(50);
+  assert.equal(placed.length, 1, "a query that nothing awaits");
+  await unsent;
+  assert.equal(placed.length, 0);
 });
 
 test("a refusal ends a watch and a failure does not, unless it is the first answer", { timeout: 20_000 }, async t => {
