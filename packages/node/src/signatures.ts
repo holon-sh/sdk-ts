@@ -283,7 +283,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return held !== at && checker.isTupleType(held) ? checker.getTypeArguments(held as Api.TypeReference) : [at];
     });
     const last = parameters.at(-1);
-    if (last && isContext(last)) parameters.pop();
+    if (last && isContext(last)) {
+      parameters.pop();
+      if (!checker.isTypeAssignableTo(contextType, last)) refuse(name, "context parameter must be Context, not a narrower type");
+    }
     const [input, extra] = parameters;
     if (extra) refuse(name, "second parameter must be Context");
     if (input) signature.inputSchema = objectOf(input, `${name} input`, false);

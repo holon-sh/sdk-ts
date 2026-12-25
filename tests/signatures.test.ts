@@ -291,6 +291,7 @@ test("a function that its app cannot run is refused at its line", async t => {
     ['it = app.fn.write((): void => {}, { confrim: () => "Sure?" })', /it: app\.fn\.write has no option confrim/],
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
     ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
+    ["it = app.fn.read((_: Context & { principal: object }): void => {})", /it: context parameter must be Context, not a narrower type/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
@@ -302,7 +303,8 @@ export const app = new App({ name: "a", version: "1", description: "An app", set
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import { app, shared as before } from "./app.ts";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context } from "holon-sh/app";
+import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};
 `])),
@@ -310,7 +312,7 @@ export const ${declared};
   for (const [index, [declared, why]] of cases.entries()) {
     await assert.rejects(import(pathToFileURL(join(root, `case${index}.ts`)).href), ({ message, stack }: Error) => {
       assert.match(message, why, declared);
-      assert.match(stack!, new RegExp(`case${index}\\.ts:3:`), declared);
+      assert.match(stack!, new RegExp(`case${index}\\.ts:4:`), declared);
       return true;
     });
   }
