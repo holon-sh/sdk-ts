@@ -20,6 +20,8 @@ export interface TestOptions {
 export type TestCallOptions = ToolCallOptions & {
   /** The question the function has to ask. It is accepted, and the call fails if the function asks another question or none. */
   confirm?: string;
+  /** The text to type when accepting that question. */
+  typed?: string;
 };
 
 type Input<In> = [In] extends [undefined] ? Record<string, never> : Exclude<In, undefined>;
@@ -62,14 +64,14 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   const client = bindApps(identity, { app: null }, { app: binding }).app;
   const link = endpointLink(identity, "app", () => binding);
 
-  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const result = await client.callTool({ name, arguments: input }, {
       ...options,
       ...(confirm !== undefined && {
         elicit: ({ message }) => {
           asked = message;
-          return { action: message === confirm ? "accept" : "decline" };
+          return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
         },
       }),
     });

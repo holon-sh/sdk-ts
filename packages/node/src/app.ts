@@ -78,27 +78,18 @@ export interface Context extends Readonly<RequestContext> {
   readonly mcp: ServerContext;
 }
 
-const promptBrand: unique symbol = Symbol("holon.prompt");
-const confirmedBrand: unique symbol = Symbol("holon.confirmed");
+const questionBrand: unique symbol = Symbol("holon.question");
 
-/** The context of a call whose caller accepted the question that `confirm` asked, and the value it passed to `ask`. */
-export interface Confirmed<T = void> extends Context {
-  readonly [confirmedBrand]: true;
-  readonly value: T;
-}
-
-/** Confirmation prompt returned from a `confirm` callback via `ask(question, value?)`. */
-export interface Prompt<T = void> {
-  readonly [promptBrand]: true;
+/** The question a `confirm` callback asks, made by `ask`. */
+export interface Question {
+  readonly [questionBrand]: true;
   readonly question: string;
-  readonly value: T;
+  readonly typed?: string;
 }
 
-/** Builds a confirmation prompt that forwards an optional verified value into `Confirmed<T>`. */
-export function ask(question: string): Prompt<void>;
-export function ask<T>(question: string, value: T): Prompt<T>;
-export function ask(question: string, value?: unknown): Prompt<unknown> {
-  return { [promptBrand]: true, question, value };
+/** Builds the question a `confirm` callback asks. With `typed`, the caller accepts by typing that text. */
+export function ask(question: string, { typed }: { typed?: string } = {}): Question {
+  return { [questionBrand]: true, question, typed };
 }
 
 /** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
@@ -125,19 +116,15 @@ export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect,
   readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly run: Run };
 }
 
-type AppFunction = (() => unknown) | ((input: never, ctx: Confirmed<never>) => unknown);
-
-type ConfirmedPayload<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [...unknown[], Confirmed<infer T>] ? [T] : false) : false;
-
-type Unconfirmed<F> = ConfirmedPayload<F> extends false ? unknown : "a function of (input: { ... }, ctx: Context), with both types written; one that takes Confirmed<T> needs app.fn.write with a confirm option";
+type AppFunction = (() => unknown) | ((input: never, ctx: Context) => unknown);
 
 type FunctionInput<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [] | [Context] ? undefined : P[0]) : never;
 
 type FunctionOutput<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
 
-type Asked<F> = ConfirmedPayload<F> extends [infer T] ? Prompt<T> | ([T] extends [void] ? string : never) : never;
+type Asked = Awaitable<string | Question | null>;
 
-type ConfirmCallback<F> = [FunctionInput<F>] extends [undefined] ? (ctx: Context) => Awaitable<Asked<F>> : (input: FunctionInput<F>, ctx: Context) => Awaitable<Asked<F>>;
+type ConfirmCallback<F> = [FunctionInput<F>] extends [undefined] ? (ctx: Context) => Asked : (input: FunctionInput<F>, ctx: Context) => Asked;
 
 /** What JSON carries of a function's result: a `Date` as its ISO string, and constrained types as plain ones. */
 export type Sent<T> =
@@ -166,22 +153,21 @@ type Writes<D extends boolean> = [D] extends [false] ? "write" : "destructive";
 type Declared<F, E extends Effect> = HolonFn<FunctionInput<F>, FunctionOutput<F>, E, F>;
 
 interface Write {
-  <F extends AppFunction, D extends boolean = true>(run: F & Unconfirmed<F>, options?: WriteOptions<F, D>): F & Declared<F, Writes<D>>;
-  <F extends AppFunction, D extends boolean = true>(run: F & (ConfirmedPayload<F> extends false ? "a function that takes Confirmed<T>, as one with a confirm option must" : unknown), options: WriteOptions<F, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
+  <F extends AppFunction, D extends boolean = true>(run: F, options: WriteOptions<F, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
+  <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<F, D>): F & Declared<F, Writes<D>>;
 }
 
 interface Fn extends Write {
-  read<F extends AppFunction>(run: F & Unconfirmed<F>, options?: Options<F>): F & Declared<F, "read">;
+  read<F extends AppFunction>(run: F, options?: Options<F>): F & Declared<F, "read">;
   write: Write;
 }
 
-/** What a function's types say: its description, its schemas, and whether it returns text or takes `Confirmed<T>`. */
+/** What a function's types say: its description, its schemas, and whether it returns text. */
 export interface Signature {
   description: string;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
   text?: boolean;
-  confirmed?: boolean;
 }
 
 /** The signatures of one file's functions, by name, in the order it declares them. */
@@ -205,7 +191,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 type Run = (...args: unknown[]) => unknown;
 
 interface Declaration extends WriteOptions<() => unknown> {
-  confirm?: (...args: unknown[]) => Awaitable<string | Prompt<unknown>>;
+  confirm?: (...args: unknown[]) => Asked;
 }
 
 interface Place {
@@ -258,11 +244,11 @@ const sorted = (_: string, value: unknown): unknown =>
 
 const confirming = Symbol("holon.confirming");
 
-type Confirm = (name: string, input: unknown, question: string, raw: ServerContext) => Promise<true | ToolErrorResult | InputRequiredResult>;
+type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
 function confirmations(): Confirm {
   let codec: RequestStateCodec<string> | undefined;
-  return async (name, input, question, raw) => {
+  return async (name, input, { question, typed }, raw) => {
     codec ??= createRequestStateCodec<string>({
       key: crypto.getRandomValues(new Uint8Array(32)),
       bind: ({ http = {} }) => {
@@ -270,7 +256,7 @@ function confirmations(): Confirm {
         return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller]);
       },
     });
-    const call = new TextEncoder().encode(JSON.stringify([name, input, question], sorted));
+    const call = new TextEncoder().encode(JSON.stringify([name, input, question, typed], sorted));
     const current = Buffer.from(await crypto.subtle.digest("SHA-256", call)).toString("base64url");
     const state = raw.mcpReq.requestState<unknown>();
     const asked = typeof state === "string" ? await codec.verify(state, raw).catch(() => undefined) : undefined;
@@ -278,10 +264,13 @@ function confirmations(): Confirm {
     if (asked === current && answer.kind === "elicit") {
       const sent = raw.mcpReq.inputResponses?.confirm;
       const content = sent instanceof Object && "content" in sent ? sent.content : undefined;
-      return (answer.action === "accept" && isDeepStrictEqual(content ?? {}, {})) || failure(`${name} was not confirmed, so it did nothing.`);
+      const accepted = answer.action === "accept";
+      if (accepted && isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
+      return failure(`${name} was not confirmed, so it did nothing.${accepted && typed !== undefined ? ` Type ${typed} to confirm.` : ""}`);
     }
+    const properties: Record<string, { type: "string"; title: string }> = typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } };
     return inputRequired({
-      inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties: {} } }) },
+      inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
       requestState: await codec.mint(current, raw),
     });
   };
@@ -381,25 +370,23 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
   const { description, inputSchema, outputSchema, text } = signature;
-  if (Boolean(confirm) !== Boolean(signature.confirmed)) throw new TypeError(`${name}: a confirm callback and a Confirmed<T> parameter go together`);
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
 
   const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
     try {
       const context = (): Context => ({ ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw });
       const given = inputSchema ? [input] : [];
-      let proof: Confirmed<unknown> | undefined;
-      if (confirm) {
+      const returned = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context())) : null;
+      if (returned === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
+      if (returned !== null) {
+        const asked = typeof returned === "string" ? ask(returned) : returned;
+        if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
         if (!raw.mcpReq.envelope && !server.server.getClientCapabilities()?.elicitation) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-        const returned = await runAs(`${name}'s confirm`, "read", () => confirm(...structuredClone(given), context()));
-        const { question, value } = typeof returned === "string" ? ask(returned) : returned;
-        if (!question.trim()) throw new Error(`${name}'s confirm returned no question`);
-        const settled = await confirmed(name, input, question, raw);
+        const settled = await confirmed(name, input, asked, raw);
         if (settled !== true) return settled;
-        proof = { ...context(), [confirmedBrand]: true, value };
       }
       raw.mcpReq.signal.throwIfAborted();
-      return await render(await runAs(name, effect, async () => run(...given, proof ?? context())));
+      return await render(await runAs(name, effect, async () => run(...given, context())));
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error);
     }
@@ -456,8 +443,9 @@ export class App implements McpHttpHandler {
    * Declares the app's functions: `read` one that changes nothing and `write` one that changes something, for which
    * `app.fn(...)` is short. Each is a `const` at the top level of its file, and its tool has the name of that `const`.
    * Callers see its effect as MCP's `readOnlyHint` and `destructiveHint`: a write may destroy something unless it says
-   * `destructive: false`. The doc comment above a function is its description, its written types are its schemas, and
-   * one that takes `Confirmed<T>` needs `confirm`, which returns the question to ask first.
+   * `destructive: false`. The doc comment above a function is its description, and its written types are its schemas.
+   * `confirm` returns the question to ask first: text for yes or no, `ask(question, { typed })` to have the caller type
+   * that text, or `null` to ask nothing.
    *
    * To declare functions in several files, make the app in a file of its own that each of them imports, and import them all
    * where the app is default-exported: a file that is not imported offers nothing.
@@ -470,8 +458,8 @@ export class App implements McpHttpHandler {
    * function that changes data itself or through an ordinary function, are not noticed: only its author can keep that
    * promise.
    *
-   * `confirm` and `content` run as read functions. `confirm` may run again once the caller accepts, and the function
-   * receives the latest value, so name in the question whatever must not change in between. A function with `confirm` runs
+   * `confirm` and `content` run as read functions. `confirm` runs again once the caller accepts, and the answer counts only
+   * for the same question, so name in the question whatever must not change in between. A function with `confirm` runs
    * only as a tool call; code it shares goes in an ordinary function.
    */
   readonly fn: Fn;

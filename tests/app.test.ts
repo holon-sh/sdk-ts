@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { App, ask, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
+import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
@@ -74,12 +74,12 @@ const create = shop.fn.write((
 });
 
 /** Cancel one of the caller's orders. */
-const remove = shop.fn.write(({ id }: { id: string }, { value: order }: Confirmed<StoredOrder>): { removed: string } => {
-  orders.delete(order.id);
+const remove = shop.fn.write(({ id }: { id: string }, { principal }: Context): { removed: string } => {
+  orders.delete(own(id, principal).id);
   return { removed: id };
 }, {
   title: "Cancel order",
-  confirm: ({ id }, { principal }) => ask(`Cancel the order for ${own(id, principal).item}?`, own(id, principal)),
+  confirm: ({ id }, { principal }) => `Cancel the order for ${own(id, principal).item}?`,
 });
 
 /** Clear the read cache. */
@@ -304,9 +304,13 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   await asksAgain("another function", ada, { ...accepted, name: "purge" });
   state.question = "Really?";
   await asksAgain("another question", ada, accepted);
-  state.question = " ";
-  assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true });
-  state.question = "Go ahead?";
+  for (const blank of [{ question: " " }, { question: "Go ahead?", typed: " " }]) {
+    Object.assign(state, blank);
+    assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true }, JSON.stringify(blank));
+  }
+  Object.assign(state, { question: "Go ahead?", typed: "users" });
+  await asksAgain("a question that now wants text typed", ada, accepted);
+  state.typed = undefined;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 601_000 });
   await asksAgain("an expired question", ada, accepted);
   t.mock.timers.reset();
@@ -318,7 +322,31 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   assert.match(await older.text(), /"wipe asks its caller to confirm first, which this client cannot do\."/);
   assert.deepEqual(state.wiped, []);
   assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
-  assert.deepEqual(state.wiped, ["users as users by ada"]);
+  assert.deepEqual(state.wiped, ["users by ada"]);
+});
+
+const vault = new App(about);
+let asking: string | null = "Unlock the vault?";
+let unlocked = 0;
+/** Unlock the vault. */
+const unlock = vault.fn.write((): void => void unlocked++, { confirm: () => asking && ask(asking, { typed: "unlock" }) });
+/** Forget what to ask. */
+const forget = vault.fn.write((): void => void unlocked++, { confirm: (() => {}) as never });
+
+test("a caller accepts by typing the text asked for, and is asked nothing when confirm returns null", async t => {
+  t.mock.method(console, "error", () => {});
+  const { call, callTool, close } = await testApp(vault);
+  t.after(close);
+  assert.partialDeepStrictEqual(await callTool({ name: "unlock", arguments: {} }), {
+    inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
+  });
+  for (const typed of [undefined, "Unlock"]) await assert.rejects(call(unlock, {}, { confirm: "Unlock the vault?", typed }), /unlock was not confirmed, so it did nothing\. Type unlock to confirm\.$/);
+  await assert.rejects(call(forget), /failed\. The app's logs have the cause/);
+  assert.equal(unlocked, 0);
+  await call(unlock, {}, { confirm: "Unlock the vault?", typed: "unlock" });
+  asking = null;
+  await call(unlock);
+  assert.equal(unlocked, 2);
 });
 
 const shelf = new App(about);
@@ -341,7 +369,7 @@ const peek = shelf.fn.read(async (): Promise<void> => {
   for (const each of [priceOf, reprice]) each();
 });
 /** Withdraw an item. */
-const withdraw = shelf.fn.write((_: Confirmed): void => void changed.push("item"), {
+const withdraw = shelf.fn.write((): void => void changed.push("item"), {
   async confirm() {
     raise();
     return "Withdraw?";
@@ -376,11 +404,11 @@ const show = shelf.fn.read((): { ok: boolean } => ({ ok: true }), {
   },
 });
 /** Change more than was confirmed. */
-const tidy = shelf.fn.write((_: Confirmed): void => throwAway(), { destructive: false, confirm: () => "Tidy?" });
+const tidy = shelf.fn.write((): void => throwAway(), { destructive: false, confirm: () => "Tidy?" });
 /** Confirm for the caller. */
 const retire = shelf.fn.write((): void => {
   // @ts-expect-error
-  withdraw({ value: undefined } as Confirmed);
+  withdraw();
 });
 
 test("a function calls only functions of its own effect or weaker", async t => {
@@ -491,7 +519,7 @@ const aborted = Promise.withResolvers<void>();
 let ran = false;
 const cancelled = new App(about);
 /** Reset everything. */
-const reset = cancelled.fn.write((_: Confirmed): void => void (ran = true), {
+const reset = cancelled.fn.write((): void => void (ran = true), {
   async confirm({ signal, mcp }) {
     if (mcp.mcpReq.inputResponses) {
       waiting.resolve();
@@ -633,7 +661,7 @@ import { SourceTextModule, SyntheticModule } from "node:vm";
 import { pathToFileURL } from "node:url";
 import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
 const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
-const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop.", confirmed: true } };
+const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop." } };
 const about = { name: "a", version: "1", description: "a" };
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
 delete globalThis.crypto;
