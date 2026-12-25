@@ -45,13 +45,14 @@ export class ToolCallError extends Error {
   /** The tool that was called. */
   readonly tool: string;
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
-  /** The failure's text content, its text blocks joined by newlines. Undefined for questions left unanswered. */
+  /** The failure's text content, its text blocks joined by newlines. Undefined when they are all blank, and for questions left unanswered. */
   readonly text?: string;
   /** The failure's structured content, or else its text parsed as JSON when that text is JSON. Its shape is the server's own. */
   readonly data?: unknown;
   constructor(app: string, tool: string, result: ToolCallError["result"]) {
     const asking = result.resultType === "input_required";
-    const text = (asking ? undefined : result.content.filter(part => part.type === "text").map(part => part.text).join("\n")) || undefined;
+    const said = asking ? "" : result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+    const text = said.trim() ? said : undefined;
     const asked = asking
       ? Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
         ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]

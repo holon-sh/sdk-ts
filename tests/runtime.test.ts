@@ -19,7 +19,7 @@ test("callTool sends its app's identity, returns error results, and rejects outp
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
       if (args.id === "conflict") return { isError: true, content: [{ type: "text", text: '{"status":409}' }] };
-      if (args.id === "silent") return { isError: true, content: [] };
+      if (args.id === "silent") return { isError: true, content: ["", " "].map(text => ({ type: "text", text })) };
       if (args.id === "unstructured") return { content: [{ type: "text", text: "Order" }] };
       return { content: [{ type: "text", text: "Order" }], structuredContent: args.id === "bad" ? "invalid" : args.limit };
     });
