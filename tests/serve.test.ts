@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { appendFileSync, fstatSync, mkdirSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { Agent, request, type IncomingMessage } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
@@ -282,6 +283,76 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
   assert.deepEqual(received(), []);
 });
 
+test("a call to another app stops when the caller of the request that made it hangs up, unless actAs or asApp made it", { timeout: 10000 }, async t => {
+  const peer = new Map<string, { reached: PromiseWithResolvers<void>; left: PromiseWithResolvers<void>; answer: PromiseWithResolvers<void> }>();
+  const { endpoint } = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("wait", { inputSchema: z.object({ for: z.string() }) }, async ({ for: whom }, ctx) => {
+      const { reached, left, answer } = peer.get(whom)!;
+      ctx.mcpReq.signal.addEventListener("abort", () => left.resolve());
+      reached.resolve();
+      await answer.promise;
+      return { content: [] };
+    });
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: endpoint });
+  const apps = createApps(identity, { peer: null });
+  const wait = (whom: string, { peer: app }: { peer: AppClient<Untyped> } = apps) => {
+    peer.set(whom, { reached: Promise.withResolvers(), left: Promise.withResolvers(), answer: Promise.withResolvers() });
+    return app.tools.call({ name: "wait", arguments: { for: whom } });
+  };
+  for (const [headers, variables] of [[signedIn("alice"), { HOLON_PLATFORM: "1" }], [{ "x-holon-context": context({}) }, { HOLON_PLATFORM: "1" }], [{}, {}]] as const) {
+    const caller = new AbortController();
+    const { kept } = await during(t, headers, async () => {
+      const inherited = assert.rejects(wait("the caller"));
+      const kept = [wait("bob", apps.actAs("bob")), wait("the app", apps.asApp())];
+      await Promise.all([...peer.values()].map(({ reached }) => reached.promise));
+      caller.abort();
+      await inherited;
+      await peer.get("the caller")!.left.promise;
+      return { kept };
+    }, { signal: caller.signal, variables });
+    for (const { answer } of peer.values()) answer.resolve();
+    await Promise.all(kept);
+
+    // One nobody waits for goes on when the request that made it is answered.
+    const { unawaited } = await during(t, headers, async () => {
+      const unawaited = wait("nobody");
+      await peer.get("nobody")!.reached.promise;
+      return { unawaited };
+    }, { variables });
+    peer.get("nobody")!.answer.resolve();
+    await unawaited;
+  }
+});
+
+test("a wait for a task and a watch of a read stop between two requests too, when their caller hangs up", { timeout: 10000 }, async t => {
+  const asked: string[] = [];
+  const working = { resultType: "complete", taskId: "1", status: "working", createdAt: "2026-11-26T15:04:05Z", lastUpdatedAt: "2026-11-26T15:04:05Z", ttlMs: null, pollIntervalMs: 60_000 };
+  environment(t, { PEER_MCP_URL: await scripted(t, ({ method }) => {
+    asked.push(method);
+    if (method === "tasks/get") return { result: working };
+    return method === "tools/call" ? { result: { resultType: "complete", content: [{ type: "text", text: "1" }] } } : { error: { code: -32601, message: "Method not found" } };
+  }) });
+  const tools = ["pack", "count"].map(name => ({ name, inputSchema: { type: "object" } }) as const);
+  const { peer } = createApps(identity, { peer: { tools, returns: { pack: "text", count: "text" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
+    pack: { task(id: string): { result(): Promise<unknown> } };
+    count: { watch(input: {}, onChange: (count: unknown) => void): Promise<void> };
+  } };
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<unknown>();
+    const waits = [peer.pack.task("1").result(), peer.count.watch({}, read.resolve)].map(wait => assert.rejects(wait, { name: "AbortError" }));
+    assert.equal(await read.promise, "1");
+    while (!asked.includes("tasks/get")) await turn();
+    await pause(50);
+    caller.abort();
+    await Promise.all(waits);
+  }, { signal: caller.signal });
+  assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
+});
+
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
   const { ping, received } = await dependency(t);
   for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
@@ -328,6 +399,18 @@ test("an environment-bound subscription or watch ends with its signed-in request
   await said.emit({ eventId: "after", data: {} });
   assert.equal((await explicit.next()).value.eventId, "after");
 
+  // Those of an anonymous request end when its caller hangs up.
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<void>();
+    const watching = watch(read.resolve);
+    await read.promise;
+    const next = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]().next();
+    caller.abort();
+    assert.equal((await next).done, true);
+    await assert.rejects(watching, { name: "AbortError" });
+  }, { signal: caller.signal });
+
   // A watch that is still discovering its server ends too.
   const discovering = Promise.withResolvers<undefined>();
   environment(t, { PEER_MCP_URL: await scripted(t, () => { discovering.resolve(undefined); return undefined; }) });
@@ -355,6 +438,74 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await active;
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+});
+
+test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  const exited = t.mock.method(process, "exit", (() => {}) as typeof process.exit).mock;
+  for (const cut of [false, true]) {
+    const started = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<void>();
+    const handler = createMcpHandler(() => {
+      const server = new McpServer({ name: "app", version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
+      server.registerTool("work", {}, async ctx => {
+        started.resolve(ctx.mcpReq.signal);
+        await answer.promise;
+        return { content: [{ type: "text", text: "done" }] };
+      });
+      return server;
+    });
+    const origin = await start(t, { default: handler });
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp` } });
+    const work = () => app.tools.call({ name: "work", arguments: {} });
+    const working = work();
+    working.catch(() => {});
+    const signal = await started.promise;
+    const { closed } = await (await connectClient(t, `${origin}/mcp`)).listen({ toolsListChanged: true });
+    exited.resetCalls();
+    const exit = new Promise<void>(resolve => exited.mockImplementation((() => resolve()) as typeof process.exit));
+    process.emit("SIGTERM");
+    await closed;
+    t.mock.timers.tick(49_999);
+    await assert.rejects(work());
+    assert.deepEqual([signal.aborted, exited.callCount()], [false, 0]);
+    if (cut) {
+      t.mock.timers.tick(1);
+      await assert.rejects(working);
+      assert.equal(signal.aborted, true);
+    } else {
+      answer.resolve();
+      assert.partialDeepStrictEqual(await working, { content: [{ text: "done" }] });
+    }
+    await exit;
+  }
+});
+
+test("on SIGTERM serve refuses a request that comes on the connection of a call in flight", { timeout: 10000 }, async t => {
+  const exit = new Promise<void>(resolve => t.mock.method(process, "exit", (() => resolve()) as typeof process.exit));
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const paths: string[] = [];
+  const origin = await start(t, { default: { fetch: async ({ url }) => {
+    paths.push(new URL(url).pathname);
+    started.resolve();
+    await answer.promise;
+    return new Response("done");
+  } } });
+  const socket = connect(Number(new URL(origin).port), "127.0.0.1");
+  const answered = readBody(socket);
+  const send = (path: string) => socket.write(`POST ${path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 2\r\n\r\n{}`);
+  send("/mcp/held");
+  await started.promise;
+  process.emit("SIGTERM");
+  send("/mcp/late");
+  await pause(50);
+  answer.resolve();
+  assert.deepEqual(String(await answered).match(/HTTP\/1\.1 \d+/g), ["HTTP/1.1 200", "HTTP/1.1 503"]);
+  assert.deepEqual(paths, ["/mcp/held"]);
+  await exit;
 });
 
 test("serve closes a connection whose request body the app left unread, and keeps one without a body", { timeout: 10000 }, async t => {

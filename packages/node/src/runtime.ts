@@ -4,11 +4,13 @@ import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
-import { TAKEN, ToolCallError } from "./protocol.js";
-import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
+import { refusedStart, taskHandle } from "./ext/tasks.client.js";
+import { TAKEN, TASK, ToolCallError } from "./protocol.js";
+import { watching } from "./watch.js";
+import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
-export { ToolCallError } from "./protocol.js";
-export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, SubscribeOptions, Subscription, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped } from "./protocol.js";
+export { NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "./protocol.js";
+export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, SubscribeOptions, Subscription, Task, TaskStatus, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
 export interface EndpointBinding {
@@ -31,6 +33,10 @@ export interface Contract {
   readonly annotations?: Readonly<Record<string, ToolAnnotations>>;
   /** What the server's functions return, by tool name, for those that return no object. */
   readonly returns?: Readonly<Record<string, Returns>>;
+  /** The server's functions that are marked `task: true`. */
+  readonly tasks?: Readonly<Record<string, true>>;
+  /** The server's functions that only read. */
+  readonly reads?: Readonly<Record<string, true>>;
   readonly resources?: ReadonlyArray<Listed>;
   readonly events?: ReadonlyArray<Listed>;
 }
@@ -44,6 +50,8 @@ type Named<C extends Contract | null> = C extends Contract ? {
   resources: Record<Names<C["resources"]>, unknown>;
   subscriptions: Record<Names<C["events"]>, Record<string, unknown>>;
   occurrences: Record<Names<C["events"]>, unknown>;
+  tasks: C["tasks"];
+  reads: C["reads"];
 } : Untyped;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding, C extends Contract | null> = B extends EndpointBinding ? AppClient<Named<C>> : SessionClient<Named<C>>;
@@ -62,7 +70,7 @@ export interface CreateOptions {
 export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
   const clients = (override?: IdentityOverride) => {
     const apps: Record<string, object> = Object.create(null);
-    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, () => environment(name, override)), contract);
+    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, kept => environment(name, override, kept)), contract);
     if (own !== undefined) apps[own] = ownApp(own);
     return apps;
   };
@@ -96,22 +104,17 @@ function client(link: Link, contract: Contract | null, { validator = schemas }: 
       if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
     };
   };
-  const { functions, call, start } = tools(link, contract, expect);
+  const { functions, call, tasks } = tools(link, contract, expect);
   const prepare = prepareNamed(link.name);
-  return Object.freeze(Object.assign(Object.create(null), functions, link.hosted
+  return Object.freeze(Object.assign(Object.create(null), functions, link.hosted || !tasks
     ? { tools: Object.freeze({ call, prepare }), resources: resources(link, contract, expect) } satisfies SessionClient<Untyped>
     : {
       tools: Object.freeze({
-        list: async (options?: CallOptions) => (await link.connected(options, ({ client }) => client.listTools(undefined, patient(options)))).tools,
+        list: async (options?: CallOptions) => (await link.connected(options, ({ client }, options) => client.listTools(undefined, patient(options)))).tools,
         call,
         prepare,
       }),
-      tasks: Object.freeze({
-        start,
-        get: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().get(taskId, patient(options)) as Promise<Task>, { tasks: true }),
-        update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, connection => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
-        cancel: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
-      }),
+      tasks,
       resources: resources(link, contract, expect),
       events: events(link, contract, expect),
     } satisfies Protocol<Untyped>));
@@ -127,11 +130,11 @@ type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 function tools(link: Link, contract: Contract | null, expect: Expect) {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
-  const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
+  const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...given }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
     const label = `${name}.${request.name}`;
-    const result = await link.session(options, async (client, connection) => {
+    const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
       let next = request;
       let ready = false;
@@ -183,10 +186,18 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
     return invoke(...call);
   };
   const call = ((request, options) => checked(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const start = ((request, options) => checked(request, options, true)) as Protocol<Untyped>["tasks"]["start"];
-  const functions: Record<string, Tool<Record<string, unknown>, unknown>> = Object.create(null);
-  for (const [toolName, { definition }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
-    const run = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => call({ name: toolName, arguments: input }, options).then(result => {
+  const kept = { tasks: true };
+  const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze({
+    start: ((request, options) => checked(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
+    get: (taskId: string, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().get(taskId, patient(options)) as Promise<DetailedTask>, kept),
+    update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().update(taskId, inputResponses, patient(options)), kept),
+    cancel: (taskId: string, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().cancel(taskId, patient(options)), kept),
+  });
+  const watch = link.hosted ? undefined : watching(link);
+  const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
+  for (const [toolName, { definition, expectOutput }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
+    const label = `${name}.${toolName}`;
+    const returned = (result: ToolResult<unknown>): unknown => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
         case "text": return result.content.length ? result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n") : undefined;
@@ -194,10 +205,30 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
         case "value": return (result.structuredContent as { result: unknown }).result;
         default: return definition.outputSchema ? result.structuredContent : result;
       }
+    };
+    const run = async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => returned(await call({ name: toolName, arguments: input }, options));
+    const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(link, tasks, toolName, id, result => {
+      if (!result.isError) expectOutput(result.structuredContent);
+      return returned(result);
+    }));
+    functions[toolName] = Object.assign(run, {
+      prepare: toolCall(name, toolName),
+      ...(task && {
+        task,
+        start: async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => {
+          const started = await checked({ name: toolName, arguments: input, _meta: { [TASK]: true } }, options, true).catch((error: unknown) => { throw refusedStart(label, error); });
+          if (started.resultType === "task") return task(started.taskId);
+          returned(started);
+          throw new Error(`${label} ran, but not as a task: its server answered with the result, because it does not know how to start one`);
+        },
+      }),
+      ...(watch && contract?.reads?.[toolName] && {
+        watch: (input: Record<string, unknown>, onChange: (value: unknown) => void | Promise<void>, options?: { signal?: AbortSignal }) =>
+          watch(options => call({ name: toolName, arguments: input }, options), returned, onChange, options),
+      }),
     });
-    functions[toolName] = Object.assign(run, { prepare: toolCall(name, toolName) });
   }
-  return { functions, call, start };
+  return { functions, call, tasks };
 }
 
 function resources(link: Link, contract: Contract | null, expect: Expect): SessionClient<Named<Contract>>["resources"] {
@@ -212,13 +243,13 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
       check(value);
       return value;
     };
-    const read = async (options?: CallOptions) => parse(await link.session(options, client => client.readResource({ uri }, patient(options))));
+    const read = async (options?: CallOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
     if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
     const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
       const resolved = link.endpoint();
-      const { scopeSignal } = resolved;
+      const { scopeSignal, callSignal } = resolved;
       throwIfScopeEnded(scopeSignal, signal);
-      const stopSignal = scopedSignal(signal, scopeSignal);
+      const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
       for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
         const current = link.connect(resolved);
         let failure: unknown;
@@ -243,6 +274,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
         }
         if (signal?.aborted) return;
         throwIfScopeEnded(scopeSignal, signal);
+        callSignal?.throwIfAborted();
         if (failure && !established) throw failure;
       }
     };

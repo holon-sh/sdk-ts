@@ -1,4 +1,4 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string } };
@@ -7,6 +7,16 @@ interface Mail {
   resources: { "mail://unread": { count: number } };
   subscriptions: { "mail.arrived": { folder: string } };
   occurrences: { "mail.arrived": { subject: string } };
+}
+interface Reports {
+  inputs: { exportOrders: { store: string }; tidy: {}; orders: { store?: string }; pack: { id: string } };
+  outputs: { exportOrders: { url: string }; orders: { ids: string[] }; pack: { ok: boolean } };
+  returns: { tidy: "void" };
+  resources: {};
+  subscriptions: {};
+  occurrences: {};
+  tasks: { exportOrders: true; tidy: true };
+  reads: { orders: true };
 }
 interface Notes {
   inputs: { remind: { at: string }; events: { since: string } };
@@ -17,7 +27,7 @@ interface Notes {
   occurrences: {};
 }
 
-declare const apps: HolonApps<{ readonly mail: AppClient<Mail>; readonly files: AppClient<Untyped>; readonly notes: OwnApp<Notes> }>;
+declare const apps: HolonApps<{ readonly mail: AppClient<Mail>; readonly files: AppClient<Untyped>; readonly notes: OwnApp<Notes>; readonly reports: AppClient<Reports> }>;
 declare const draft: { query?: string };
 
 export const { threads }: { threads: string[] } = await apps.mail.search({ query: "invoices" });
@@ -38,7 +48,37 @@ export const hosted: SessionClient<Mail> = apps.mail;
 const tools: Tools<Mail> = apps.mail;
 export const found: { threads: string[] } = await tools.search({ query: "invoices" });
 export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true };
+export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
+export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
+const state = await exporting.status();
+export const progress: string | undefined = state.done ? state.value.url : state.message;
+export const tidied: Task<void> = await apps.reports.tidy.start();
+await exporting.cancel();
+await apps.reports.orders.watch({}, ({ ids }) => { ids.length satisfies number; }, { signal: AbortSignal.timeout(1000) });
+export const awaited: { url: string } = await apps.reports.exportOrders({ store: "sf" });
+const relayed: SessionClient<Reports> = apps.reports;
+await relayed.pack({ id: "1" });
 
+// @ts-expect-error
+state.value;
+// @ts-expect-error
+await apps.reports.pack.start({ id: "1" });
+// @ts-expect-error
+apps.reports.pack.task("1");
+// @ts-expect-error
+await apps.reports.pack.watch({ id: "1" }, () => {});
+// @ts-expect-error
+await apps.reports.exportOrders.watch({ store: "sf" }, () => {});
+// @ts-expect-error
+await apps.reports.orders.start({});
+// @ts-expect-error
+await apps.reports.exportOrders.start({ shop: "sf" });
+// @ts-expect-error
+await relayed.exportOrders.start({ store: "sf" });
+// @ts-expect-error
+await relayed.orders.watch({}, () => {});
+// @ts-expect-error
+await apps.mail.search.watch({ query: "invoices" }, () => {});
 // @ts-expect-error
 await apps.mail.search({ query: 1 });
 // @ts-expect-error
