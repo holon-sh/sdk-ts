@@ -73,7 +73,7 @@ export async function serve(t: TestContext, factory: Parameters<typeof createMcp
   return { handler, endpoint: await listen(t, http, () => handler.close()) };
 }
 
-export interface Message { id: number; method: string; params: { arguments?: Record<string, unknown>; inputResponses?: unknown } }
+export interface Message { id: number; method: string; params: { arguments?: Record<string, unknown>; inputResponses?: unknown; _meta?: Record<string, unknown> } }
 
 /** An MCP endpoint that answers each request with what `answer` returns, and never answers one it returns nothing for. */
 export function scripted(t: TestContext, answer: (message: Message) => { result: object } | { error: object } | undefined): Promise<string> {
