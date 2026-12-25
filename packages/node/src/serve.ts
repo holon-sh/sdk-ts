@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { context, propagation, trace, type TextMapGetter } from "@opentelemetry/api";
+import { context, propagation, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
@@ -85,14 +85,6 @@ export function handle({ default: handler, frontend = handler.frontend }: App, {
     });
 }
 
-const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
-  keys: carrier => Object.keys(carrier),
-  get: (carrier, key) => {
-    const value = carrier[key];
-    return Array.isArray(value) ? value[0] : value;
-  },
-};
-
 function closeUnread(req: IncomingMessage, res: ServerResponse) {
   if (!req.complete && (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) > 0)) {
     res.setHeader("connection", "close");
@@ -112,7 +104,7 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const { token, authenticated, authInfo, expiresAt } = admitted;
     const gone = new AbortController();
     const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal };
-    const active = propagation.extract(context.active(), req.headers, headerGetter);
+    const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.on("close", () => {
       if (!res.writableEnded) {
