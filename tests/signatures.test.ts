@@ -21,7 +21,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
 import type { Caller, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/ext/files";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
@@ -200,6 +200,7 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(input: { a: Status; b: `x-${string}` }): void => {}", "input.a: a TypeScript enum does not run", "input.b: template literal type is not checked"],
   ["(input: { a: [string]; b: bigint; c: () => void }): void => {}", "input.a: tuple is not supported", "input.b: bigint has no JSON Schema", "input.c: function is not JSON"],
   ["(input: { a: Date; b: Record<number, string> }): void => {}", "input.a: Date has methods", "input.b: index signature keys must be string"],
+  ["(input: { after?: Cursor; a: { since?: Cursor }; since: Cursor[] }): void => {}", ...["after", "a.since", "since[]"].map(at => `input.${at}: a Cursor is the parameter since of a read, written since?: Cursor`)],
   ["(input: { a: string | undefined }): void => {}", "input.a: undefined is not JSON"],
   ["(input: { __proto__: string; [tag]: string; a: { b: string } & MinItems<1> }): void => {}", "input.__proto__: only a plain public property", "input.__@tag", "input.a.~holon.constraints: only a plain public property"],
   ["(input: string[]): void => {}", "input: must be an object"],
@@ -365,6 +366,14 @@ test("a function that its app cannot run is refused at its line", async t => {
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
     ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
     ["it = app.fn.read((_: Context & { principal: object }): void => {})", /it: context parameter must be Context, not a narrower type/],
+    ["it = app.fn.read((_: { since?: string }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it has now, so it takes the place to go on from as since\?: Cursor/],
+    ["it = app.fn.read((_: { since: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it has now, so it takes the place to go on from as since\?: Cursor/],
+    ...["{ rows: { id: string }[]; more: string[] }", "{ rows: { id: string }[]; total: number }", "{ count?: number }", "string"].map((returned): [string, RegExp] =>
+      [`it = app.fn.read((_: { since?: Cursor }): ${returned} => (0 as any), { now: () => null })`, /it has now, so it returns one list and requires nothing beside it/]),
+    ...["{ id?: string }", "{ id: boolean }", "string", "{ id: string } | { name: string }"].map((row): [string, RegExp] =>
+      [`it = app.fn.read((_: { since?: Cursor }): { rows: (${row})[] } => ({ rows: [] }), { now: () => null })`, /it has now, so each row of rows has an id, which is a string or a whole number/]),
+    ["it = app.fn.write((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it: app\.fn\.write has no option now, because only a read can be an event source/],
+    ["it = app.fn.read((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null, task: true })", /it has now and task/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
@@ -377,7 +386,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", han
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, Cursor } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};

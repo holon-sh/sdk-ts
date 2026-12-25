@@ -51,6 +51,7 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...values.map(Number)) }) },
   accept: { on: "file", schema: accept => ({ accept }) },
   maxSize: { on: "file", schema: values => ({ maxSize: Math.min(...values.map(Number)) }) },
+  cursor: { on: "string", schema: () => ({}) },
   format: {
     on: "string",
     schema: ([format, ...others]) => {
@@ -137,6 +138,11 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
 
+  const constraintsOf = (type: Api.Type) => {
+    const constraints = checker.getPropertyOfType(type, "~holon.constraints");
+    return constraints && membersOf(constraints);
+  };
+
   const typeOf = (name: string): Api.Type => checker.getDeclaredTypeOfSymbol(checker.getMemberInModuleExports(home, name)!);
   const contextType = typeOf("Context");
   const identityFile = checker.getPropertyOfType(contextType, "caller")?.declarations[0]?.path;
@@ -171,12 +177,13 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   }
 
   function constrained(base: JsonSchemaType, type: Api.Type, where: string, kind = base.type ?? typeof base.const): JsonSchemaType & Partial<FileRules> {
-    const constraints = checker.getPropertyOfType(type, "~holon.constraints");
+    const constraints = constraintsOf(type);
     if (!constraints) return base;
     const schema: JsonSchemaType = { ...base };
-    for (const keyword of membersOf(constraints)) {
+    for (const keyword of constraints) {
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
       try {
+        if (keyword.name === "cursor" && !where.endsWith(" input.since")) throw new Error("a Cursor is the parameter since of a read, written since?: Cursor");
         if (on !== kind) throw new Error(`${keyword.name} only applies to ${on}`);
         const values = membersOf(keyword).map(({ name }) => name);
         if (!values.length) throw new Error(`${keyword.name} needs a literal type; add \`as const\` to the value it comes from`);
@@ -382,7 +389,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (extra) refuse(name, "second parameter must be Context");
     if (input) {
       const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
-      Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
+      const since = checker.getPropertyOfType(input, "since");
+      const cursor = since && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
+      Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
     }
 
     const returned = checker.getReturnTypeOfSignature(callable);

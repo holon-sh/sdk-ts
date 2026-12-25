@@ -1,5 +1,5 @@
 import { context, propagation } from "@opentelemetry/api";
-import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, DEFAULT_REQUEST_TIMEOUT_MSEC, ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
@@ -33,7 +33,8 @@ export interface HostedLink extends Shared { readonly hosted: true }
 export interface EndpointLink extends Shared {
   readonly hosted: false;
   connected<T>(options: CallOptions | undefined, run: (connection: Connection, options?: CallOptions) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
-  endpoint(): Endpoint;
+  /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
+  endpoint(kept?: boolean): Endpoint;
   connect(binding: Endpoint, options?: ConnectOptions): Connection;
 }
 
@@ -45,15 +46,20 @@ type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: Abor
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
-export function environment(name: string, identity?: IdentityOverride): Endpoint {
+/** Where an app's environment says the server `name` is. On Holon, which keeps its tasks and serves its events, `kept` asks for Holon's own endpoint for that server. */
+export function environment(name: string, identity?: IdentityOverride, kept = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
-  const endpoint = process.env[`${prefix}URL`];
-  const token = process.env[`${prefix}TOKEN`];
+  const direct = process.env[`${prefix}URL`];
+  if (!direct) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
+  const holon = kept ? process.env.HOLON_APPS_URL : undefined;
+  const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
+  const token = holon ? undefined : process.env[`${prefix}TOKEN`];
   const scopeSignal = peerScopeSignal(identity);
   const callSignal = peerCallSignal(identity);
-  if (endpoint) return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(callSignal && { callSignal }), ...(token && { authProvider: { token: async () => token } }) };
-  throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
+  return { endpoint, fetch: peerFetch(identity), ...(scopeSignal && { scopeSignal }), ...(callSignal && { callSignal }), ...(token && { authProvider: { token: async () => token } }) };
 }
+
+const STREAM_ENDED = -32000;
 
 type Sent = Parameters<StreamableHTTPClientTransport["send"]>;
 
@@ -63,7 +69,7 @@ class Transport extends StreamableHTTPClientTransport {
     const onRequestStreamEnd = () => this.onmessage?.({
       jsonrpc: "2.0",
       id: message.id,
-      error: { code: -32000, message: "Response stream ended before a result was received; the outcome is unknown" },
+      error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
     });
     return super.send(message, { ...options, onRequestStreamEnd });
   }
@@ -116,10 +122,10 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
   return { name, hosted: true, session: async (options, run) => { options?.signal?.throwIfAborted(); return run(session, options); } };
 }
 
-export function endpointLink(identity: Identity, name: string, endpoint: () => Endpoint): EndpointLink {
+export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const connected: EndpointLink["connected"] = async (given, run, mode) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint();
+    const resolved = endpoint(mode?.tasks);
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given;
     options?.signal?.throwIfAborted();
@@ -181,5 +187,15 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     ? { ...options, timeout: 2 ** 31 - 1 }
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
+
+/** Whether an error came from a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
+export function isPassing(error: unknown): boolean {
+  if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
+  if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
+  return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));
+}
+
+/** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
+export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
 export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;

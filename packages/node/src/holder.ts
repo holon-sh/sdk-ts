@@ -7,8 +7,8 @@ export interface Answering {
   expiresAt?: number;
   /** Aborted when the request ends, however it ends. */
   signal?: AbortSignal;
-  /** Aborted only when the caller hangs up before its answer. */
-  abandoned?: AbortSignal;
+  /** Aborted when the caller hangs up before its answer, or cancels the task that the request runs. */
+  abandoned?: AbortController;
 }
 
 const SERVING_KEY = Symbol.for("holon.servingOnPlatform");
