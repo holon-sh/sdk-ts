@@ -280,6 +280,7 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
     () => ({ result: { resultType: "complete", ...task, status: "completed", result: packed } }),
     () => new Response(null, { status: 403 }),
     () => ({ error: { code: -32025, message: "Too many tasks", data: { limit: "tasks" } } }),
+    () => ({ result: { resultType: "complete", ...packed } }),
   ];
   const fetch: typeof globalThis.fetch = async (_, init) => {
     const { id } = JSON.parse(String(init?.body)) as { id: number };
@@ -291,6 +292,7 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
   await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.limit === "tasks" && error.message === "packer.pack: Too many tasks");
+  await assert.rejects(pack.start({}), (error: unknown) => !(error instanceof NotATask) && /^Error: packer\.pack ran, but not as a task/.test(String(error)));
 });
 
 test("on Holon an app starts another app's task through Holon, as the caller it acts for, and calls it directly", { timeout: 20_000 }, async t => {

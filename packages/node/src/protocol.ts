@@ -208,7 +208,7 @@ export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, op
 
 /** What a function marked `task: true` has beside its call. */
 export interface Startable<I, O> {
-  /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. */
+  /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
   readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;
   /** The task that `start` gave this id, without asking whether it exists. */
   readonly task: (id: string) => Task<O>;

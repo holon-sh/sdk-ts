@@ -11,7 +11,7 @@ interface Notices {
   readonly end: () => void;
 }
 
-/** Watches the reads of one server. All who watch at the same endpoint share one stream of notices, because a browser opens few connections to one origin. */
+/** Watches the reads of one server. All who watch at the same endpoint share one stream of notices, because a browser opens few connections to one origin. In an app each watch has its own endpoint, which carries the caller it acts for. */
 export function watching(link: EndpointLink) {
   const listening = new WeakMap<object, Notices>();
 

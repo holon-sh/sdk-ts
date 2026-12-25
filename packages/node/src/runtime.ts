@@ -5,7 +5,7 @@ import { events } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
 import { refusedStart, taskHandle } from "./ext/tasks.client.js";
-import { NotATask, TAKEN, TASK, ToolCallError } from "./protocol.js";
+import { TAKEN, TASK, ToolCallError } from "./protocol.js";
 import { watching } from "./watch.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
@@ -219,7 +219,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
           const started = await checked({ name: toolName, arguments: input, _meta: { [TASK]: true } }, options, true).catch((error: unknown) => { throw refusedStart(label, error); });
           if (started.resultType === "task") return task(started.taskId);
           returned(started);
-          throw new NotATask(`${label} ran as a plain call, because nothing in front of its app keeps tasks`);
+          throw new Error(`${label} ran, but not as a task: its server answered with the result, because it does not know how to start one`);
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {

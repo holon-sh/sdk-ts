@@ -49,6 +49,12 @@ export async function serve(app: App): Promise<Server> {
   const answer = answering(app, platform, stopping.signal);
   const calls = new Set<ServerResponse>();
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
+    // A connection that still carries a call can bring another request, which a process that stops could cut halfway.
+    if (stopping.signal.aborted) {
+      req.resume();
+      res.writeHead(503, { connection: "close" }).end();
+      return;
+    }
     if (!isStream(req)) calls.add(res);
     res.on("close", () => {
       calls.delete(res);

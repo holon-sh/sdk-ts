@@ -6,7 +6,7 @@ import { Agent, request, type IncomingMessage } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
@@ -443,6 +443,31 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
     }
     await exit;
   }
+});
+
+test("on SIGTERM serve refuses a request that comes on the connection of a call in flight", { timeout: 10000 }, async t => {
+  const exit = new Promise<void>(resolve => t.mock.method(process, "exit", (() => resolve()) as typeof process.exit));
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const paths: string[] = [];
+  const origin = await start(t, { default: { fetch: async ({ url }) => {
+    paths.push(new URL(url).pathname);
+    started.resolve();
+    await answer.promise;
+    return new Response("done");
+  } } });
+  const socket = connect(Number(new URL(origin).port), "127.0.0.1");
+  const answered = readBody(socket);
+  const send = (path: string) => socket.write(`POST ${path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 2\r\n\r\n{}`);
+  send("/mcp/held");
+  await started.promise;
+  process.emit("SIGTERM");
+  send("/mcp/late");
+  await pause(50);
+  answer.resolve();
+  assert.deepEqual(String(await answered).match(/HTTP\/1\.1 \d+/g), ["HTTP/1.1 200", "HTTP/1.1 503"]);
+  assert.deepEqual(paths, ["/mcp/held"]);
+  await exit;
 });
 
 test("serve closes a connection whose request body the app left unread, and keeps one without a body", { timeout: 10000 }, async t => {

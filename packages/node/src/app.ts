@@ -410,7 +410,8 @@ function sourceOf(name: string, now: Source["now"], { cursor, inputSchema, outpu
   const [[list, { items }] = ["", {}]] = lists as [string, JsonSchemaType][];
   const row = typeof items === "object" && items.$ref ? outputSchema?.$defs?.[items.$ref.slice("#/$defs/".length)] : items;
   const id = typeof row === "object" && row.required?.includes("id") && row.properties?.id;
-  if (lists.length !== 1 || outputSchema?.required?.some(key => key !== list)) throw new TypeError(`${name} has now, so it returns one list and requires nothing beside it, such as { orders: Order[] }`);
+  const [always, ...others] = outputSchema?.required ?? [];
+  if (lists.length !== 1 || always !== list || others.length) throw new TypeError(`${name} has now, so it always returns one list and requires nothing beside it, such as { orders: Order[] }`);
   if (typeof id !== "object" || !["string", "number", "integer"].includes(String(id.type))) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
   return { list, now };
 }
