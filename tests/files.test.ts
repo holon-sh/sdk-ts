@@ -6,6 +6,7 @@ import { App, type MaxItems } from "holon-sh/app";
 import type { Accept, File, MaxSize } from "holon-sh/ext/files";
 import { bindApps, createApps, type CompleteResult, type ToolCallOptions, type ToolClient } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
+import { press } from "./fixtures/press.ts";
 import { connectClient, environment, scripted, serve, start } from "./helpers.ts";
 
 const EXTENSION = "io.modelcontextprotocol/files";
@@ -130,12 +131,22 @@ async function serving(t: TestContext, app = album) {
   return client;
 }
 
-test("an app that takes files still tells its subscribers what changed", { timeout: 10000 }, async t => {
-  const client = await connectClient(t, `${await start(t, { default: album })}/mcp`);
-  const changed = new Promise<void>(resolve => client.setNotificationHandler("notifications/tools/list_changed", () => resolve()));
-  await client.listen({ toolsListChanged: true });
-  album.notify.toolsChanged();
+test("an app takes files from the first function declared to, and keeps the subscribers it had", { timeout: 10000 }, async t => {
+  const url = `${await start(t, { default: press })}/mcp`;
+  const print = { name: "print", arguments: { padding: "a".repeat(4_194_304) } };
+  const before = await connectClient(t, url);
+  assert.equal(before.getServerCapabilities()?.extensions, undefined);
+  await assert.rejects(before.callTool(print), /must not exceed 4194304 bytes/);
+  const { closed } = await before.listen({ toolsListChanged: true });
+  await import("./fixtures/scan.ts");
+  const after = await connectClient(t, url);
+  assert.deepEqual(after.getServerCapabilities()?.extensions, { [EXTENSION]: { maxInlineBytes: 1 } });
+  const changed = new Promise<void>(resolve => after.setNotificationHandler("notifications/tools/list_changed", () => resolve()));
+  await after.listen({ toolsListChanged: true });
+  press.notify.toolsChanged();
   await changed;
+  await press.close();
+  assert.equal(await closed, "graceful");
 });
 
 const jpeg = (name: string, body: string) => new globalThis.File([body], name, { type: "image/jpeg" });

@@ -544,7 +544,7 @@ export class App implements McpHttpHandler {
         const encoded = 4 * Math.ceil(Math.max(...taking.values()) / 3);
         const { maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE + encoded } = serving;
         if (maxRequestBodySize <= encoded) throw new TypeError(`${name} takes ${signature.maxInlineBytes} bytes of files in a call, ${encoded} in base64, and the handler of its app has a maxRequestBodySize of ${maxRequestBodySize}; raise that, or lower MaxSize or MaxItems`);
-        handler = served({ bus: this.bus, maxRequestBodySize });
+        handlers.unshift(served({ bus: this.bus, maxRequestBodySize }));
       }
       register(first);
       tools.push(register);
@@ -558,9 +558,9 @@ export class App implements McpHttpHandler {
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
-    let handler = served();
-    ({ notify: this.notify, bus: this.bus } = handler);
-    this.close = () => handler.close();
-    this.fetch = (request, { authInfo, ...options } = {}) => handler.fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
+    const handlers: [McpHttpHandler, ...McpHttpHandler[]] = [served()];
+    ({ notify: this.notify, bus: this.bus } = handlers[0]);
+    this.close = async () => void await Promise.all(handlers.map(handler => handler.close()));
+    this.fetch = (request, { authInfo, ...options } = {}) => handlers[0].fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }
 }
