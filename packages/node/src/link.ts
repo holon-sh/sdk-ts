@@ -1,6 +1,6 @@
 import { context, propagation } from "@opentelemetry/api";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, StandardSchemaV1, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
@@ -14,7 +14,7 @@ export interface Connection {
   authorization?: string;
   ready: Promise<void>;
   capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  /** Call a tool that may answer with a task or an upload request, or read a task. */
+  /** Call a tool that may answer with a task or an upload request, or follow a task. */
   tasks(): TasksClientExtension;
   close(): Promise<void>;
 }
@@ -189,5 +189,3 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
 }
 
 export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;
-
-export const unchecked = <T>(): StandardSchemaV1<unknown, T> => ({ "~standard": { version: 1, vendor: "holon-sh", validate: value => ({ value: (value ?? {}) as T }) } });

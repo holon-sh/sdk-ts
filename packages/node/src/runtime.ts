@@ -1,9 +1,9 @@
 import { isInputRequiredResult, ProtocolError, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, jsonSchemaValidator, JsonSchemaValidator, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { downloads, isUploadRequiredResult, prepare, upload, type UploadRequiredResult } from "./ext/files.client.js";
-import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, unchecked, untilAborted, type EndpointLink, type Expect, type Link } from "./link.js";
+import { endpointLink, environment, hostedLink, patient, schemas, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Expect, type Link } from "./link.js";
 import { TAKEN, ToolCallError } from "./protocol.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, HolonApps, OwnApp, Protocol, Returns, SessionClient, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped } from "./protocol.js";
 
@@ -58,26 +58,10 @@ export interface ToolSession {
 }
 /** How `bindApps` makes its clients. */
 export interface CreateOptions {
-  /** JSON Schema validator factory. A check may set errors, which a failure reports. */
-  validator?: (schema: object) => { (value: unknown): boolean; errors?: unknown };
+  /** The JSON Schema validator that checks what a server returns against its contract. */
+  validator?: jsonSchemaValidator;
   /** Ends the connections these clients keep. */
   signal?: AbortSignal;
-}
-
-type Check = ReturnType<NonNullable<CreateOptions["validator"]>>;
-
-function defaultValidator(schema: object): Check {
-  const compiled = schemas.getValidator(schema);
-  const check: Check = value => {
-    if (value === undefined) {
-      check.errors = "missing structuredContent";
-      return false;
-    }
-    const { valid, errorMessage } = compiled(value);
-    check.errors = errorMessage;
-    return valid;
-  };
-  return check;
 }
 
 /** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. A client has a function for each tool of its app's contract, typed by name when the contract is written out. Under the app's own name are its functions, as calls to hand to another app. */
@@ -109,15 +93,13 @@ export function bindApps<const R extends Contracts, B extends Record<string, Bin
   return Object.freeze(apps) as ReturnType<typeof bindApps<R, B>>;
 }
 
-function client(link: EndpointLink, contract: Contract | null): AppClient<Untyped>;
-function client(link: Link, contract: Contract | null, options?: CreateOptions): SessionClient<Untyped>;
-function client(link: Link, contract: Contract | null, { validator = defaultValidator }: CreateOptions = {}): SessionClient<Untyped> {
+function client(link: Link, contract: Contract | null, { validator = schemas }: CreateOptions = {}): SessionClient<Untyped> {
   const expect: Expect = (schema, label) => {
-    let check: Check | undefined;
+    let check: JsonSchemaValidator<unknown> | undefined;
     return value => {
       if (!schema) return;
-      check ??= validator(schema);
-      if (!check(value)) throw new Error(`Invalid ${label}: ${JSON.stringify(check.errors)}`);
+      const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= validator.getValidator(schema))(value);
+      if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
     };
   };
   const { functions, call, start } = tools(link, contract, expect);
@@ -136,12 +118,8 @@ function client(link: Link, contract: Contract | null, { validator = defaultVali
           const task = await connection.tasks().get(taskId, patient(options)) as Task;
           return task.status === "completed" ? { ...task, result: await downloads(task.result, connection) } : task;
         }, { tasks: true }),
-        update: async (taskId: string, inputResponses: InputResponses, options?: CallOptions) => {
-          await link.connected(options, ({ client }) => client.request({ method: "tasks/update", params: { taskId, inputResponses } }, unchecked(), patient(options)), { tasks: true });
-        },
-        cancel: async (taskId: string, options?: CallOptions) => {
-          await link.connected(options, ({ client }) => client.request({ method: "tasks/cancel", params: { taskId } }, unchecked(), patient(options)), { tasks: true });
-        },
+        update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, connection => connection.tasks().update(taskId, inputResponses, patient(options)), { tasks: true }),
+        cancel: (taskId: string, options?: CallOptions) => link.connected(options, connection => connection.tasks().cancel(taskId, patient(options)), { tasks: true }),
       }),
       resources: resources(link, contract, expect),
       events: events(link, contract, expect),
@@ -155,7 +133,7 @@ const HEADER_MISMATCH = -32020;
 
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult | UploadRequiredResult;
 
-function tools(link: Link, contract: Contract | null, expect: Expect): { functions: Record<string, Tool<Record<string, unknown>, unknown>>; call: Protocol<Untyped>["tools"]["call"]; start: Protocol<Untyped>["tasks"]["start"] } {
+function tools(link: Link, contract: Contract | null, expect: Expect) {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...options }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
@@ -214,7 +192,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect): { functio
         if (finish && !uploaded && result.requestState === undefined) finish = await finish();
         next = { ...next, inputResponses, requestState: result.requestState };
       }
-    }, acceptTask ? { tasks: true } : undefined);
+    }, { tasks: acceptTask });
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
     if (!result.isError) tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
@@ -299,6 +277,6 @@ const toolCall = (app: string, name: string) => (input: Record<string, unknown> 
 const prepareNamed = (app: string): Protocol<Untyped>["tools"]["prepare"] => request => toolCall(app, request.name)(request.arguments);
 
 function ownApp(app: string): OwnApp<Untyped> {
-  const namespaces = Object.freeze({ tools: Object.freeze({ prepare: prepareNamed(app) }) });
-  return new Proxy(namespaces, { get: (_, name) => name === "tools" ? namespaces.tools : typeof name === "string" && !Object.hasOwn(TAKEN, name) ? { prepare: toolCall(app, name) } : undefined });
+  const namespaces = Object.freeze({ __proto__: null, tools: Object.freeze({ prepare: prepareNamed(app) }) });
+  return new Proxy(namespaces, { get: (own, name) => typeof name === "symbol" || Object.hasOwn(TAKEN, name) ? Reflect.get(own, name) : { prepare: toolCall(app, name) } });
 }

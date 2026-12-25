@@ -166,7 +166,7 @@ test("a session binding passes a call and its signal to the session, and a custo
   };
   await bindApps(identity, { orders: contract }, { orders: { session } }).orders.get_order({ id: "s" }, { signal: controller.signal });
   assert.deepEqual(calls, [[{ name: "get_order", arguments: { id: "s" } }, true]]);
-  const validator = () => Object.assign(() => false, { errors: ["rejected"] });
+  const validator = { getValidator: () => () => ({ valid: false as const, data: undefined, errorMessage: "rejected" }) };
   await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
 });
 
