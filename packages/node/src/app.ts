@@ -245,11 +245,11 @@ const sorted = (_: string, value: unknown): unknown =>
 
 const confirming = Symbol("holon.confirming");
 
-type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext) => Promise<true | ToolErrorResult | InputRequiredResult>;
+type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext, server: McpServer) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
 function confirmations(): Confirm {
   let codec: RequestStateCodec<string> | undefined;
-  return async (name, input, { question, typed }, raw) => {
+  return async (name, input, { question, typed }, raw, { server }) => {
     codec ??= createRequestStateCodec<string>({
       key: crypto.getRandomValues(new Uint8Array(32)),
       bind: ({ http = {} }) => {
@@ -268,6 +268,9 @@ function confirmations(): Confirm {
       if (isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
       return failure(`${name} was not confirmed, so it did nothing.${typed === undefined ? "" : ` Type ${typed} to confirm.`}`);
     }
+    const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined = raw.mcpReq.envelope;
+    const { elicitation } = ((server.getNegotiatedProtocolVersion() ?? "") < "2026-07-28" ? server.getClientCapabilities() : envelope?.[CLIENT_CAPABILITIES_META_KEY]) ?? {};
+    if (!elicitation || (elicitation.url && !elicitation.form)) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
     const properties: Record<string, { type: "string"; title: string }> = typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } };
     return inputRequired({
       inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
@@ -383,10 +386,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       if (returned !== null) {
         const asked = typeof returned === "string" ? ask(returned) : returned;
         if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
-        const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined = raw.mcpReq.envelope;
-        const { elicitation } = envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities() ?? {};
-        if (!elicitation || (elicitation.url && !elicitation.form)) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-        const settled = await confirmed(name, input, asked, raw);
+        const settled = await confirmed(name, input, asked, raw, server);
         if (settled !== true) return settled;
       }
       raw.mcpReq.signal.throwIfAborted();
