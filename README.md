@@ -95,40 +95,70 @@ await apps.chat.resources["chat://messages"].read();
 
 ## Tasks
 
-A call lasts as long as its caller waits. Mark a function `task: true` when its work should go on without the caller:
+A call lasts as long as its caller waits. Mark a function `task: true` when its work should be able to go on without the caller:
 
 ```ts
+// reports/server.ts
 import { App, type Context } from "holon-sh/app";
+import { allOrders, upload } from "./orders.ts"; // reports' own code
 
-export const app = new App();
+const app = new App();
+export default app;
 
 /** Export a store's orders to a file. */
 export const exportOrders = app.fn.write(
-  async ({ store }: { store: string }, { signal }: Context): Promise<{ url: string }> => upload(await db.allOrders(store, { signal })),
+  async ({ store }: { store: string }, { signal }: Context): Promise<{ url: string }> => {
+    const orders = await allOrders(store, { signal }); // stops when `signal` aborts
+    return upload(orders);
+  },
   { destructive: false, task: true },
 );
 ```
 
-The function itself has no task code. Another app, or your page, can call it as before or start it:
+The function itself has no task code. `task: true` adds `start` for its callers and takes nothing away, so they can still call it and wait. Here another app does both, and a web page can too. The id that `getExport` and `stopExport` take is the one that `startExport` returned:
 
 ```ts
-const { url } = await apps.reports.exportOrders({ store: "sf" }); // one call, which stops when its caller leaves
+// shop/server.ts
+import { App } from "holon-sh/app";
+import { apps } from "#holon-sh"; // typed clients of the apps that shop requires
 
-const started = await apps.reports.exportOrders.start({ store: "sf" }); // resolves as soon as Holon has the task
-await db.exports.insert({ store: "sf", task: started.id });
+const app = new App();
+export default app;
+
+/** Export a store's orders and wait for the file. */
+export const exportNow = app.fn.write(
+  async ({ store }: { store: string }): Promise<{ url: string }> => {
+    const { url } = await apps.reports.exportOrders({ store }); // a plain call, held until exportOrders returns
+    return { url };
+  },
+);
+
+/** Start an export, and answer at once with the id to collect it with. */
+export const startExport = app.fn.write(
+  async ({ store }: { store: string }): Promise<{ exportId: string }> => {
+    const run = await apps.reports.exportOrders.start({ store }); // resolves while exportOrders still runs
+    return { exportId: run.id };
+  },
+);
+
+/** The file of an export, or null while it still runs. */
+export const getExport = app.fn.read(
+  async ({ exportId }: { exportId: string }): Promise<{ url: string | null }> => {
+    const run = apps.reports.exportOrders.task(exportId); // the id that startExport returned
+    const state = await run.status(); // asks once. `await run.result()` waits for the end instead
+    return { url: state.done ? state.value.url : null };
+  },
+);
+
+/** Stop an export. */
+export const stopExport = app.fn.write(
+  async ({ exportId }: { exportId: string }): Promise<void> => {
+    await apps.reports.exportOrders.task(exportId).cancel(); // aborts the `signal` of exportOrders
+  },
+);
 ```
 
-Whoever has the id can collect the result later, in another request or another process:
-
-```ts
-const exporting = apps.reports.exportOrders.task(id);
-const { url } = await exporting.result(); // waits
-
-const state = await exporting.status(); // asks once
-console.log(state.done ? state.value.url : (state.message ?? "Still exporting"));
-
-await exporting.cancel(); // aborts the function's signal
-```
+The id works for the same person through the same app, in any process.
 
 `result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
 
@@ -145,20 +175,41 @@ Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs o
 
 ## Watching a read
 
-Every function declared with `app.fn.read` can be watched, with nothing added to it. `watch` calls back with the answer, and again each time the answer is different:
+Every function declared with `app.fn.read` can be watched, with nothing added to it. This one is in `reports` too:
 
 ```ts
-const stop = new AbortController();
-await apps.shop.orders.watch({ store: "sf" }, ({ orders }) => render(orders), { signal: stop.signal });
+// reports/server.ts, continued
+import type { Order } from "./orders.ts";
+
+/** List a store's orders. */
+export const orders = app.fn.read(
+  async ({ store }: { store: string }): Promise<{ orders: Order[] }> => ({ orders: await allOrders(store) }),
+);
+```
+
+`watch` calls back with the answer, and again each time the answer is different:
+
+```ts
+// shop/screen.ts
+import { apps } from "#holon-sh";
+
+/** Prints how many orders a store has, now and after each change, until `signal` aborts. */
+export async function showOrders(store: string, signal: AbortSignal): Promise<void> {
+  await apps.asApp().reports.orders.watch({ store }, ({ orders }) => console.log(`${store}: ${orders.length} orders`), { signal });
+}
 ```
 
 When a function declared with `app.fn.write` ends, the app tells its watchers to read again. Say so yourself after a change that no such function made:
 
 ```ts
-webhooks.on("payment", async payment => {
-  await db.markPaid(payment);
-  app.changed();
-});
+// reports/payments.ts, which the payment provider's webhook calls
+import app from "./server.ts";
+import { markPaid } from "./orders.ts"; // reports' own code
+
+export async function orderPaid(orderId: string): Promise<void> {
+  await markPaid(orderId);
+  app.changed(); // whoever watches a read of reports calls it again
+}
 ```
 
 A watch also reads again after a reconnect and once a minute. It goes on when a read fails, and ends with a `ToolCallError` when the function refuses with a `ToolError`.
@@ -168,29 +219,40 @@ A watch also reads again after a reconnect and once a minute. It goes on when a 
 A read is an event source when it takes the place to go on from, as `since?: Cursor`, and says with `now` where a new subscriber starts. Each new row is an event:
 
 ```ts
+// reports/server.ts, continued
 import type { Cursor } from "holon-sh/app";
+import { newestOrderId, ordersAfter } from "./orders.ts";
 
 /** Orders placed in a store, oldest first. */
 export const orderPlaced = app.fn.read(
-  async ({ store, since }: { store: string; since?: Cursor }): Promise<{ orders: Order[] }> =>
-    ({ orders: await db.ordersAfter(store, since, { limit: 100 }) }), // WHERE id > since ORDER BY id
-  { now: ({ store }) => db.newestOrderId(store) }, // null when the store has no orders
+  async ({ store, since }: { store: string; since?: Cursor }): Promise<{ orders: Order[] }> => ({
+    orders: await ordersAfter(store, since), // the orders with an id above `since`, which Holon fills in
+  }),
+  { now: ({ store }) => newestOrderId(store) }, // where a new subscriber starts, or null without any order
 );
 ```
 
 Return the rows after `since`, oldest first, in one list. Each row has an `id`, which is text or a whole number and rises in the order that rows become visible. Holon calls the function again after each write of the app and hands every new row to the subscribers.
 
-A client subscribes and reads events as they arrive:
+A client subscribes and reads events as they arrive. Nobody keeps its place for it, so it saves its own cursor and goes on from there after a restart:
 
 ```ts
-const subscription = await apps.shop.events.subscribe("orderPlaced", { store: "sf" }, { cursor: await db.loadCursor() });
-for await (const { data: order } of subscription) {
-  await handle(order);
-  await db.saveCursor(subscription.cursor);
+// shop/reserve.ts, which shop runs in the background from when it starts
+import { apps } from "#holon-sh";
+import { loadCursor, reserveStock, saveCursor } from "./db.ts"; // shop's own database
+
+export async function reserveNewOrders(): Promise<void> {
+  const cursor = await loadCursor("orderPlaced"); // null the first time, which starts at the next order
+  const placed = await apps.asApp().reports.events.subscribe("orderPlaced", { store: "sf" }, { cursor });
+  await saveCursor("orderPlaced", placed.cursor);
+  for await (const { data: order } of placed) {
+    await reserveStock(order); // safe to repeat: an order comes again if shop stops before the next line
+    await saveCursor("orderPlaced", placed.cursor); // now the place right after this order
+  }
 }
 ```
 
-If the connection drops, the client reconnects and picks up where it left off. With a saved `cursor`, so does a new process.
+If the connection drops, the client reconnects and picks up where it left off.
 
 A server that is not an `App` can register event types with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
 
