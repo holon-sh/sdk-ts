@@ -87,7 +87,7 @@ test("a file argument is found behind a chain of schema references too long to f
 
 test("the files a result embeds are its downloads, by the base name in their URI", { timeout: 10000 }, async t => {
   const embedded = (uri: string, blob: string) => ({ type: "resource" as const, resource: { uri, mimeType: "text/csv", blob } });
-  const content = [embedded("file:///a%2Fq3%20orders.csv", btoa("a,b\n1,2")), embedded("file:///%", ""), { type: "text" as const, text: "Exported." }];
+  const content = [embedded("file:///%FF/a%2FC:q3%20orders.csv", btoa("a,b\n1,2")), embedded("file:///%", ""), { type: "text" as const, text: "Exported." }];
   const { save } = await files(t, {}, () => ({ content }));
   const result = await save({});
   assert.deepEqual(result.content, content);
@@ -188,6 +188,14 @@ test("an app takes the most bytes of files that one of its functions declares, b
   await limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(900_000) });
   await assert.rejects(limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(1_000_000) }), /1000000/);
   await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
+});
+
+test("a function is given a file's name without its folders and drives", async t => {
+  const client = await serving(t);
+  for (const [name, given] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]]) {
+    const { content } = await client.callTool({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
+    assert.partialDeepStrictEqual(content, [{ text: `${given} (text/plain, 0 bytes)` }]);
+  }
 });
 
 test("a call whose files are not what the function takes does nothing", async t => {
