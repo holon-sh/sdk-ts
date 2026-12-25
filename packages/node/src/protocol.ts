@@ -1,5 +1,9 @@
 import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, OAuthClientProvider, RequestOptions, Tool as ListedTool } from "@modelcontextprotocol/client";
-import type { Download } from "./ext/files.js";
+import type { File } from "./ext/files.js";
+
+export type Constraint<K extends string, V extends string | number = "true"> = {
+  readonly "~holon.constraints"?: { readonly [P in K]?: { readonly [L in `${V}`]?: true } };
+};
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
@@ -15,8 +19,8 @@ export type CallMetadata = Omit<CallToolRequest["params"], "name" | "arguments">
 type Fields<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] };
 type Completed = Omit<Fields<CallToolResult>, "structuredContent" | "isError"> & {
   resultType: "complete";
-  /** Files the tool returned, from a server with the files extension. Their targets are removed from _meta, and a file whose fields do not have their types is left out. */
-  downloads?: Download[];
+  /** The files among the content the tool returned: its embedded blob resources. */
+  downloads?: File[];
 };
 /** Successful tool result with contract-typed structured content. */
 export type CompleteResult<Output> = Completed & { isError?: false; structuredContent: Output };
@@ -110,7 +114,7 @@ export type ToolCall = { readonly app: string; readonly name: string; readonly a
 type Input<P, Q = P> = {} extends P ? [input?: Q] : [input: Q];
 
 type FileInput = { id: string; mimeType: string; size: number };
-type WithFiles<T> = T extends FileInput ? T | Blob : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
+type WithFiles<T> = T extends FileInput ? T | File : T extends (infer E)[] ? E[] extends T ? WithFiles<E>[] : MembersWithFiles<T> : T extends object ? MembersWithFiles<T> : T;
 type MembersWithFiles<T> = { [K in keyof T]: WithFiles<T[K]> };
 
 /** One server's contract as types. Every client type takes this and nothing else. */
@@ -147,7 +151,7 @@ export interface Preparable<I> {
   /** Builds the call as data, to hand to another app that makes it later. */
   readonly prepare: (...input: Input<I>) => ToolCall;
 }
-/** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A Blob at a file argument (x-mcp-file) is sent with the files extension. */
+/** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I, WithFiles<I>>, options?: Options]) => Promise<O>) & Preparable<I>;
 
 interface ToolMethods<S extends Server> {
@@ -198,7 +202,7 @@ type Literal<K> = string extends K ? never : K;
 type Result<S extends Server, K> = K extends keyof Returned<S["outputs"], S["returns"]> ? Returned<S["outputs"], S["returns"]>[K] : CompleteResult<unknown>;
 type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
 
-/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises, and a failure before a call completes says whether the tool did not run or the outcome is unknown. */
+/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises. */
 export type AppClient<S extends Server> = Tools<S> & Protocol<S>;
 /** This app's own functions, as calls to hand to another app. `tools.prepare` builds the call to one by name. */
 export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Preparable<S["inputs"][K]> } & { readonly tools: Pick<ToolMethods<S>, "prepare"> };

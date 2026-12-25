@@ -1,13 +1,15 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createServer, type IncomingHttpHeaders } from "node:http";
-import { acceptedContent, createMcpHandler, fromJsonSchema, inputRequired, McpServer, type CallToolResult, type InputRequiredResult, type JSONObject } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
-import { z } from "zod";
-import { bindApps, createApps, type AppClient, type CompleteResult, type EndpointBinding, type ToolCallOptions } from "holon-sh/runtime";
-import { EXTENSION } from "holon-sh/ext/files";
-import { atEnd, environment, listen, readBody, scripted } from "./helpers.ts";
+import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
+import { App, type MaxItems } from "holon-sh/app";
+import type { Accept, File, MaxSize } from "holon-sh/ext/files";
+import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
+import { testApp } from "holon-sh/testing";
+import { press } from "./fixtures/press.ts";
+import { atEnd, connectClient, environment, scripted, serve, start } from "./helpers.ts";
+
+const EXTENSION = "io.modelcontextprotocol/files";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
 const schema = {
   type: "object",
@@ -15,57 +17,30 @@ const schema = {
     file: { $ref: "#/$defs/file" },
     more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
     bag: { type: "object", properties: { named: { type: "string" } }, additionalProperties: { $ref: "#/$defs/file" } },
-    checked: { ...fileInput, "x-mcp-file": { maxSize: 5 }, required: [...fileInput.required, "digest"] },
+    checked: { anyOf: [fileInput, { ...fileInput, required: [...fileInput.required, "digest"] }] },
     bucket: { type: "string", "x-mcp-header": "Bucket" },
   },
   $defs: { file: fileInput },
 };
 
-interface FileArgument { id: string }
-interface Call { args: { file: FileArgument; more: FileArgument[] }; requestState?: string; inputResponses?: Record<string, unknown> }
-interface Stored { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }
-type Reply = CallToolResult | InputRequiredResult;
-
-async function files(t: TestContext, { settings, tool, storage = () => [200] }: { settings: JSONObject; tool: (call: Call) => Reply; storage?: (entry: Stored) => [number, string?] }) {
-  const calls: Call[] = [];
-  const stored: Stored[] = [];
-  const callHeaders: IncomingHttpHeaders[] = [];
-  const handler = createMcpHandler(() => {
+async function files(t: TestContext, settings: Record<string, number>, answer: (args: object) => CallToolResult, inputSchema: object = schema) {
+  const calls: object[] = [];
+  const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "files", version: "1" }, { capabilities: { extensions: { [EXTENSION]: settings } } });
-    server.registerTool("save", { inputSchema: fromJsonSchema(schema) }, async (args, ctx) => {
-      const call = { args: args as Call["args"], requestState: ctx.mcpReq.requestState() as string | undefined, inputResponses: ctx.mcpReq.inputResponses };
-      calls.push(call);
-      return tool(call);
+    server.registerTool("save", { inputSchema: fromJsonSchema<object>(schema) }, args => {
+      calls.push(args);
+      return answer(args);
     });
     return server;
-  }, { legacy: "reject" });
-  const dispatch = toNodeHandler(handler);
-  const http = createServer(async (req, res) => {
-    const body = await readBody(req);
-    if (req.url !== "/mcp") {
-      const entry = { method: req.method, url: req.url, headers: req.headers, body: body.toString() };
-      stored.push(entry);
-      const [status, reply] = storage(entry);
-      return void res.writeHead(status).end(reply);
-    }
-    const message = body.length ? JSON.parse(body.toString()) : undefined;
-    if (req.headers["mcp-method"] === "tools/call") callHeaders.push(req.headers);
-    if (message?.params?.requestState === "lost") return void res.destroy();
-    void dispatch(req, res, message).catch(() => res.destroy());
   });
-  const endpoint = await listen(t, http, () => handler.close());
-  const origin = endpoint.slice(0, -"/mcp".length);
-  const app = (binding?: Partial<EndpointBinding>) => {
-    const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint, fileOrigins: [origin], authProvider: { token: async () => "secret" }, ...binding } }, { signal: atEnd(t) });
-    return { save: async (input: Record<string, unknown>, options?: ToolCallOptions) => await client.save(input, options) as CompleteResult<unknown> };
-  };
-  return { origin, calls, stored, callHeaders, app };
+  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint } }, { signal: atEnd(t) });
+  return { calls, save: async (input: Record<string, unknown>) => await client.save(input) as CompleteResult<unknown> };
 }
 
-const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
+const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const textOf = (result: CompleteResult<unknown>) => (result.content[0] as { text: string }).text;
-const uploadRequired = (uploads: object[], requestState = "state") => ({ resultType: "upload_required", content: [], uploads, requestState }) as unknown as Reply;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
+const read = (file: File | undefined) => new Response(file?.stream()).text();
 
 type FileInput = { id: string; name?: string; mimeType: string; size: number };
 type Json = null | string | Json[] | { [key: string]: Json };
@@ -90,155 +65,157 @@ void (({ save, open, tools, tasks }: AppClient<{ inputs: { save: { file?: FileIn
 });
 
 test("small files travel inline with their digest when the schema requires it, and files the server cannot take never leave", { timeout: 10000 }, async t => {
-  const server = await files(t, { settings: { maxInlineBytes: 8 }, tool: ({ args }) => text(args) });
-  const app = server.app();
-  const result = await app.save({ checked: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["ok"]), constructor: new Blob(["c"]) } });
+  const { calls, save } = await files(t, { maxInlineBytes: 8 }, text);
+  const result = await save({ checked: new globalThis.File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["ok"]), constructor: new Blob(["c"]) } });
   const { checked, more, bag } = JSON.parse(textOf(result));
   assert.deepEqual({ ...checked, id: typeof checked.id }, { id: "string", name: "a.txt", mimeType: "text/plain", size: 5, digest: { algorithm: "sha-256", value: sha256("hello") }, data: Buffer.from("hello").toString("base64") });
   assert.deepEqual({ ...more[1], id: typeof more[1].id }, { id: "string", mimeType: "application/octet-stream", size: 0 });
   assert.equal(bag.extra.data, Buffer.from("ok").toString("base64"));
   assert.equal(bag.constructor.data, Buffer.from("c").toString("base64"));
-  for (const input of [{ file: new Blob(["123456789"]) }, { checked: new Blob(["sixth!"]) }, { other: new Blob(["x"]) }]) await assert.rejects(app.save(input));
-  assert.equal(server.calls.length, 1);
+  for (const input of [{ file: new Blob(["123456789"]) }, { other: new Blob(["x"]) }]) await assert.rejects(save(input));
+  assert.equal(calls.length, 1);
 });
 
 test("a file argument is found behind a chain of schema references too long to follow by recursion", { timeout: 10000 }, async t => {
-  const { origin, calls } = await files(t, { settings: { maxInlineBytes: 8 }, tool: () => text("saved") });
   const length = 20000;
   const $defs = Object.fromEntries(Array.from({ length }, (_, index) => [index, index + 1 < length ? { $ref: `#/$defs/${index + 1}` } : fileInput]));
   const inputSchema = { type: "object", properties: { file: { $ref: "#/$defs/0" } }, $defs };
-  const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema }] } }, { files: { endpoint: `${origin}/mcp` } }, { signal: atEnd(t) });
-  await client.save({ file: new Blob(["hello"]) });
-  assert.partialDeepStrictEqual(calls, [{ args: { file: { size: 5, data: Buffer.from("hello").toString("base64") } } }]);
+  const { calls, save } = await files(t, { maxInlineBytes: 8 }, () => text("saved"), inputSchema);
+  await save({ file: new Blob(["hello"]) });
+  assert.partialDeepStrictEqual(calls, [{ file: { size: 5, data: Buffer.from("hello").toString("base64") } }]);
 });
 
-test("out-of-band files go to a url target without credentials and a path target with the MCP credential, then the call is retried", { timeout: 10000 }, async t => {
-  const server = await files(t, {
-    settings: { upload: {} },
-    tool: ({ args, requestState }) => requestState === "state"
-      ? text("saved")
-      : uploadRequired([
-        { fileId: args.file.id, url: `${server.origin}/storage/a?sig=x`, headers: { "Content-Type": "text/plain" }, credentials: "omit" },
-        { fileId: args.more[0].id, path: "/uploads/b", credentials: "include", _meta: { ignored: true } },
-      ]),
-  });
-  const result = await server.app().save({ bucket: "docs", file: new File(["alpha"], "a.txt", { type: "text/plain" }), more: [new Blob(["beta!"], { type: "application/x-beta" })] });
-  assert.equal(textOf(result), "saved");
-  const transfers = server.stored.map(({ method, url, headers, body }) => [method, url, body, headers["content-type"], headers.authorization]).sort();
-  assert.deepEqual(transfers, [["PUT", "/mcp/uploads/b", "beta!", undefined, "Bearer secret"], ["PUT", "/storage/a?sig=x", "alpha", "text/plain", undefined]]);
-  assert.equal(server.calls.length, 2);
-  assert.deepEqual(server.calls[1].args, server.calls[0].args);
-  assert.deepEqual(server.callHeaders.map(headers => headers["mcp-param-bucket"]), ["docs", "docs"]);
+test("the files a result embeds are its downloads, by the base name in their URI", { timeout: 10000 }, async t => {
+  const embedded = (uri: string, blob: string) => ({ type: "resource" as const, resource: { uri, mimeType: "text/csv", blob } });
+  const content = [embedded("file:///a%2Fq3%20orders.csv", btoa("a,b\n1,2")), embedded("file:///%", ""), { type: "text" as const, text: "Exported." }];
+  const { save } = await files(t, {}, () => ({ content }));
+  const result = await save({});
+  assert.deepEqual(result.content, content);
+  assert.deepEqual(result.downloads?.map(({ name, type, size }) => [name, type, size]), [["q3 orders.csv", "text/csv", 7], [undefined, "text/csv", 0]]);
+  assert.equal(await read(result.downloads?.[0]), "a,b\n1,2");
 });
 
-test("a form target gets the fields in order and the file last with an escaped base name", { timeout: 10000 }, async t => {
-  const form = { fields: [{ name: "key", value: "staging/1" }, { name: "policy", value: "p" }], fileField: "file" };
-  const server = await files(t, {
-    settings: { upload: {} },
-    tool: ({ args, requestState }) => requestState ? text("saved") : uploadRequired([{ fileId: args.file.id, url: `${server.origin}/form`, method: "POST", form, credentials: "omit" }]),
-  });
-  await server.app().save({ file: new File(["form body"], 'C:\\dir\\q"uote\r\n.txt', { type: "text/plain;charset=utf-8" }) });
-  const [{ method, headers, body }] = server.stored;
-  const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(headers["content-type"] ?? "")?.[1];
-  assert.ok(boundary);
-  assert.equal(method, "POST");
-  const part = (disposition: string, value: string) => `--${boundary}\r\nContent-Disposition: form-data; ${disposition}\r\n\r\n${value}\r\n`;
-  assert.equal(body, part('name="key"', "staging/1") + part('name="policy"', "p") + part('name="file"; filename="q%22uote%0D%0A.txt"\r\nContent-Type: text/plain;charset=utf-8', "form body") + `--${boundary}--\r\n`);
+const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
+type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
+interface Page { scan: Photo }
+let ran = 0;
+
+/** Add photos to an album. */
+const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo | string)[] & MaxItems<3>; pages?: Page[] & MaxItems<1>; note?: File & MaxSize<4> | null }): Promise<{ added: string[] }> => {
+  ran += 1;
+  const all = [...photos, ...pages.map(({ scan }) => scan), ...(note ? [note] : [])];
+  return { added: await Promise.all(all.map(async photo => typeof photo === "string" ? photo : `${photo.name} ${photo.type} ${photo.size} ${await read(photo)}`)) };
+}, {
+  confirm: ({ photos: [first], note }) => {
+    if (note) note.stream();
+    return typeof first === "object" ? `Add ${first.name}, ${first.type}, ${first.size} bytes?` : null;
+  },
 });
 
-test("a rejected target or an unreachable address leaves the tool not run and nothing transferred", { timeout: 10000 }, async t => {
-  let target: object = {};
-  const server = await files(t, { settings: { upload: {} }, tool: ({ args }) => uploadRequired([{ fileId: args.file.id, credentials: "omit", ...target }]) });
-  const allowlisted = server.app();
-  const open = server.app({ fileOrigins: undefined });
-  const cases: Array<[typeof open, object, RegExp]> = [
-    [allowlisted, { url: "https://storage.example/u" }, /rejected \(url is not on fileOrigins\)/],
-    [allowlisted, { path: "/u", headers: { Authorization: "Bearer stolen" } }, /rejected \(header Authorization is not allowed\)/],
-    [allowlisted, { path: "/u/../mcp" }, /rejected \(path is not a valid path\)/],
-    [open, { url: `${server.origin}/u` }, /rejected \(url is not https\)/],
-    [open, { url: "https://localhost:4433/u" }, /failed \(the host has no globally reachable address\)/],
-    [open, { url: "https://[::ffff:127.0.0.1]:4433/u" }, /failed \(the address is not globally reachable\)/],
-  ];
-  for (const [app, value, message] of cases) {
-    target = value;
-    await assert.rejects(app.save({ file: new Blob(["x"]) }), (error: Error) => message.test(error.message) && /; the tool did not run\.$/.test(error.message) && !error.message.includes("stolen"));
+/** Copy a file. */
+const copy = album.fn.read(({ file }: { file: File & MaxSize<4000000>; more?: (File & MaxSize<1000000>)[] & MaxItems<2>; padding?: string }): File => file);
+
+/** Export a page. */
+const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([new Uint8Array(bytes)]));
+
+/** Say how many calls ran. */
+const count = album.fn.read((): { ran: number } => ({ ran }));
+
+const archive = new App({ name: "com.example/archive", version: "0.1.0", description: "An archive", handler: { maxRequestBodySize: 1_000_000 } });
+
+/** Keep a file. */
+const keep = archive.fn.write((input: { page: { is: "thumbnail"; scan: File & MaxSize<1> } | { is: "original"; scan: File & MaxSize<4> }; padding?: string }): void => {});
+
+async function serving(t: TestContext, app = album) {
+  const client = await testApp(app);
+  t.after(() => client.close());
+  return client;
+}
+
+test("an app takes files from the first function declared to, and keeps the subscribers it had", { timeout: 10000 }, async t => {
+  const url = `${await start(t, { default: press })}/mcp`;
+  const print = { name: "print", arguments: { padding: "a".repeat(4_194_304) } };
+  const before = await connectClient(t, url);
+  assert.equal(before.getServerCapabilities()?.extensions, undefined);
+  await assert.rejects(before.callTool(print), /must not exceed 4194304 bytes/);
+  const { closed } = await before.listen({ toolsListChanged: true });
+  await import("./fixtures/scan.ts");
+  const after = await connectClient(t, url);
+  assert.deepEqual(after.getServerCapabilities()?.extensions, { [EXTENSION]: { maxInlineBytes: 1 } });
+  const changed = new Promise<void>(resolve => after.setNotificationHandler("notifications/tools/list_changed", () => resolve()));
+  await after.listen({ toolsListChanged: true });
+  press.notify.toolsChanged();
+  await changed;
+  await press.close();
+  assert.equal(await closed, "graceful");
+});
+
+const jpeg = (name: string, body: string) => new globalThis.File([body], name, { type: "image/jpeg" });
+
+test("a function takes files at any depth of its input, and its confirm sees only what they are", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const client = await serving(t);
+  const asked = { confirm: "Add a.jpg, image/jpeg, 5 bytes?" };
+  const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new globalThis.File([], "c.HEIC")], pages: [{ scan: new globalThis.File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
+  assert.deepEqual(added, ["a.jpg image/jpeg 5 alpha", "b", "c.HEIC application/octet-stream 0 ", "d.pdf application/pdf;version=2 5 delta"]);
+  await assert.rejects(client.call(add, { photos: ["b"], note: jpeg("n.jpg", "note") }), /add failed/);
+  assert.match(String(logged.mock.calls[0]?.arguments[0]), /confirm cannot read a file/);
+});
+
+test("a returned file is embedded in the result, whatever its size", async t => {
+  const client = await serving(t);
+  const copied = await client.tools.call({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
+  assert.deepEqual(copied.content, [
+    { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
+    { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
+  ]);
+  const { type, size, stream } = await client.call(print, { bytes: 9_000_000 });
+  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
+});
+
+test("an app takes the most bytes of files that one of its functions declares, beside the other arguments, and no more", async t => {
+  const connected = await connectClient(t, `${await start(t, { default: album })}/mcp`);
+  assert.deepEqual(connected.getServerCapabilities()?.extensions?.[EXTENSION], { maxInlineBytes: 6_000_000 });
+  const file = (id: string, size: number) => ({ id, mimeType: "text/plain", size, data: Buffer.alloc(size, "a").toString("base64") });
+  const most = { file: file("a", 4_000_000), more: [file("b", 1_000_000), file("c", 1_000_000)] };
+  const taken = await connected.callTool({ name: "copy", arguments: { ...most, padding: "a".repeat(4_000_000) } });
+  assert.deepEqual((taken.content as object[])[0], { type: "text", text: "file (text/plain, 4000000 bytes)" });
+  for (const over of [{ file: file("a", 4_000_001) }, { more: [most.more[0], file("c", 1_000_001)] }, { more: [...most.more, file("d", 1)] }]) {
+    assert.equal((await connected.callTool({ name: "copy", arguments: { ...most, ...over } })).isError, true);
   }
-  assert.equal(server.calls.length, cases.length);
-  assert.deepEqual(server.stored, []);
+  const limited = await serving(t, archive);
+  const scan = new Blob(["scan"]);
+  await limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(900_000) });
+  await assert.rejects(limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(1_000_000) }), /1000000/);
+  await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
 });
 
-test("a failed PUT is tried again and a failed POST is not, and the call is not retried", { timeout: 10000 }, async t => {
-  let target: object = {};
-  const server = await files(t, { settings: { upload: {} }, storage: () => [503], tool: ({ args }) => uploadRequired([{ fileId: args.file.id, url: `${server.origin}/u`, credentials: "omit", ...target }]) });
-  const app = server.app();
-  for (const value of [{}, { method: "POST" }]) {
-    target = value;
-    await assert.rejects(app.save({ file: new Blob(["x"]) }), /the tool did not run\.$/);
+test("a call whose files are not what the function takes does nothing", async t => {
+  const client = await serving(t);
+  const { ran: before } = await client.call(count);
+  const photo = { id: "a", name: "a.jpg", mimeType: "image/jpeg", size: 5, data: btoa("alpha") };
+  for (const [photos, why] of [
+    [[photo, photo], 'two files have the id "a"'],
+    [[{ ...photo, size: 17 }], '"a.jpg" is 17 bytes, over the limit of 16'],
+    [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf or image/*'],
+    [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline'],
+    [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
+    [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
+  ] as const) {
+    const refused = await client.tools.call({ name: "add", arguments: { photos } });
+    assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: `add did nothing: ${why}.` }]]);
   }
-  const [puts, posts] = ["PUT", "POST"].map(method => server.stored.filter(entry => entry.method === method).length);
-  assert.ok(puts > 1 && posts === 1, JSON.stringify({ puts, posts }));
-  assert.equal(server.calls.length, 2);
+  for (const wrong of [{ data: null }, { id: "" }, { size: -1 }]) assert.equal((await client.tools.call({ name: "add", arguments: { photos: [{ ...photo, ...wrong }] } })).isError, true);
+  assert.equal((await client.call(count)).ran, before);
 });
 
-test("a second upload request fails the call without a transfer, and a retry without a response has an unknown outcome", { timeout: 10000 }, async t => {
-  let state = "again";
-  const server = await files(t, { settings: { upload: {} }, tool: ({ args }) => uploadRequired([{ fileId: args.file.id, url: `${server.origin}/u`, credentials: "omit" }], state) });
-  const app = server.app();
-  await assert.rejects(app.save({ file: new Blob(["x"]) }), /the tool did not run\.$/);
-  assert.deepEqual([server.stored.length, server.calls.length], [1, 2]);
-  state = "lost";
-  await assert.rejects(app.save({ file: new Blob(["x"]) }), /the outcome is unknown; the tool may have run/);
-  assert.deepEqual([server.stored.length, server.calls.length], [2, 3]);
-});
-
-test("questions before and after an upload are answered, and the retry that answers the upload does not repeat them", { timeout: 10000 }, async t => {
-  const answer = z.object({ value: z.string() });
-  const ask = (key: string, requestState: string) => inputRequired({ inputRequests: { [key]: inputRequired.elicit({ message: key, requestedSchema: answer }) }, requestState });
-  const server = await files(t, {
-    settings: { upload: {} },
-    tool: ({ args, requestState, inputResponses }) => {
-      if (!requestState) return ask("folder", "asked");
-      if (requestState === "asked") return uploadRequired([{ fileId: args.file.id, url: `${server.origin}/u`, credentials: "omit" }], `uploading:${acceptedContent(inputResponses, "folder", answer)?.value}`);
-      if (requestState.startsWith("uploading:")) return ask("confirm", `confirm:${requestState.slice(10)}`);
-      return text(`saved to ${requestState.slice(8)} after ${acceptedContent(inputResponses, "confirm", answer)?.value}`);
-    },
-  });
-  const asked: string[] = [];
-  const result = await server.app().save({ file: new Blob(["x"]) }, { elicit: ({ message }) => { asked.push(message); return { action: "accept", content: { value: message === "folder" ? "inbox" : "yes" } }; } });
-  assert.equal(textOf(result), "saved to inbox after yes");
-  assert.deepEqual(asked, ["folder", "confirm"]);
-  assert.equal(server.stored.length, 1);
-  assert.deepEqual(server.calls.map(({ inputResponses }) => Object.keys(inputResponses ?? {})), [[], ["folder"], [], ["confirm"]]);
-});
-
-test("downloads are fetched through handles that check their target, size and digest, their targets leave the result, and a file whose fields do not have their types is left out", { timeout: 10000 }, async t => {
-  const target = (name: string, size: number, digest?: string) => ({ name, mimeType: "text/csv", size, ...(digest && { digest: { algorithm: "sha-256", value: digest } }), url: `${server.origin}/d/${name}?sig=x`, credentials: "omit" });
-  const server = await files(t, {
-    settings: {},
-    storage: () => [200, "a,b\n1,2"],
-    tool: () => ({ ...text("Exported."), _meta: { [EXTENSION]: { downloads: [
-      target("good.csv", 7, sha256("a,b\n1,2")), target("long.csv", 6), target("forged.csv", 7, sha256("other")),
-      { ...target("elsewhere.csv", 7), url: "https://storage.example/d" },
-      { ...target("beside.csv", 7), url: undefined, path: "/beside.csv" },
-      { ...target("sizeless.csv", 7), size: "7" },
-      { ...target("undigested.csv", 7), digest: { algorithm: "md5", value: "x" } },
-    ] }, kept: true } }),
-  });
-  const result = await server.app().save({});
-  assert.deepEqual([EXTENSION in (result._meta ?? {}), result._meta?.kept], [false, true]);
-  const [good, long, forged, elsewhere] = result.downloads ?? [];
-  assert.deepEqual(result.downloads?.map(({ name, size }) => [name, size]), [["good.csv", 7], ["long.csv", 6], ["forged.csv", 7], ["elsewhere.csv", 7], ["beside.csv", 7]]);
-  const blob = await good.blob();
-  assert.deepEqual([await blob.text(), blob.type], ["a,b\n1,2", "text/csv"]);
-  await assert.rejects(long.blob());
-  await assert.rejects(forged.blob());
-  await assert.rejects(elsewhere.blob(), /"elsewhere\.csv" was refused: its target was rejected \(url is not on fileOrigins\)/);
-
-  // An environment-bound client fetches files with undici's own fetch, not the global one.
-  environment(t, { FILES_MCP_URL: `${server.origin}/mcp` });
-  const { files: bound } = createApps({ name: "script", version: "1" }, { files: null });
-  const { downloads } = await bound.tools.call({ name: "save", arguments: {} }) as CompleteResult<unknown>;
-  assert.equal(await (await downloads!.at(-1)!.blob()).text(), "a,b\n1,2");
+test("a caller that does not declare the files extension is not offered the functions that take files", async t => {
+  const client = await serving(t);
+  const tools = await client.tools.list();
+  assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "print", "count"]);
+  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "file", "object"]);
+  const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
+  assert.deepEqual((await undeclared.listTools()).tools.map(({ name }) => name), ["print", "count"]);
 });
 
 test("a server that asks for consent at discovery gets a file's bytes only after consent, and never with state bound to the call without them", { timeout: 10000 }, async t => {

@@ -84,7 +84,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return result.structuredContent ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
+    return result.structuredContent ?? result.downloads?.[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
   };
   const close = async () => {
     ended.abort();
