@@ -189,6 +189,17 @@ test("an app takes the most bytes of files that one of its functions declares, b
   await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
 });
 
+test("a function is given a file's base name, whatever its caller sends", async t => {
+  const client = await serving(t);
+  const named = async (name: string) => {
+    const { content } = await client.callTool({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
+    return (content as { text?: string }[])[0]?.text;
+  };
+  for (const [sent, name] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["/etc/q3.csv", "q3.csv"], ["a/..", "file"], ["..", "file"], ["/", "file"]] as const) {
+    assert.equal(await named(sent), `${name} (text/plain, 0 bytes)`);
+  }
+});
+
 test("a call whose files are not what the function takes does nothing", async t => {
   const client = await serving(t);
   const { ran: before } = await client.call(count);

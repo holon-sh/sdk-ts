@@ -2,7 +2,7 @@
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import { ProtocolError, type CallToolResult, type ClientExtension } from "@modelcontextprotocol/client";
 import { base64, sha256 } from "#platform";
-import { EXTENSION, fileOf, type FileInput } from "./files.shared.js";
+import { baseName, EXTENSION, fileOf, type FileInput } from "./files.shared.js";
 import type { File } from "./files.js";
 import type { Connection } from "../link.js";
 import type { CallOptions } from "../protocol.js";
@@ -105,11 +105,6 @@ function replace(value: unknown, schemas: unknown[], root: unknown, path: string
   }));
 }
 
-function baseName(name: unknown): string | undefined {
-  const base = typeof name === "string" ? name.split(/[/\\]/).pop() : "";
-  return base && base !== "." && base !== ".." ? base : undefined;
-}
-
 type DeferredFiles = () => Promise<DeferredFiles | undefined>;
 
 export async function prepare(args: Json | undefined, { label, connection, schema, options }: { label: string; connection: Connection | undefined; schema: (connection: Connection) => Promise<unknown>; options?: CallOptions }): Promise<{ arguments: Json | undefined; finish?: DeferredFiles }> {
@@ -137,7 +132,7 @@ export async function prepare(args: Json | undefined, { label, connection, schem
 }
 
 function nameIn(uri: string): string | undefined {
-  try { return baseName(decodeURIComponent(new URL(uri).pathname.split("/").pop()!)); } catch { return undefined; }
+  try { return decodeURIComponent(new URL(uri).pathname); } catch { return undefined; }
 }
 
 function embedded(part: CallToolResult["content"][number]): File[] {
