@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createMcpHandler } from "@modelcontextprotocol/server";
+import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
@@ -318,10 +320,27 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
     assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
   }
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-  const older = await wiping.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: accepted }) }));
-  assert.match(await older.text(), /"wipe asks its caller to confirm first, which this client cannot do\."/);
-  assert.deepEqual(state.wiped, []);
+  const host = async (mode: "auto" | "legacy", capabilities: ClientCapabilities, extra: object = {}) => {
+    const [near, far] = InMemoryTransport.createLinkedPair();
+    serveStdio(wiping.createServer, { transport: far });
+    const client = new Client({ name: "host", version: "1.0.0" }, { capabilities, versionNegotiation: { mode } });
+    if (capabilities.elicitation) client.setRequestHandler("elicitation/create", () => ({ action: "accept", content: {} }));
+    await client.connect(near);
+    return client.callTool({ ...call, ...extra }, { allowInputRequired: true });
+  };
+  const asked = await host("auto", { elicitation: {} }) as { requestState?: string };
+  const answered = { requestState: asked.requestState, inputResponses: accepted.inputResponses };
+  const refused = (text: string) => ({ isError: true, content: [{ text }] });
+  const cannot = refused("wipe asks its caller to confirm first, which this client cannot do.");
+  for (const [what, mode, capabilities, extra, expected] of [
+    ["an accept from a client that cannot be asked", "auto", {}, answered, { structuredContent: { wiped: "users" } }],
+    ["content nobody asked for, from a client that cannot be asked", "auto", {}, { ...answered, inputResponses: { confirm: { action: "accept", content: { sure: true } } } }, refused("wipe was not confirmed, so it did nothing.")],
+    ["no elicitation", "auto", {}, {}, cannot],
+    ["elicitation by url only", "auto", { elicitation: { url: {} } }, {}, cannot],
+    ["an older client whose call claims what its handshake did not", "legacy", {}, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: { elicitation: {} } } }, cannot],
+    ["an older client whose call denies what its handshake declared", "legacy", { elicitation: {} }, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: {} } }, { structuredContent: { wiped: "users" } }],
+  ] as const) assert.partialDeepStrictEqual(await host(mode, capabilities, extra), expected, what);
+  assert.deepEqual(state.wiped.splice(0), ["users by undefined", "users by undefined"]);
   assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
   assert.deepEqual(state.wiped, ["users by ada"]);
 });
