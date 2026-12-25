@@ -1,7 +1,7 @@
 // Server side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
-import type { CallToolResult, ClientCapabilities, ListToolsResult, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
+import type { CallToolResult, ClientCapabilities, JsonSchemaType, ListToolsResult, ServerContext, ServerExtension, Tool } from "@modelcontextprotocol/server";
 import { EXTENSION, fileOf, type FileInput, type FileRules } from "./files.shared.js";
 import type { File } from "./files.js";
 
@@ -11,13 +11,33 @@ function declares({ mcpReq }: ServerContext): boolean {
   return settings !== undefined && settings.revision == null;
 }
 
+function withoutFiles(tool: Tool): Tool[] {
+  const { $defs = {}, ...root } = tool.inputSchema as JsonSchemaType;
+  const named = ({ $ref = "" }: JsonSchemaType) => $defs[$ref.slice("#/$defs/".length)] as JsonSchemaType | undefined;
+
+  function takesFile(schema: JsonSchemaType | boolean | undefined, seen = new Set<JsonSchemaType>()): boolean {
+    if (typeof schema !== "object" || seen.has(schema)) return false;
+    seen.add(schema);
+    const { anyOf = [], items, properties = {} } = schema;
+    return "x-mcp-file" in schema || [named(schema), ...anyOf, items, ...Object.values(properties)].some(part => takesFile(part, seen));
+  }
+
+  const fileless = (schemas: NonNullable<JsonSchemaType["properties"]> = {}) => Object.fromEntries(Object.entries(schemas).filter(([, schema]) => !takesFile(schema)));
+  const defs = fileless($defs);
+  const shapes = ((root.anyOf ?? [root]) as JsonSchemaType[]).map(shape => named(shape) ?? shape)
+    .filter(({ properties, required = [] }) => !required.some(name => takesFile(properties?.[name])))
+    .map(shape => ({ ...shape, properties: fileless(shape.properties) }));
+  const inputSchema = { ...(root.anyOf ? { ...root, anyOf: shapes } : shapes[0]), ...(Object.keys(defs).length && { $defs: defs }) } as Tool["inputSchema"];
+  return shapes.length ? [{ ...tool, inputSchema }] : [];
+}
+
 export const filesExtension = (taking: ReadonlyMap<string, number>): ServerExtension => ({
   id: EXTENSION,
   setup(ctx) {
     ctx.capability({ maxInlineBytes: Math.max(...taking.values()) });
     ctx.use("tools/list", async (request, raw, next) => {
       const listed = await next(request, raw) as ListToolsResult;
-      return declares(raw) ? listed : { ...listed, tools: listed.tools.filter(({ name }) => !taking.has(name)) };
+      return declares(raw) ? listed : { ...listed, tools: listed.tools.flatMap(tool => taking.has(tool.name) ? withoutFiles(tool) : tool) };
     });
   },
 });
