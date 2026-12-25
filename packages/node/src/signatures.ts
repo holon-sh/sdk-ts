@@ -39,30 +39,29 @@ const DEEPEST = 64;
 
 const validator = new CfWorkerJsonSchemaValidator();
 
-const bound = (keyword: string, values: string[]): number[] =>
-  values.map(raw => {
-    const value = Number(raw);
-    if (!Number.isFinite(value)) throw new Error(`${keyword} must be a finite number, not ${raw}`);
-    return value || 0;
-  });
-
-const count = (keyword: string, values: string[]): number[] =>
-  values.map(raw => {
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${keyword} must be a non-negative integer, not ${raw}`);
-    return value || 0;
-  });
+const limit = (keyword: string, on: string, pick: (...values: number[]) => number, nonNegativeInt = false) => ({
+  on,
+  schema: (values: string[]): JsonSchemaType => ({
+    [keyword]: pick(...values.map(raw => {
+      const value = Number(raw);
+      if (nonNegativeInt ? !Number.isSafeInteger(value) || value < 0 : !Number.isFinite(value)) {
+        throw new Error(`${keyword} must be a ${nonNegativeInt ? "non-negative integer" : "finite number"}, not ${raw}`);
+      }
+      return value || 0;
+    })),
+  }),
+});
 
 const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType }> = {
   integer: { on: "number", schema: () => ({ type: "integer" }) },
-  minimum: { on: "number", schema: values => ({ minimum: Math.max(...bound("minimum", values)) }) },
-  maximum: { on: "number", schema: values => ({ maximum: Math.min(...bound("maximum", values)) }) },
-  exclusiveMinimum: { on: "number", schema: values => ({ exclusiveMinimum: Math.max(...bound("exclusiveMinimum", values)) }) },
-  exclusiveMaximum: { on: "number", schema: values => ({ exclusiveMaximum: Math.min(...bound("exclusiveMaximum", values)) }) },
-  minLength: { on: "string", schema: values => ({ minLength: Math.max(...count("minLength", values)) }) },
-  maxLength: { on: "string", schema: values => ({ maxLength: Math.min(...count("maxLength", values)) }) },
-  minItems: { on: "array", schema: values => ({ minItems: Math.max(...count("minItems", values)) }) },
-  maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...count("maxItems", values)) }) },
+  minimum: limit("minimum", "number", Math.max),
+  maximum: limit("maximum", "number", Math.min),
+  exclusiveMinimum: limit("exclusiveMinimum", "number", Math.max),
+  exclusiveMaximum: limit("exclusiveMaximum", "number", Math.min),
+  minLength: limit("minLength", "string", Math.max, true),
+  maxLength: limit("maxLength", "string", Math.min, true),
+  minItems: limit("minItems", "array", Math.max, true),
+  maxItems: limit("maxItems", "array", Math.min, true),
   format: {
     on: "string",
     schema: ([format, ...others]) => {
@@ -147,37 +146,20 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
         refuse(where, error instanceof Error ? error.message : String(error));
       }
     }
-    const lower =
-      schema.minimum !== undefined && (schema.exclusiveMinimum === undefined || schema.minimum > schema.exclusiveMinimum)
-        ? { value: schema.minimum, exclusive: false }
-        : schema.exclusiveMinimum !== undefined
-          ? { value: schema.exclusiveMinimum, exclusive: true }
-          : undefined;
-    const upper =
-      schema.maximum !== undefined && (schema.exclusiveMaximum === undefined || schema.maximum < schema.exclusiveMaximum)
-        ? { value: schema.maximum, exclusive: false }
-        : schema.exclusiveMaximum !== undefined
-          ? { value: schema.exclusiveMaximum, exclusive: true }
-          : undefined;
-    if (lower && upper) {
+    for (const [least = -Infinity, moreThan = -Infinity, most = Infinity, lessThan = Infinity, integer = false] of [
+      [schema.minimum, schema.exclusiveMinimum, schema.maximum, schema.exclusiveMaximum, schema.type === "integer"],
+      [schema.minLength, undefined, schema.maxLength],
+      [schema.minItems, undefined, schema.maxItems],
+    ] as const) {
+      const [low, lowEx] = moreThan >= least ? [moreThan, true] : [least, false];
+      const [high, highEx] = lessThan <= most ? [lessThan, true] : [most, false];
       const empty =
-        lower.value > upper.value ||
-        ((lower.exclusive || upper.exclusive) && lower.value === upper.value) ||
-        (schema.type === "integer" &&
-          (lower.exclusive ? Math.floor(lower.value) + 1 : Math.ceil(lower.value)) >
-            (upper.exclusive ? Math.ceil(upper.value) - 1 : Math.floor(upper.value)));
+        low > high ||
+        (low === high && (lowEx || highEx)) ||
+        (integer && (lowEx ? Math.floor(low) + 1 : Math.ceil(low)) > (highEx ? Math.ceil(high) - 1 : Math.floor(high)));
       if (empty) {
         valid = false;
-        refuse(where, `unsatisfiable bounds: ${lower.exclusive ? "more than" : "at least"} ${lower.value} and ${upper.exclusive ? "less than" : "at most"} ${upper.value}`);
-      }
-    }
-    for (const [least = -Infinity, most = Infinity] of [
-      [schema.minLength, schema.maxLength],
-      [schema.minItems, schema.maxItems],
-    ]) {
-      if (least > most) {
-        valid = false;
-        refuse(where, `unsatisfiable bounds: at least ${least} and at most ${most}`);
+        refuse(where, `unsatisfiable bounds: ${lowEx ? "more than" : "at least"} ${low} and ${highEx ? "less than" : "at most"} ${high}`);
       }
     }
     if (valid && "const" in base) {
