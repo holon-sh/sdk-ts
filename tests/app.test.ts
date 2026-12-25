@@ -8,7 +8,7 @@ import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
-import { getContext } from "holon-sh/context";
+import { getContext, requireCaller } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
 import { bindApps, type RuntimeClient } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -100,6 +100,9 @@ const crash = shop.fn.read((): { ok: boolean } => {
 /** Say what the caller's token is. */
 const token = shop.fn.read(({ mcp }: Context): string => `token: ${mcp.http?.authInfo?.token}`);
 
+/** Say which app is calling. */
+const callerApp = shop.fn.read(({ mcp }: Context): string => requireCaller(mcp.http).app);
+
 test("an app's functions are MCP tools that their types describe", async t => {
   const logged = t.mock.method(console, "error", () => {});
   for (const owner of ["ada", "eve"]) orders.set(`${owner}-1`, { ...lamp, id: `${owner}-1`, owner, passwordHash: "hash", ledger: 1n });
@@ -180,6 +183,9 @@ test("an app's functions are MCP tools that their types describe", async t => {
   assert.deepEqual(await ada.call(clearCache), { cleared: 7 });
 
   await assert.rejects(eve.call(remove, { id: "ada-1" }), { name: "ToolCallError", text: "You have no order ada-1.", data: { code: "not_found" } });
+  assert.equal(await ada.call(callerApp), "web");
+  await assert.rejects(eve.call(callerApp), { name: "ToolCallError", text: "Request has no Holon app caller." });
+  assert.equal(logged.mock.callCount(), 0);
   await assert.rejects(ada.call(remove, { id: "ada-1" }, { confirm: "Cancel everything?" }), /expected to ask "Cancel everything\?", and asked "Cancel the order for a desk lamp\?"/);
   await assert.rejects(ada.call(clearCache, {}, { confirm: "Sure?" }), /did not ask/);
   assert.deepEqual(await ada.call(remove, { id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), { removed: "ada-1" });

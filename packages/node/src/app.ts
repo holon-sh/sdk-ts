@@ -19,7 +19,7 @@ import type {
   ToolErrorResult,
 } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-import { getContext, type RequestContext } from "./context.js";
+import { getContext, ToolError, type RequestContext } from "./context.js";
 import { checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
@@ -92,15 +92,7 @@ export function ask(question: string, { typed }: { typed?: string } = {}): Quest
   return { [questionBrand]: true, question, typed };
 }
 
-/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
-export class ToolError extends Error {
-  override name: string = "ToolError";
-  readonly data?: Record<string, unknown>;
-  constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
-    super(message, { cause });
-    this.data = data;
-  }
-}
+export { ToolError };
 
 /** Rethrows a `ToolCallError` that has text as a `ToolError` with the same text and data, so that the caller reads what the other app said, and any other error as it is. */
 export function relay(error: unknown): never {

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { callerIdentifier, getContext, requireCaller } from "holon-sh/context";
+import { ToolError } from "holon-sh/app";
+import { callerIdentifier, getContext, requireCaller, ToolError as ContextToolError } from "holon-sh/context";
 
 const reservedApps = [
   "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
@@ -57,9 +58,11 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
   ] as const) {
     assert.throws(() => callerIdentifier(app, session), RangeError);
     assert.equal(getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }).caller, null);
-    assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), Error);
+    assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), err => err instanceof ToolError && err.message === "Request has no Holon app caller.");
   }
-  assert.throws(() => requireCaller({}), Error);
+  assert.equal(ContextToolError, ToolError);
+  assert.throws(() => requireCaller({}), err => err instanceof ToolError && err.message === "Request has no Holon app caller.");
+  assert.throws(() => requireCaller(undefined), err => err instanceof ToolError && err.message === "Request has no Holon app caller.");
 });
 
 test("getContext reads the first forwarded origin, or else the request origin", () => {
