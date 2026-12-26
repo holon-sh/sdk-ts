@@ -139,7 +139,7 @@ export interface EventOccurrence<Data = unknown> { eventId: string; name: string
 export interface SubscribeOptions {
   /** Ends the subscription. */
   signal?: AbortSignal;
-  /** Where to resume from: a subscription's last cursor, which for a function of an app is the last occurrence's `eventId`. Without one, the subscription starts from now. */
+  /** Where to resume from: a subscription's last cursor. Without one, the subscription starts from now. */
   cursor?: string | null;
   /** Do not replay events older than this many milliseconds. It has no effect on a function of an app, whose rows do not say how old they are. */
   maxAgeMs?: number;
