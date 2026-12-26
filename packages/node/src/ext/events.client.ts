@@ -1,5 +1,5 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
 import { ToolError } from "../protocol.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
@@ -25,8 +25,10 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
   const subscribe = async (
     event: string,
     args: Record<string, unknown> = {},
-    { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
+    options: SubscribeOptions = {},
+    failures = 1,
   ): Promise<Subscription> => {
+    const { signal, onGap, maxAgeMs, cursor, delivery } = options;
     signal?.throwIfAborted();
     const resolved = link.endpoint(true);
     const { scopeSignal, callSignal } = resolved;
@@ -35,17 +37,25 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const stopSignal = scopedSignal(signal, scopeSignal, callSignal, expired.signal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, { extensions: [ext] });
-    // The extension would connect again for ever once the caller's identity has expired.
-    connection.client.onerror = error => { if (error instanceof ToolError) expired.abort(error); };
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
       await untilAborted(connection.ready, stopSignal);
+      let failed: unknown;
+      connection.client.onerror = error => {
+        if (error.message.includes("is retried")) failed = error.cause;
+        // The extension would connect again for ever once the caller's identity has expired.
+        if (error instanceof ToolError) expired.abort(error);
+      };
       sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
+      // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
+      if (failed && sub.cursor === null) throw failed;
     } catch (error) {
       await connection.close();
       throwIfScopeEnded(scopeSignal, signal);
-      throw error;
+      if (stopSignal?.aborted || !isPassing(error)) throw error;
+      await sleep(retryDelay(failures), stopSignal);
+      return subscribe(event, args, options, failures + 1);
     }
 
     let closed: Promise<void> | undefined;

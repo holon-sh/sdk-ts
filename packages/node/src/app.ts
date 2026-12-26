@@ -27,7 +27,7 @@ import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, ToolError, type Constraint } from "./protocol.js";
+import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, ToolError, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
 
 export { ToolError };
@@ -251,6 +251,7 @@ const sorted = (_: string, value: unknown): unknown =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
 const confirming = Symbol("holon.confirming");
+const crashing = Symbol("holon.crashing");
 
 type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext, server: McpServer) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
@@ -380,7 +381,7 @@ const failure = (message: string): ToolErrorResult => ({ isError: true, content:
 const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
 
-function failed(name: string, error: unknown): ToolErrorResult {
+function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
   try {
     if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
   } catch (unsent) {
@@ -388,7 +389,9 @@ function failed(name: string, error: unknown): ToolErrorResult {
   }
   const reference = crypto.randomUUID();
   console.error(`${name} failed (${reference})\n  ${indented(inspect(error))}`);
-  return { ...failure(`${name} failed. The app's logs have the cause, under ${reference}.`), _meta: { [FAILED]: true } };
+  const message = `${name} failed. The app's logs have the cause, under ${reference}.`;
+  Reflect.get(raw.mcpReq, crashing).error = new ProtocolError(ProtocolErrorCode.InternalError, message);
+  return failure(message);
 }
 
 interface Source {
@@ -461,7 +464,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       raw.mcpReq.signal.throwIfAborted();
       return await render(await runAs(name, effect, async () => run(...given(input, received), context())));
     } catch (error) {
-      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error);
+      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
   };
 
@@ -600,7 +603,12 @@ export class App implements McpHttpHandler {
         // Whoever keeps tasks in front of the app takes this mark out, so here nobody would answer with a task.
         if (ctx.mcpReq._meta?.[TASK] === true) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `${name} cannot be started as a task here, because only Holon keeps tasks`, { reason: NOT_A_TASK });
         const run = tasks && ctx.mcpReq._meta?.[RUN];
-        const answer = (signal: AbortSignal) => next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal }, asking.has(name) && { [confirming]: true }) });
+        const crash: { error?: Error } = {};
+        const answer = async (signal: AbortSignal) => {
+          const result = await next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal, [crashing]: crash }, asking.has(name) && { [confirming]: true }) });
+          if (crash.error) throw crash.error; // from here, because McpServer makes a result of what a tool throws
+          return result;
+        };
         if (typeof run !== "string") return answer(ctx.mcpReq.signal);
         const caller = holder.getStore()?.abandoned ?? new AbortController();
         runs.set(run, caller);
