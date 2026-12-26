@@ -173,7 +173,7 @@ interface Fn extends Write {
   write: Write;
 }
 
-/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns text or a file. */
+/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
 export interface Signature {
   description: string;
   /** Whether every form of its input takes `since?: Cursor`. */
@@ -181,7 +181,7 @@ export interface Signature {
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
   maxInlineBytes?: number;
-  text?: boolean;
+  value?: boolean;
   file?: boolean;
 }
 
@@ -439,7 +439,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   if (now && task) throw new TypeError(`${name} has now and task, and an event source is called again for each new row, so it cannot be a task`);
   if (now && effect !== "read") throw new TypeError(`${name}: app.fn.write has no option now, because only a read can be an event source`);
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
-  const { description, inputSchema, outputSchema, maxInlineBytes, text, file } = signature;
+  const { description, inputSchema, outputSchema, maxInlineBytes, value, file } = signature;
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
   const taking = maxInlineBytes ? inputSchema : undefined;
   const source = now && sourceOf(name, now, signature);
@@ -487,27 +487,23 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     },
     _meta: {
       ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { effect, output: outputSchema ? "object" : file ? "file" : text ? "text" : "void", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) },
+      "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) },
     },
   };
   if (!outputSchema) {
-    const answer = answering(returned => {
-      if (file) return embedded(returned as File);
-      if (!text || returned === undefined) return { content: [] };
-      if (typeof returned !== "string") throw new Error(`${name} returned a ${typeof returned}, and its signature says string`);
-      return { content: blocks(returned) };
-    });
+    const answer = answering(returned => (file ? embedded(returned as File) : { content: [] }));
     return server => void server.registerTool(name, config, answer(server));
   }
   const output = fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   const answer = answering(async returned => {
-    const checked = await output["~standard"].validate(wire(declaredOnly(returned, outputSchema) ?? null));
+    const checked = await output["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema) ?? null));
     if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues[0]?.message}`);
     const lost = source && (checked.value[source.list] as { id: unknown }[]).find(({ id }) => !isPosition(id));
     if (lost) throw new Error(`${name} returned a row whose id is ${inspect(lost.id)}; an id is text or a whole number`);
-    const told = content && blocks(await runAs(`${name}'s content`, "read", () => content(structuredClone(checked.value))));
-    if (told && !isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
-    return { structuredContent: checked.value, ...(told && { content: told }) };
+    const sent = value ? checked.value.result : checked.value;
+    const told = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
+    if (!isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
+    return { structuredContent: checked.value, content: told };
   });
   return server => void server.registerTool(name, { ...config, outputSchema: output }, answer(server));
 }
@@ -683,7 +679,7 @@ export class App implements McpHttpHandler {
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
-      return Object.defineProperty(declared, "name", { value: name });
+      return Object.defineProperties(declared, { name: { value: name }, "~holon.value": { value: signature.value } });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });

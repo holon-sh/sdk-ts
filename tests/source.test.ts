@@ -23,7 +23,7 @@ const orderPlaced = shop.fn.read(({ store, since }: { store: string; since?: Cur
 });
 
 /** Notes on orders, oldest first. */
-const noted = shop.fn.read(({ since }: { since?: Cursor } = {}): { notes: { id: string | number }[] } => ({ notes: since ? [] : [{ id: 1 }, { id: "a" }] }), { now: () => "a" });
+const noted = shop.fn.read(({ since }: { since?: Cursor } = {}): { id: string | number }[] => (since ? [] : [{ id: 1 }, { id: "a" }]), { now: () => "a" });
 
 /** List the stores. */
 const stores = shop.fn.read((_ctx: Context): { stores: string[] } => ({ stores: ["sf"] }), { task: true });
@@ -36,7 +36,7 @@ test("an event source is a read with now, which a call can ask for its position 
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name, _meta }) => [name, _meta?.["sh.holon/fn"]]), [
     ["orderPlaced", { effect: "read", output: "object", confirm: false, now: true }],
-    ["noted", { effect: "read", output: "object", confirm: false, now: true }],
+    ["noted", { effect: "read", output: "value", confirm: false, now: true }],
     ["stores", { effect: "read", output: "object", confirm: false, task: true }],
   ]);
   assert.deepEqual(tools[0]!.inputSchema, { type: "object", properties: { store: { type: "string" }, since: { type: "string" } }, required: ["store"], additionalProperties: false });
@@ -57,7 +57,7 @@ test("an event source is a read with now, which a call can ask for its position 
   assert.deepEqual((await ask("orderPlaced", { store: "sf", since: "8" })).structuredContent, { orders: [{ id: 10, store: "sf" }, { id: 11, store: "sf" }] });
 
   assert.deepEqual((await ask("noted", {}, { [NOW]: true }))._meta?.[NOW], { position: "a" });
-  assert.deepEqual((await ask("noted", {})).structuredContent, { notes: [{ id: 1 }, { id: "a" }] });
+  assert.deepEqual((await ask("noted", {})).structuredContent, { result: [{ id: 1 }, { id: "a" }] });
 
   const refused = await ask("orderPlaced", { store: "closed" }, { [NOW]: true });
   assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: "The store is closed." }]]);

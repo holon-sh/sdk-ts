@@ -67,7 +67,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   const client = bindApps(identity, { app: null }, { app: binding }).app;
   const link = endpointLink(identity, "app", () => binding);
 
-  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const result = await client.tools.call({ name, arguments: input }, {
       ...options,
@@ -84,7 +84,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return result.structuredContent ?? downloads(result)[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
+    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
   };
   const close = async () => {
     http.closeAllConnections();
