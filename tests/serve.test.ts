@@ -23,8 +23,8 @@ async function get(origin: string, path: string, method = "GET") {
   return { status: response.statusCode, type, sniffing, body: (await readBody(response)).toString() };
 }
 
-const context = (claims: object) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
-const signedIn = (sub: string, exp = Math.floor(Date.now() / 1000) + 300) => ({ "x-holon-context": context({ exp, principal: { iss: "https://issuer.example", sub } }) });
+const token = (body: object) => `e30.${Buffer.from(JSON.stringify(body)).toString("base64url")}.signature`;
+const signedIn = (sub: string, exp = Math.floor(Date.now() / 1000) + 300) => ({ "txn-token": token({ exp, sub_id: { iss: "https://issuer.example", sub } }) });
 
 /** Runs `act` while an app is answering a request with `headers`, and settles as it does once the request has ended. */
 async function during<T>(t: TestContext, headers: Record<string, string>, act: (request: Request) => Promise<T>, { signal, variables = { HOLON_PLATFORM: "1" } }: { signal?: AbortSignal; variables?: Record<string, string> } = {}): Promise<T> {
@@ -173,41 +173,40 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
 
   const claims = { email: "alice@example.com", email_verified: true };
   const sub = "s".repeat(12288);
-  const principal = { iss: "https://issuer.example", sub, client_id: "web", scope: " read  write ", claims, act: { sub: "agent" } };
+  const person = { sub_id: { iss: "https://issuer.example", sub }, client_id: "web", scope: " read  write ", act: { sub: "agent" }, tctx: { claims } };
   const caller = { app: "reporter", session: "session", identifier: "dev_reporter_session_99891b07" };
-  const sent = { "x-holon-context": context({ principal }), "x-holon-caller": "session/reporter" };
+  const sent = { "txn-token": token(person), "x-holon-caller": "session/reporter" };
   for (const [origin, headers, authInfo] of [
     [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub, claims, act: { sub: "agent" }, caller } }],
     [inside, { ...sent, ...signedIn("alice") }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
-    [inside, { ...sent, "x-holon-context": context({}) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
+    [inside, { ...sent, "txn-token": token({ sub: "spiffe://cluster.local/ns/holon-system/sa/holon-gateway", scope: "" }) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, {}, null],
     [outside, sent, null],
   ] as const) {
     const observed = await inspect(origin, { ...headers, "x-holon-other": "forged" });
     assert.deepEqual(observed.authInfo, authInfo);
-    assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name.startsWith("x-holon-")), []);
+    assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name === "txn-token" || name.startsWith("x-holon-")), []);
   }
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
   const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
-  const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
   for (const headers of [
-    ["x-holon-context", context({}), "x-holon-context", context({})],
+    ["txn-token", token({}), "txn-token", token({})],
     ["x-holon-caller", caller, "x-holon-caller", caller],
     ["x-holon-caller", "reporter"],
     ["x-holon-caller", "session/reporter/extra"],
     ["x-holon-caller", "Session/reporter"],
     ["x-holon-caller", "production/platform"],
-    ["x-holon-context", "e30.e30=.signature"],
-    ["x-holon-context", token("person")],
-    ["x-holon-context", token("[]")],
-    ["x-holon-context", context({ principal: 1 })],
-    ["x-holon-context", context({ principal: { iss: "https://issuer.example" } })],
-    ["x-holon-context", context({ principal: { iss: "", sub: "alice" } })],
-    ["x-holon-context", context({ principal: { iss: 1, sub: "alice" } })],
-    ["x-holon-context", context({ principal: { iss: "https://issuer.example", sub: "alice", claims: [] } })],
+    ["txn-token", "e30.e30=.signature"],
+    ["txn-token", "e30.cGVyc29u.signature"],
+    ["txn-token", token([])],
+    ["txn-token", token({ sub_id: 1 })],
+    ["txn-token", token({ sub_id: { iss: "https://issuer.example" } })],
+    ["txn-token", token({ sub_id: { iss: "", sub: "alice" } })],
+    ["txn-token", token({ sub_id: { iss: 1, sub: "alice" } })],
+    ["txn-token", token({ sub_id: { iss: "https://issuer.example", sub: "alice" }, tctx: { claims: [] } })],
   ]) {
     const response = await new Promise<IncomingMessage>((resolve, reject) =>
       request(`${origin}/mcp`, { method: "POST", headers: ["host", new URL(origin).host, ...headers] }, resolve).on("error", reject).end("{}"));
@@ -222,7 +221,7 @@ async function dependency(t: TestContext) {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
     server.registerTool("ping", {}, () => ({ content: [] }));
     return server;
-  }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
+  }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "txn-token", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
   const apps = createApps(identity, { peer: null }, "app");
   const ping = ({ peer }: { peer: AppClient<Untyped> } = apps) => peer.tools.call({ name: "ping", arguments: {} });
@@ -240,7 +239,7 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
   await ping(apps.actAs("bob"));
   assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
-  const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
+  const asAlice = [`- - ${alice["txn-token"]} Bearer peer-secret`];
   await during(t, alice, async () => {
     for (const [clients, headers] of [
       [apps, asAlice],
@@ -302,7 +301,7 @@ test("a call to another app stops when the caller of the request that made it ha
     peer.set(whom, { reached: Promise.withResolvers(), left: Promise.withResolvers(), answer: Promise.withResolvers() });
     return app.tools.call({ name: "wait", arguments: { for: whom } });
   };
-  for (const [headers, variables] of [[signedIn("alice"), { HOLON_PLATFORM: "1" }], [{ "x-holon-context": context({}) }, { HOLON_PLATFORM: "1" }], [{}, {}]] as const) {
+  for (const [headers, variables] of [[signedIn("alice"), { HOLON_PLATFORM: "1" }], [{ "txn-token": token({}) }, { HOLON_PLATFORM: "1" }], [{}, {}]] as const) {
     const caller = new AbortController();
     const { kept } = await during(t, headers, async () => {
       const inherited = assert.rejects(wait("the caller"));
@@ -356,7 +355,7 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
 
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
   const { ping, received } = await dependency(t);
-  for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
+  for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "txn-token": token({}) }], [{}, {}]] as const) {
     const ended = Promise.withResolvers<void>();
     const { late } = await during(t, headers, async () => ({ late: ended.promise.then(() => ping()) }), { variables });
     ended.resolve();
