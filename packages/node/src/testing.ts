@@ -73,7 +73,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
         },
       }),
     });
-    const result = started.resultType === "task" ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, result => result).result(options) as ToolResult<unknown> : started;
+    const result = started.resultType === "task" ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, result => result, 0).result(options) as ToolResult<unknown> : started;
     const unexpected = asked !== confirm && `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`;
     if (result.resultType === "input_required" || result.isError) {
       const failed = new ToolCallError("app", name, result);

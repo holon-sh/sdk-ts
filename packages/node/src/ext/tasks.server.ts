@@ -63,8 +63,8 @@ export const tasksExtension = (sources: ReadonlyMap<string, TaskSource>): Server
       return { ...fields(taskId, began), ...state };
     });
     ctx.setRequestHandler("tasks/cancel", { params }, async ({ taskId }, raw) => {
-      const { source, id } = await find(taskId, raw);
-      await source.cancel(id, raw);
+      const { source, state, id } = await find(taskId, raw);
+      if (state.status === "working") await source.cancel(id, raw);
       return {};
     });
   },

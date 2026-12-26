@@ -90,7 +90,7 @@ export type TaskStatus<Out> = { done: true; value: Out } | { done: false; messag
 export interface Task<Out> {
   /** The task's id, to keep and give to the function's `task` later. */
   readonly id: string;
-  /** Waits for the task to end and resolves to its result. It throws a `ToolCallError` for a task that failed, a `TaskCancelled` for one that was cancelled, and MCP's `ProtocolError` for one that its app does not know. `signal` ends the wait, not the work. */
+  /** Waits for the task to end and resolves to its result. It throws a `ToolCallError` for a task that failed, a `TaskCancelled` for one that was cancelled, and MCP's `ProtocolError` for one that its app does not know. `signal` ends the wait, not the work, and `timeout` is for each request, not for the wait. */
   readonly result: (options?: CallOptions) => Promise<Out>;
   /** Asks once, without waiting. It throws what `result` throws. */
   readonly status: (options?: CallOptions) => Promise<TaskStatus<Out>>;
@@ -182,7 +182,7 @@ export interface Preparable<I> {
 /** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
 
-/** What a function that starts a task has beside its call, which starts the task and waits for its result. */
+/** What a function that starts a task has beside its call, which starts the task and waits for its `result`. */
 export interface Startable<I, O> {
   /** Resolves once the task has started, which is after the function's own question, which `elicit` answers. The work goes on when this caller leaves. */
   readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;

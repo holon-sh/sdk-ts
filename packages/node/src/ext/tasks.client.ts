@@ -5,8 +5,8 @@ import { TaskCancelled, ToolCallError, type CallOptions, type DetailedTask, type
 // Growing waits of one and a half to three minutes in all, which outlast a restart of the app.
 const MOST_FAILURES = 10;
 
-/** The handle of a task of `tool`. `finished` turns the tool's result into what a plain call of it resolves to, or throws. */
-export function taskHandle(link: Pick<EndpointLink, "name" | "endpoint">, { get, cancel }: Pick<Protocol<Untyped>["tasks"], "get" | "cancel">, tool: string, id: string, finished: (result: ToolResult<unknown>) => unknown): Task<unknown> {
+/** The handle of a task of `tool`. `finished` turns the tool's result into what a plain call of it resolves to, or throws. `patience` is how many failures in a row a wait outlasts. */
+export function taskHandle(link: Pick<EndpointLink, "name" | "endpoint">, { get, cancel }: Pick<Protocol<Untyped>["tasks"], "get" | "cancel">, tool: string, id: string, finished: (result: ToolResult<unknown>) => unknown, patience: number = MOST_FAILURES): Task<unknown> {
   const read = (task: DetailedTask): TaskStatus<unknown> => {
     switch (task.status) {
       case "completed": return { done: true, value: finished({ ...task.result, resultType: "complete" } as ToolResult<unknown>) };
@@ -22,7 +22,7 @@ export function taskHandle(link: Pick<EndpointLink, "name" | "endpoint">, { get,
       const stopSignal = scopedSignal(options?.signal, link.endpoint().callSignal);
       for (let failures = 0; ; stopSignal?.throwIfAborted()) {
         const asked = await get(id, { ...options, signal: stopSignal }).catch((error: unknown) => {
-          if (failures === MOST_FAILURES || !isPassing(error)) throw error;
+          if (failures === patience || !isPassing(error)) throw error;
         });
         failures = asked ? 0 : failures + 1;
         const state = asked && read(asked);

@@ -178,13 +178,13 @@ test("a task ends as its app says, and one that the app does not know is refused
   const logged = t.mock.method(console, "error", () => {});
   const { client } = await serving(t);
   const { id, result, cancel } = await client.report.start({ store: "sf" });
-  jobs.set("sf", { status: "failed", message: "The store closed." });
-  await assert.rejects(result(), { name: "ToolCallError", text: "The store closed." });
   const changed = t.mock.method(reports, "changed");
   const notices = () => changed.mock.calls.filter(call => call.this !== reports).length; // the app itself repeats one after a rest
   await cancel();
   assert.equal(notices(), 2); // after drop, and after the cancel
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
+  jobs.set("sf", { status: "failed", message: "The store closed." });
+  await assert.rejects(cancel().then(() => result()), { name: "ToolCallError", text: "The store closed." }); // it had ended, so nothing was cancelled
   await client.clear.task("clear:1:all").cancel(); // its app has no cancel
   const ask = (id: string) => client.report.task(id).status();
   for (const unknown of ["sf", "report:1:la", `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) await assert.rejects(ask(unknown), { code: -32602, message: /Task not found/ });
@@ -241,5 +241,6 @@ test("a test calls a function that starts a task, and gets the result", { timeou
   t.after(async () => { jobs.clear(); await client.close(); });
   assert.deepEqual(await client.call(report, { store: "quick" }), { rows: 1 });
   assert.equal(await client.call(clear, {}, { confirm: "Clear every report?" }), undefined);
+  await assert.rejects(client.call(report, { store: "broken" }), { code: -32603, message: /report's get failed/ });
   await assert.rejects(client.tasks.get("report:1:locked"), { message: /ada may not see it\./ });
 });
