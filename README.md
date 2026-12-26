@@ -158,9 +158,7 @@ export const stopExport = app.fn.write(
 );
 ```
 
-The id works for the same person through the same app, in any process.
-
-When `start` resolves, the function has begun. Until then `start` is like a call: it asks what the function's `confirm` asks, and it throws a `ToolCallError` when the person declines or the arguments are wrong, and there is no task.
+When the person declines the function's `confirm`, or the arguments are wrong, `start` throws a `ToolCallError` as a call does, and there is no task. The id works for the same person through the same app, in any process.
 
 `result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
 

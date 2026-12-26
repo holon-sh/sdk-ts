@@ -27,7 +27,7 @@ import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { BEGAN, CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
+import { CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -199,7 +199,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
    * `server.server.use("tools/call", ...)` sees the calls of functions too.
    */
   setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
-  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. Without that one, an app that takes files raises the default to hold them. An app that never streams, with `responseMode: "json"`, cannot say when a task begins, so `start` throws once its function has returned. */
+  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. Without that one, an app that takes files raises the default to hold them. With `responseMode: "json"` an app cannot say that a task began, so `start` throws. */
   handler?: CreateMcpHandlerOptions;
 }
 
@@ -466,8 +466,8 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
         const settled = await confirmed(name, input, asked, raw, server);
         if (settled !== true) return settled;
       }
-      const id = raw.mcpReq._meta?.[RUN];
-      if (typeof id === "string") await raw.mcpReq.notify({ method: "notifications/progress", params: { progressToken: id, progress: 0, _meta: { [BEGAN]: true } } });
+      const progressToken = raw.mcpReq._meta?.progressToken; // Holon answers a start with a task at the first progress.
+      if (progressToken !== undefined) await raw.mcpReq.notify({ method: "notifications/progress", params: { progressToken, progress: 0 } });
       raw.mcpReq.signal.throwIfAborted();
       return await render(await runAs(name, effect, async () => run(...given(input, received), context())));
     } catch (error) {

@@ -140,10 +140,6 @@ let release = Promise.withResolvers<void>();
 const report = reports.fn.write(async ({ store }: { store: string }, { signal }: Context): Promise<{ rows: number }> => {
   if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
   steps.push(`began ${store}`);
-  if (store === "late") {
-    await release.promise;
-    throw new ToolError("The store closed.");
-  }
   if (store !== "stubborn") await Promise.race([release.promise, once(signal, "abort").then(() => { throw signal.reason; })]);
   else await once(signal, "abort");
   steps.push(`ended ${store}`);
@@ -247,9 +243,6 @@ test("a cancelled task ends when its function has returned, and as completed whe
 
 test("each way a task ends without a result has its own error", { timeout: 20_000 }, async t => {
   const { client, kept } = await running(t);
-  const late = await client.report.start({ store: "late" });
-  release.resolve();
-  await assert.rejects(late.result(), { name: "ToolCallError", text: "The store closed." });
   const closed = await client.report.start({ store: "closed" });
   await assert.rejects(closed.result(), { name: "ToolCallError", text: "The store is closed.", data: { code: "closed" } });
   const failed = async (code: number, data?: object) => {

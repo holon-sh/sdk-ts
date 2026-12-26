@@ -15,8 +15,6 @@ export const NOW = "sh.holon/now";
 export const TASK = "sh.holon/task";
 /** In the `_meta` of the call that Holon makes for a task, the task's id. A `tasks/cancel` of it aborts the call's signal, and the call is still answered once the function has returned. */
 export const RUN = "sh.holon/run";
-/** In the `_meta` of a progress notice about the call that has `RUN`, `true` says that the function now runs. Holon answers `start` with a task then, and with what the app answers if that comes first. */
-export const BEGAN = "sh.holon/began";
 /** The `data.reason` of the refusal to start as a task what is not one. */
 export const NOT_A_TASK = "not_a_task";
 /** In the `_meta` of an error result, `true` says that the function crashed, so that the same call may work later. Without it the function refused. */
@@ -210,7 +208,7 @@ export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, op
 
 /** What a function marked `task: true` has beside its call. */
 export interface Startable<I, O> {
-  /** Starts the function as a task and resolves once it runs. The work goes on when this caller leaves, and what the function throws comes from the task. Until the function runs this is as a plain call: `elicit` answers its question, and a refusal, such as of the arguments, of access or by the person asked to confirm, throws what a plain call throws. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
+  /** Starts the function as a task and resolves once it runs. Until then this is a plain call: `elicit` answers the function's question, and a refusal throws what a call throws. The work goes on when this caller leaves. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
   readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;
   /** The task that `start` gave this id, without asking whether it exists. */
   readonly task: (id: string) => Task<O>;
