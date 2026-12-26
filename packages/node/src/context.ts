@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
+import type { ServerContext } from "@modelcontextprotocol/server";
 import { ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
@@ -25,8 +26,15 @@ export interface EgressDestination { host: string; ports: number[] }
 export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
 /** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
 export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
+/** The caller and request context passed to an app function. */
+export interface Context extends Readonly<RequestContext> {
+  /** Aborted when the caller cancels the call or goes away. */
+  readonly signal: AbortSignal;
+  /** The MCP SDK's own context of the request. */
+  readonly mcp: ServerContext;
+}
 
-interface Admitted { iss?: unknown; sub?: unknown; claims?: IdentityClaims; act?: Record<string, unknown>; caller?: unknown }
+type ContextSource = { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request };
 
 const appName = /^[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?$/;
 const sessionName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -37,65 +45,57 @@ const reservedApps = new Set([
 ]);
 const reservedSessions = new Set(["dev", "admin", "console"]);
 
-const validAppName = (app: string): boolean => appName.test(app) && !reservedApps.has(app);
-const validSessionName = (session: string): boolean =>
-  session === "production" || (sessionName.test(session) && !reservedSessions.has(session));
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function computeIdentifier(app: string, session: string): string {
+/** Compute the deterministic resource identifier for a calling app and session. */
+export function callerIdentifier(app: string, session: string): string {
+  if (typeof app !== "string" || !appName.test(app) || reservedApps.has(app)) {
+    throw new RangeError("Caller app must be a non-reserved DNS label of 1 to 49 lowercase alphanumeric characters or hyphens.");
+  }
+  if (typeof session !== "string" || (session !== "production" && (!sessionName.test(session) || reservedSessions.has(session)))) {
+    throw new RangeError("Caller session must be a non-reserved DNS label of 1 to 63 lowercase alphanumeric characters or hyphens.");
+  }
   const slug = app.replaceAll("-", "_");
   if (session === "production") return `app_${slug}`;
   const digest = createHash("sha256").update(`${session}/${app}`).digest("hex").slice(0, 8);
-  const sess = session.replaceAll("-", "_");
-  return `dev_${slug.slice(0, 24)}_${sess.slice(0, 16)}_${digest}`;
+  return `dev_${slug.slice(0, 24)}_${session.replaceAll("-", "_").slice(0, 16)}_${digest}`;
 }
 
-/** Compute the deterministic resource identifier for a calling app and session. */
-export function callerIdentifier(app: string, session: string): string {
-  if (typeof app !== "string" || !validAppName(app)) {
-    throw new RangeError("Caller app must be a non-reserved DNS label of 1 to 49 lowercase alphanumeric characters or hyphens.");
+function parseCaller(raw: unknown): Caller | null {
+  if (!isRecord(raw) || typeof raw.app !== "string" || typeof raw.session !== "string") return null;
+  try {
+    return { app: raw.app, session: raw.session, identifier: callerIdentifier(raw.app, raw.session) };
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
   }
-  if (typeof session !== "string" || !validSessionName(session)) {
-    throw new RangeError("Caller session must be a non-reserved DNS label of 1 to 63 lowercase alphanumeric characters or hyphens.");
-  }
-  return computeIdentifier(app, session);
 }
 
 /** Read the caller and the app's origin from the context an MCP server receives: a tool callback's ctx.http, or the McpRequestContext of a createMcpHandler factory. */
-export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request }): RequestContext {
-  const { authInfo, req = context.requestInfo } = context;
-  const { iss, sub, claims, act, caller } = (authInfo?.extra ?? {}) as Admitted;
+export function getContext({ authInfo, requestInfo, req = requestInfo }: ContextSource): RequestContext {
+  const { iss, sub, claims, act, caller } = authInfo?.extra ?? {};
   const principal = !authInfo || typeof iss !== "string" || !iss || typeof sub !== "string" || !sub ? null
     : {
         issuer: iss,
         subject: sub,
         clientId: authInfo.clientId,
         scopes: [...authInfo.scopes],
-        claims: isRecord(claims) ? structuredClone(claims) : {},
+        claims: isRecord(claims) ? structuredClone(claims) as IdentityClaims : {},
         ...(isRecord(act) && { actor: structuredClone(act) }),
       };
-  const copiedCaller = isRecord(caller) && typeof caller.app === "string" && typeof caller.session === "string"
-    && validAppName(caller.app) && validSessionName(caller.session)
-    ? { app: caller.app, session: caller.session, identifier: computeIdentifier(caller.app, caller.session) }
-    : null;
-  return { principal, caller: copiedCaller, origin: req ? origin(req) : null };
+  return { principal, caller: parseCaller(caller), origin: req ? origin(req) : null };
 }
 
 /** Return the calling app from an MCP request context, or throw when the request was not made by a Holon app. */
-export function requireCaller(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request } | undefined): Caller {
-  const caller = context ? getContext(context).caller : null;
+export function requireCaller(context: ContextSource | undefined): Caller {
+  const caller = parseCaller(context?.authInfo?.extra?.caller);
   if (!caller) throw new ToolError("Request has no Holon app caller.");
   return caller;
 }
 
-function forwarded(headers: Headers, name: string): string | undefined {
-  const value = headers.get(name)?.split(",")[0]?.trim();
-  return value || undefined;
-}
-
-function origin({ url, headers }: Request) {
+function origin({ url, headers }: Request): string {
   const { protocol, host } = new URL(url);
-  return `${forwarded(headers, "x-forwarded-proto") ?? protocol.slice(0, -1)}://${forwarded(headers, "x-forwarded-host") ?? host}`;
+  const first = (name: string) => headers.get(name)?.split(",")[0]?.trim() || undefined;
+  return `${first("x-forwarded-proto") ?? protocol.slice(0, -1)}://${first("x-forwarded-host") ?? host}`;
 }

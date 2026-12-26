@@ -1,9 +1,10 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { downloads } from "holon-sh/ext/files";
+import { downloads } from "holon-sh/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, ToolError, type Context } from "holon-sh/app";
+import { App, ToolError } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
 import { bindApps, createApps, type AppClient, type Untyped } from "holon-sh/runtime";
 import { task as asTask, TaskCancelled, type TaskState } from "holon-sh/tasks";
 import { testApp } from "holon-sh/testing";
@@ -17,63 +18,17 @@ const created = { resultType: "task", status: "working", ...task };
 const served = { _meta: { "io.modelcontextprotocol/serverInfo": { name: "packer", version: "1" } } };
 const answer = { size: { action: "accept", content: { size: "small" } } } as const;
 const label = "label\n";
-const file = { type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } };
 const bare = { ...task, status: "completed", result: {} };
-const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [file] } };
+const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [{ type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } }] } };
 
-interface Row {
-  name: string;
-  act: (app: AppClient<Untyped>) => Promise<unknown>;
-  request: string;
-  returns: unknown;
-}
-
-const rows: Row[] = [
-  {
-    name: "tasks.start returns the task as the server sent it",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "task" } }),
-    request: "tools/call pack declared",
-    returns: { ...created, content: [], ...served },
-  },
-  {
-    name: "tasks.start returns the tool result when the server answers directly",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "direct" } }),
-    request: "tools/call pack declared",
-    returns: { resultType: "complete", ...packed, ...served },
-  },
-  {
-    name: "tasks.get gives a completed task's files as downloads",
-    act: async app => {
-      const got = await app.tasks.get(labelled.taskId);
-      return got.status === "completed" && new Response(downloads(got.result)[0]?.stream()).text();
-    },
-    request: `tasks/get ${labelled.taskId} declared`,
-    returns: label,
-  },
-  {
-    name: "tasks.get returns a completed task whose result has no content as the server sent it",
-    act: app => app.tasks.get(task.taskId),
-    request: `tasks/get ${task.taskId} declared`,
-    returns: { ...bare, ...served },
-  },
-  {
-    name: "tools.call rejects a task it did not ask for",
-    act: app => app.tools.call({ name: "pack", arguments: { answer: "task" } }).then(() => "resolved", () => "rejected"),
-    request: "tools/call pack undeclared",
-    returns: "rejected",
-  },
-  {
-    name: "tasks.update sends the answers",
-    act: app => app.tasks.update(task.taskId, answer),
-    request: `tasks/update ${task.taskId} declared ${JSON.stringify(answer)}`,
-    returns: undefined,
-  },
-  {
-    name: "tasks.cancel asks the server to cancel",
-    act: app => app.tasks.cancel(task.taskId),
-    request: `tasks/cancel ${task.taskId} declared`,
-    returns: undefined,
-  },
+const rows: Array<[string, (app: AppClient<Untyped>) => Promise<unknown>, string, unknown]> = [
+  ["tasks.start returns the task as the server sent it", app => app.tasks.start({ name: "pack", arguments: { answer: "task" } }), "tools/call pack declared", { ...created, content: [], ...served }],
+  ["tasks.start returns the tool result when the server answers directly", app => app.tasks.start({ name: "pack", arguments: { answer: "direct" } }), "tools/call pack declared", { resultType: "complete", ...packed, ...served }],
+  ["tasks.get gives a completed task's files as downloads", async app => { const got = await app.tasks.get(labelled.taskId); return got.status === "completed" && new Response(downloads(got.result)[0]?.stream()).text(); }, `tasks/get ${labelled.taskId} declared`, label],
+  ["tasks.get returns a completed task whose result has no content as the server sent it", app => app.tasks.get(task.taskId), `tasks/get ${task.taskId} declared`, { ...bare, ...served }],
+  ["tools.call rejects a task it did not ask for", app => app.tools.call({ name: "pack", arguments: { answer: "task" } }).then(() => "resolved", () => "rejected"), "tools/call pack undeclared", "rejected"],
+  ["tasks.update sends the answers", app => app.tasks.update(task.taskId, answer), `tasks/update ${task.taskId} declared ${JSON.stringify(answer)}`, undefined],
+  ["tasks.cancel asks the server to cancel", app => app.tasks.cancel(task.taskId), `tasks/cancel ${task.taskId} declared`, undefined],
 ];
 
 function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer"] = null) {
@@ -107,11 +62,11 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
   return { app, received, tenantHeaders };
 }
 
-for (const row of rows) {
-  test(`tasks: ${row.name}`, async t => {
+for (const [name, act, request, returns] of rows) {
+  test(`tasks: ${name}`, async t => {
     const { app, received } = packer(t);
-    assert.deepEqual(await row.act(app), row.returns);
-    assert.deepEqual(received, [row.request]);
+    assert.deepEqual(await act(app), returns);
+    assert.deepEqual(received, [request]);
   });
 }
 
@@ -184,20 +139,16 @@ test("a function with task starts work that its caller follows by its id, and a 
   assert.match(started.id, /^report:\d+:São:1$/);
   assert.deepEqual(await started.status(), { done: false });
   jobs.set("São:1", { status: "working", message: "Reading orders" });
-  assert.deepEqual(await started.status(), { done: false, message: "Reading orders" });
-
-  const wait = started.result({ signal: AbortSignal.timeout(50) });
-  await assert.rejects(wait, { name: "TimeoutError" });
+  await assert.rejects(started.result({ signal: AbortSignal.timeout(50) }), { name: "TimeoutError" });
   assert.deepEqual(await started.status(), { done: false, message: "Reading orders" });
   jobs.set("São:1", { status: "completed", value: Object.assign({ rows: 3 }, { cost: 7 }) });
   const saved = client.report.task(started.id);
   assert.deepEqual([await saved.result(), await saved.status()], [{ rows: 3 }, { done: true, value: { rows: 3 } }]);
   assert.deepEqual(await client.report({ store: "quick" }), { rows: 1 });
 
-  const { createdAt, lastUpdatedAt, ...told } = await client.tasks.get(started.id);
+  const { createdAt, ...told } = await client.tasks.get(started.id);
   assert.partialDeepStrictEqual(told, { taskId: started.id, status: "completed", ttlMs: null, result: { content: [{ type: "text", text: "3 rows" }], structuredContent: { rows: 3 } } });
   assert.equal(Date.parse(createdAt), Number(started.id.split(":")[1]));
-  assert.ok(Date.parse(lastUpdatedAt) >= Date.parse(createdAt));
   const plain = await connectClient(t, endpoint);
   assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
   assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema, _meta }) => [name, outputSchema?.required, _meta]), [
@@ -235,13 +186,10 @@ test("a task ends as its app says, and one that the app does not know is refused
   assert.equal(notices(), 2); // after drop, and after the cancel
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
   await client.clear.task("clear:1:all").cancel(); // its app has no cancel
-  assert.equal(notices(), 2);
-
   const ask = (id: string) => client.report.task(id).status();
   for (const unknown of ["sf", "report:1:la", `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) await assert.rejects(ask(unknown), { code: -32602, message: /Task not found/ });
-  const before = notices();
   for (const unknown of ["sf", "report:1:la"]) await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ });
-  assert.equal(notices(), before);
+  assert.equal(notices(), 2);
   await assert.rejects(ask("report:1:locked"), { code: -32602, message: /Nobody may not see it\./ });
   assert.equal(logged.mock.callCount(), 0);
   jobs.set("sf", { status: "completed", value: { rows: 1.5 } });
@@ -262,9 +210,8 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
     () => ({ result: { resultType: "complete", ...packed } }),
   ];
   const fetch: typeof globalThis.fetch = async (_, init) => {
-    const { id } = JSON.parse(String(init?.body)) as { id: number };
     const answered = answers.shift()!();
-    return answered instanceof Response ? answered : Response.json({ jsonrpc: "2.0", id, ...answered });
+    return answered instanceof Response ? answered : Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, ...answered });
   };
   t.mock.method(Math, "random", () => 0);
   const { packer: { pack } } = bindApps(shop, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });

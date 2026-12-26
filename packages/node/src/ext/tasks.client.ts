@@ -1,7 +1,6 @@
 import { ProtocolError } from "@modelcontextprotocol/client";
 import { isPassing, retryDelay, scopedSignal, sleep, type EndpointLink } from "../link.js";
-import { TaskCancelled, ToolCallError } from "../protocol.js";
-import type { CallOptions, DetailedTask, Protocol, Task, TaskStatus, ToolResult, Untyped } from "../protocol.js";
+import { TaskCancelled, ToolCallError, type CallOptions, type DetailedTask, type Protocol, type Task, type TaskStatus, type ToolResult, type Untyped } from "../protocol.js";
 
 // Growing waits of one and a half to three minutes in all, which outlast a restart of the app.
 const MOST_FAILURES = 10;

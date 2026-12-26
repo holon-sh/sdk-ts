@@ -3,7 +3,7 @@
 import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import type { CallToolResult, ClientCapabilities, JsonSchemaType, ListToolsResult, ServerContext, ServerExtension, Tool } from "@modelcontextprotocol/server";
 import { EXTENSION, fileOf, type FileInput, type FileRules } from "./files.shared.js";
-import type { File } from "./files.js";
+import type { File } from "../files.js";
 
 function declares({ mcpReq }: ServerContext): boolean {
   const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } = mcpReq.envelope ?? {};

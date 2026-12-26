@@ -1,11 +1,11 @@
-// Server side of the MCP tasks extension:
-// https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
+// Server side of https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
 import { fromJsonSchema, MissingRequiredClientCapabilityError, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import type { CallToolResult, ContentBlock, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
 import { declaresTasksExtension, TASKS_EXTENSION_ID, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-import type { Context, Sent } from "../app.js";
-import type { File } from "./files.js";
+import type { Sent } from "../app.js";
+import type { Context } from "../context.js";
+import type { File } from "../files.js";
 
 /** Where a task is, as the function that started it reports from its own store. */
 export type TaskState<T> =

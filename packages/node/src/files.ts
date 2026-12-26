@@ -1,6 +1,6 @@
 import type { CallToolResult } from "@modelcontextprotocol/client";
-import type { Constraint } from "../protocol.js";
-import { fileOf } from "./files.shared.js";
+import type { Constraint } from "./protocol.js";
+import { fileOf } from "./ext/files.shared.js";
 
 /** A file that a function takes or returns, or that a call's result holds. A `Blob` is one. */
 export interface File {

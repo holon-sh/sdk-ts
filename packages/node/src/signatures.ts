@@ -137,11 +137,11 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     return constraints && membersOf(constraints);
   };
-  const typeOf = (name: string) => checker.getDeclaredTypeOfSymbol(checker.getMemberInModuleExports(home, name)!);
-  const contextType = typeOf("Context");
+  const imported = (name: string) => checker.getDeclaredTypeOfSymbol(checker.getAliasedSymbol(checker.resolveName(name, SymbolFlags.Type, home.declarations[0]!.resolve(project), true)!));
+  const contextType = imported("Context");
   const identityFile = checker.getPropertyOfType(contextType, "caller")?.declarations[0]?.path;
-  const json = partsOf(typeOf("Json"));
-  const file = checker.getDeclaredTypeOfSymbol(checker.getAliasedSymbol(checker.resolveName("File", SymbolFlags.Type, home.declarations[0]!.resolve(project), true)!));
+  const json = partsOf(checker.getDeclaredTypeOfSymbol(checker.getMemberInModuleExports(home, "Json")!));
+  const file = imported("File");
   const isText = (type: Api.Type): boolean => Boolean(type.flags & TypeFlags.StringLike) || (type.isIntersectionType() && type.getTypes().some(isText));
 
   function docOf(node: Ast.Node | undefined, climb = false): string {
@@ -242,7 +242,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (properties.some(property => property.flags & SymbolFlags.Method)) {
         if (sending && type.getSymbol()?.name === "Date") return { type: "string", format: "date-time" };
         const global = (type.isIntersectionType() ? type.getTypes() : [type]).map(part => part.getSymbol()?.name).find(name => name === "File" || name === "Blob");
-        return refuse(where, global ? `${global} is the platform's own class; import type { File } from "holon-sh/ext/files"` : `${checker.typeToString(type)} has methods, so it is not JSON`);
+        return refuse(where, global ? `${global} is the platform's own class; import type { File } from "holon-sh/files"` : `${checker.typeToString(type)} has methods, so it is not JSON`);
       }
       const [index, ...others] = checker.getIndexInfosOfType(type);
       if (others.length || (index && !(index.keyType.flags & TypeFlags.String))) return refuse(where, "index signature keys must be string");

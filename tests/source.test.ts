@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EVENTS_EXTENSION_ID, EventsExtension, type ListEventsResult, type PollEventsResult } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { App, ToolError, type Context, type Cursor } from "holon-sh/app";
-import type { File, MaxSize } from "holon-sh/ext/files";
+import { App, ToolError, type Cursor } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
+import type { File, MaxSize } from "holon-sh/files";
 import { connectClient, start } from "./helpers.ts";
 
 interface Order { id: number; store: string; note?: string }

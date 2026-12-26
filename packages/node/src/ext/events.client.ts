@@ -1,12 +1,9 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { expect, isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
-import { ToolError } from "../protocol.js";
-import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
+import { expect, isPassing, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
+import { ToolError, type CallOptions, type EventOccurrence, type EventType, type Protocol, type SubscribeOptions, type Subscription, type Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
 export function events(link: EndpointLink, contract: Contract | null): Protocol<Untyped>["events"] {
-  const { name } = link;
-
   const list = async (options?: CallOptions): Promise<EventType[]> => {
     const timeout = options?.timeout === undefined ? undefined : AbortSignal.timeout(Math.max(0, options.timeout));
     const signal = scopedSignal(options?.signal, timeout);
@@ -14,25 +11,22 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
     return link.connected(signal && { signal }, async (_, { signal }) => (await untilAborted(ext.list(), signal)).events as EventType[], ext);
   };
 
-  const subscribe = async (
-    event: string,
-    args: Record<string, unknown> = {},
-    options: SubscribeOptions = {},
-    failures = 1,
-  ): Promise<Subscription> => {
+  const subscribe = async (event: string, args: Record<string, unknown> = {}, options: SubscribeOptions = {}, failures = 1): Promise<Subscription> => {
     const { signal, onGap, maxAgeMs, cursor, delivery } = options;
     signal?.throwIfAborted();
-    const resolved = link.endpoint(true);
-    const { scopeSignal, callSignal } = resolved;
-    throwIfScopeEnded(scopeSignal, signal);
     const expired = new AbortController();
-    const stopSignal = scopedSignal(signal, scopeSignal, callSignal, expired.signal);
+    const { resolved, stopSignal } = scoped(link, signal, true, expired.signal);
     const ext = new EventsClientExtension();
-    const connection = link.connect(resolved, ext);
+    let connection: Connection;
+    try {
+      connection = await link.open(resolved, stopSignal, ext);
+    } catch (error) {
+      throwIfScopeEnded(resolved.scopeSignal, signal);
+      throw error;
+    }
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
-      await untilAborted(connection.ready, stopSignal);
       let failed: unknown;
       connection.client.onerror = error => {
         if (error.message.includes("is retried")) failed = error.cause;
@@ -44,7 +38,7 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
       if (failed && sub.cursor === null) throw failed;
     } catch (error) {
       await connection.close();
-      throwIfScopeEnded(scopeSignal, signal);
+      throwIfScopeEnded(resolved.scopeSignal, signal);
       if (stopSignal?.aborted || !isPassing(error)) throw error;
       await sleep(retryDelay(failures), stopSignal);
       return subscribe(event, args, options, failures + 1);
@@ -52,15 +46,14 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
 
     let closed: Promise<void> | undefined;
     const stop = () => (closed ??= (async () => {
-      stopSignal?.removeEventListener("abort", onAbort);
+      stopSignal?.removeEventListener("abort", stop);
       await sub.cancel().catch(() => {});
       await connection.close().catch(() => {});
     })());
-    const onAbort = () => { void stop(); };
-    stopSignal?.addEventListener("abort", onAbort, { once: true });
     if (stopSignal?.aborted) void stop();
+    else stopSignal?.addEventListener("abort", stop, { once: true });
 
-    const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${name} ${event}`);
+    const check = expect(contract?.events?.find(type => type.name === event)?.outputSchema, `data of ${link.name} ${event}`);
     let own: string | undefined;
 
     return {

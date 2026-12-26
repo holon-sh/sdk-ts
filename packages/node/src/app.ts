@@ -7,11 +7,11 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec
 import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-import { getContext, type RequestContext } from "./context.js";
+import { getContext, type Context } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
-import { created, tasksExtension, type Content, type Tasks, type TaskSource } from "./ext/tasks.server.js";
-import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
+import { created, tasksExtension, type Content, type Tasks, type TaskSource } from "./ext/tasks.server.js";
+import type { File } from "./files.js";
 import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolError, type Constraint } from "./protocol.js";
@@ -49,14 +49,6 @@ export type MinItems<N extends number> = Constraint<"minItems", N>;
 export type MaxItems<N extends number> = Constraint<"maxItems", N>;
 /** Explicit free-form JSON value. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
-
-/** The caller and request context passed to an app function. */
-export interface Context extends Readonly<RequestContext> {
-  /** Aborted when the caller cancels the call or goes away. */
-  readonly signal: AbortSignal;
-  /** The MCP SDK's own context of the request. */
-  readonly mcp: ServerContext;
-}
 
 const questionBrand: unique symbol = Symbol("holon.question");
 
@@ -407,13 +399,9 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   const start = (task: Tasks<unknown>): void => {
     if (!signature.task) throw new TypeError(`${name}: task goes around the call that declares its function; write task(app.fn.write(...), { get })`);
     if (now) throw new TypeError(`${name} has now, so it returns rows at once and not the id of a task`);
-    const asking = async <T>(what: string, effect: Effect, ask: () => Awaitable<T>): Promise<T> => {
-      try {
-        return await runAs(`${name}'s ${what}`, effect, ask);
-      } catch (error) {
-        throw error instanceof ToolError ? new ProtocolError(ProtocolErrorCode.InvalidParams, error.message) : crashed(`${name}'s ${what}`, error);
-      }
-    };
+    const asking = <T>(what: string, effect: Effect, ask: () => Promise<T>): Promise<T> => runAs(`${name}'s ${what}`, effect, ask).catch((error: unknown) => {
+      throw error instanceof ToolError ? new ProtocolError(ProtocolErrorCode.InvalidParams, error.message) : crashed(`${name}'s ${what}`, error);
+    });
     tasks.set(name, {
       get: (id, raw) => asking("get", "read", async () => {
         const state = await task.get(id, contextOf(raw));
