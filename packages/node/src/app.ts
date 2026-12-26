@@ -453,7 +453,6 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
         if (!source) return failure(`${name} is not an event source, so it did nothing.`);
         const { since: _, ...asked } = input as Record<string, unknown>;
         const position = await runAs(`${name}'s now`, "read", async () => source.now(...given(asked, received), context()));
-        // A now that forgot to return says undefined too. Holon refuses the subscription if the function has rows then.
         if (position != null && !isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; return the id of the newest row, or null when there is none`);
         return { content: [], structuredContent: { [source.list]: [] }, _meta: { [NOW]: { position: position == null ? null : String(position) } } };
       }

@@ -141,7 +141,7 @@ export interface SubscribeOptions {
   signal?: AbortSignal;
   /** Where to resume from: a subscription's last cursor, which for a function of an app is the last occurrence's `eventId`. Without one, the subscription starts from now. */
   cursor?: string | null;
-  /** Do not replay events older than this many milliseconds. A function of an app does not say how old its rows are, so all of them are replayed. */
+  /** Do not replay events older than this many milliseconds. It has no effect on a function of an app, whose rows do not say how old they are. */
   maxAgeMs?: number;
   /** The delivery mode to use, which the server refuses when it does not offer it. Without one, push where the server offers it, and poll otherwise, or an error named NoCompatibleDeliveryMode. */
   delivery?: "push" | "poll";
