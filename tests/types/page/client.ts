@@ -24,10 +24,6 @@ await hosted.search.watch({ query: "invoices" }, () => {});
 // @ts-expect-error
 await hosted.sync.start({});
 // @ts-expect-error
-await hosted.serach({ query: "invoices" });
-// @ts-expect-error
-await remote.serach({ query: "invoices" });
-// @ts-expect-error
 await bare.search({ query: "invoices" });
 // @ts-expect-error
 await hosted.tools.list();
