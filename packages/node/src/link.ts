@@ -103,7 +103,7 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const connected: EndpointLink["connected"] = async (given, run, extension) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint();
+    const resolved = endpoint(extension?.id === EVENTS_EXTENSION_ID);
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();

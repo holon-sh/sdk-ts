@@ -8,18 +8,10 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
   const { name } = link;
 
   const list = async (options?: CallOptions): Promise<EventType[]> => {
-    options?.signal?.throwIfAborted();
-    const timeout = options?.timeout !== undefined ? AbortSignal.timeout(Math.max(0, options.timeout)) : undefined;
+    const timeout = options?.timeout === undefined ? undefined : AbortSignal.timeout(Math.max(0, options.timeout));
     const signal = scopedSignal(options?.signal, timeout);
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(true), ext);
-    try {
-      await untilAborted(connection.ready, signal);
-      const { events } = await untilAborted(ext.list(), signal);
-      return events as EventType[];
-    } finally {
-      await connection.close();
-    }
+    return link.connected(signal && { signal }, async (_, { signal }) => (await untilAborted(ext.list(), signal)).events as EventType[], ext);
   };
 
   const subscribe = async (
