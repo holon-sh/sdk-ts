@@ -222,6 +222,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
       if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
       if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
+      if (sending && flags & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) return { type: "string" }; // TypeScript has checked it
       if (flags & TypeFlags.TemplateLiteral) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
       if (type.isStringLiteralType() || type.isNumberLiteralType() || type.isBooleanLiteralType()) return { const: type.value };
       if (flags & TypeFlags.String) return { type: "string" };

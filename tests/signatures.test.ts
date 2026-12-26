@@ -83,6 +83,8 @@ function file(input: {
 const filing = app.fn.write(file);
 /** Say goodbye. */
 const goodbye = ${made}.fn.read((): string & MaxLength<80> => "goodbye");
+/** Name the newest row. */
+const named = ${made}.fn.read((): \`row-\${number}\` => "row-1");
 /** The newest row. */
 const latest = ${made}.fn.read(async (): Promise<Row[] | number | null | void> => {});
 export default app;
@@ -124,6 +126,7 @@ export default app;
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
     goodbye: { description: "Say goodbye.", ...value({ type: "string", maxLength: 80 }) },
+    named: { description: "Name the newest row.", ...value({ type: "string" }) },
     latest: { description: "The newest row.", outputSchema: { ...sent({ result: { anyOf: [{ type: "null" }, { type: "number" }, { type: "array", items: { $ref: "#/$defs/Row" } }] } }, []), $defs: { Row: sent({ count: { type: "integer" } }) } }, value: true },
   });
 });

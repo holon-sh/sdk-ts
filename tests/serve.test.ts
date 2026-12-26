@@ -476,6 +476,7 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
     const { closed } = await (await connectClient(t, `${origin}/mcp`)).listen({ toolsListChanged: true });
     exited.resetCalls();
     const exit = new Promise<void>(resolve => exited.mockImplementation((() => resolve()) as typeof process.exit));
+    const listening = process.listenerCount("unhandledRejection");
     process.emit("SIGTERM");
     await closed;
     t.mock.timers.tick(49_999);
@@ -485,7 +486,7 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
       t.mock.timers.tick(1);
       await assert.rejects(working);
       for (let turns = 0; turns < 50; turns++) await turn();
-      assert.deepEqual([signal.aborted, exited.callCount()], [true, 0]);
+      assert.deepEqual([signal.aborted, exited.callCount(), process.listenerCount("unhandledRejection")], [true, 0, listening]);
       t.mock.timers.tick(3_000);
     } else {
       answer.resolve();

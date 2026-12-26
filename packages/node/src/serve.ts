@@ -91,7 +91,7 @@ export async function serve(app: App): Promise<Server> {
   server.once("close", () => {
     leavePlatform?.();
     process.off("SIGTERM", stop);
-    process.off("unhandledRejection", forgotten);
+    if (!stopping.signal.aborted) process.off("unhandledRejection", forgotten); // else the functions may still clean up
   });
   const { port } = server.address() as AddressInfo;
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
