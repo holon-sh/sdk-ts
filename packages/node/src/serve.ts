@@ -56,14 +56,13 @@ export async function serve(app: App): Promise<Server> {
       return;
     }
     if (!isStream(req)) calls.add(res);
-    res.on("close", () => {
+    res.once("close", () => {
       calls.delete(res);
       if (!server.listening) server.closeIdleConnections();
     });
     answer(req, res);
   });
-  server.listen(Number(PORT), HOST);
-  await once(server, "listening");
+  await once(server.listen(Number(PORT), HOST), "listening");
   const leavePlatform = platform ? enterPlatformServe() : undefined;
   const stop = async () => {
     const closing = new Promise(resolve => server.close(resolve));
@@ -76,7 +75,7 @@ export async function serve(app: App): Promise<Server> {
     await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
     if (interrupted) await sleep(3000); // their functions clean up
     await closing;
-    await shutdownTelemetry();
+    await shutdownTelemetry?.();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
     process.exit();
   };
@@ -121,6 +120,8 @@ function closeUnread(req: IncomingMessage, res: ServerResponse) {
 const isStream = ({ method, headers }: IncomingMessage) =>
   method === "GET" ? /\btext\/event-stream\b/.test(headers.accept ?? "") : ["subscriptions/listen", "events/stream"].includes(String(headers["mcp-method"]));
 
+const markdownHeaders = { "content-type": "text/markdown; charset=utf-8", "x-content-type-options": "nosniff", vary: "Accept" };
+
 async function respond(handler: App["default"], platform: boolean, stopping: AbortSignal | undefined, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
@@ -130,14 +131,14 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
       return;
     }
-    const { token, authenticated, authInfo, expiresAt } = admitted;
+    const { authInfo, ...identity } = admitted;
     const gone = new AbortController();
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
-    const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal, abandoned };
+    const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned };
     const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
-    res.on("close", () => {
+    res.once("close", () => {
       if (!res.writableEnded) {
         request.ended = true;
         within(() => { gone.abort(); abandoned.abort(); });
@@ -159,15 +160,19 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
         return;
       }
       const reader = response.body.getReader();
-      const reentered = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          const { done, value } = await within(() => reader.read());
-          if (done) controller.close();
-          else controller.enqueue(value);
+      const pull = () => void within(() => reader.read()).then(
+        ({ done, value }) => {
+          if (stream.destroyed) return;
+          if (!done && !value.byteLength) pull();
+          else stream.push(done ? null : value);
         },
-        cancel: reason => reader.cancel(reason),
+        error => stream.destroy(error),
+      );
+      const stream = new Readable({
+        read: pull,
+        destroy(error, done) { void reader.cancel(error).then(() => done(error), () => done(error)); },
       });
-      await pipeline(Readable.fromWeb(reentered), res).catch(() => {});
+      await pipeline(stream, res).catch(() => {});
     } finally {
       request.ended = true;
       within(() => gone.abort());
@@ -175,28 +180,21 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     return;
   }
   const root = directory && (await webRoot(directory));
-  if (!root || (req.method !== "GET" && req.method !== "HEAD")) return void (await missing(root, url.pathname, req, res));
-  const found = await locate(root, url.pathname);
+  const found = root && (req.method === "GET" || req.method === "HEAD") ? await locate(root, url.pathname) : undefined;
   // A pipelined request has no socket until its turn, and is never told if the client leaves before then.
   if (found && !res.socket) await once(res, "socket");
   const file = found && (await open(found.name).catch(() => undefined));
-  if (!found || !file) return void (await missing(root, url.pathname, req, res));
+  if (!root || !found || !file) return void (await missing(root, url.pathname, req, res));
   try {
     const type = mime.getType(found.name) ?? "application/octet-stream";
-    const contentType = type.startsWith("text/") ? `${type}; charset=utf-8` : type;
-    const headers: Record<string, string> = { "content-type": contentType, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
+    const headers: Record<string, string> = { "content-type": type.startsWith("text/") ? `${type}; charset=utf-8` : type, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
     if (type === "text/html") {
       const twin = found.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
-      const own = await page(root, twin);
-      const authored = own?.index === false ? own.contents : undefined;
+      const own = await locate(root, twin);
+      const authored = own?.index === false ? await readFile(own.name).catch(() => undefined) : undefined;
       if (authored) {
-        const reference = `./${twin.slice(url.pathname.lastIndexOf("/") + 1)}`;
-        Object.assign(headers, { vary: "Accept", link: `<${reference}>; rel="alternate"; type="text/markdown"` });
-        if (prefersMarkdown(req.headers.accept)) {
-          return void res
-            .writeHead(200, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" })
-            .end(authored);
-        }
+        Object.assign(headers, { vary: "Accept", link: `<./${twin.slice(url.pathname.lastIndexOf("/") + 1)}>; rel="alternate"; type="text/markdown"` });
+        if (prefersMarkdown(req.headers.accept)) return void res.writeHead(200, markdownHeaders).end(authored);
       }
     }
     const { size } = await file.stat();
@@ -233,49 +231,42 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
   }
 }
 
-const markdownType = "text/markdown; charset=utf-8";
-
 function prefersMarkdown(accept = ""): boolean {
   const ranges = new Map<string, number>();
   for (const range of accept.toLowerCase().split(",")) {
     const [type = "", ...parameters] = range.split(";").map(part => part.trim());
-    const q = parameters.find(parameter => parameter.startsWith("q="))?.slice("q=".length) ?? "1";
+    const q = parameters.find(parameter => parameter.startsWith("q="))?.slice(2) ?? "1";
     if (!ranges.has(type) && /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q)) ranges.set(type, Number(q));
   }
   const wildcard = ranges.get("text/*") ?? ranges.get("*/*") ?? 0;
-  const named = ranges.get("text/markdown");
-  const markdown = named ?? wildcard;
+  const markdown = ranges.get("text/markdown") ?? wildcard;
   const html = ranges.get("text/html") ?? wildcard;
-  return markdown > 0 && (markdown > html || (markdown === html && named !== undefined));
+  return markdown > 0 && (markdown > html || (markdown === html && ranges.has("text/markdown")));
 }
 
 const tokenForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
-
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-function callerOf(header: string): Caller | undefined {
-  const slash = header.indexOf("/");
-  if (slash < 1 || header.indexOf("/", slash + 1) !== -1) return undefined;
-  const session = header.slice(0, slash);
-  const app = header.slice(slash + 1);
-  try {
-    return { app, session, identifier: callerIdentifier(app, session) };
-  } catch (error) {
-    if (error instanceof RangeError) return undefined;
-    throw error;
-  }
-}
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
   const tokens = req.headersDistinct["txn-token"] ?? [];
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
   if (tokens.length > 1 || callers.length > 1) return undefined;
+  let caller: Caller | undefined;
+  if (callers.length) {
+    const [session, app, extra] = callers[0]!.split("/");
+    if (extra !== undefined || !session || !app) return undefined;
+    try {
+      caller = { app, session, identifier: callerIdentifier(app, session) };
+    } catch (error) {
+      if (error instanceof RangeError) return undefined;
+      throw error;
+    }
+  }
   const [token = ""] = tokens;
   const read = tokens.length ? readToken(token) : {};
-  const caller = callers.length ? callerOf(callers[0]!) : undefined;
-  if (!read || (callers.length && !caller)) return undefined;
+  if (!read) return undefined;
   const { person, expiresAt } = read;
   const client = person ?? (caller && { clientId: `${caller.session}/${caller.app}`, scopes: [], extra: {} });
   const authInfo = client && { token: "", ...client, extra: { ...client.extra, ...(caller && { caller }) } };
@@ -309,11 +300,11 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
  * exporting over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true". Without a provider,
  * context still flows from each request to the calls it makes, and nothing is exported.
  */
-async function setupTelemetry(): Promise<() => Promise<void>> {
+async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   const manager = new AsyncLocalStorageContextManager().enable();
   if (!context.setGlobalContextManager(manager)) manager.disable();
   propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
-  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return async () => {};
+  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;
   // The SDK loads only when it will export, so an app without an endpoint never pays for it.
   const [{ BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
     import("@opentelemetry/sdk-trace"),
@@ -323,56 +314,51 @@ async function setupTelemetry(): Promise<() => Promise<void>> {
   // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, which Holon sets in an app's pod, name the app and its session.
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const provider = new TracerProvider({ resource, spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })] });
-  if (!trace.setGlobalTracerProvider(provider)) {
-    await provider.shutdown();
-    return async () => {};
-  }
-  return () => provider.shutdown().catch((error: unknown) => console.error(error));
+  if (trace.setGlobalTracerProvider(provider)) return () => provider.shutdown().catch((error: unknown) => console.error(error));
+  await provider.shutdown();
 }
+
+type Root = { url: URL; real: string };
 
 function inside(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
   return !isAbsolute(path) && path.split(sep)[0] !== "..";
 }
 
-async function webRoot(directory: URL): Promise<URL> {
+async function webRoot(directory: URL): Promise<Root | undefined> {
+  let base: string;
+  try {
+    base = await realpath(fileURLToPath(directory));
+  } catch {
+    return undefined;
+  }
   const web = new URL("web/", directory);
   try {
-    const base = await realpath(fileURLToPath(directory));
     const target = await realpath(fileURLToPath(web));
-    if (inside(base, target) && (await stat(target)).isDirectory()) return web;
+    if (inside(base, target) && (await stat(target)).isDirectory()) return { url: web, real: target };
   } catch {}
-  return directory;
+  return { url: directory, real: base };
 }
 
-async function page(directory: URL, pathname: string): Promise<{ name: string; contents: Buffer; index: boolean } | undefined> {
-  const found = await locate(directory, pathname);
-  return found && readFile(found.name).then(contents => ({ ...found, contents }), () => undefined);
-}
-
-async function locate(directory: URL, pathname: string): Promise<{ name: string; index: boolean } | undefined> {
+async function locate(root: Root, pathname: string): Promise<{ name: string; index: boolean } | undefined> {
   if (/\/(\.|%2e)/i.test(pathname)) return;
   try {
-    const root = await realpath(fileURLToPath(directory));
-    let name = await realpath(fileURLToPath(new URL(`.${pathname}`, directory)));
+    let name = await realpath(fileURLToPath(new URL(`.${pathname}`, root.url)));
     let info = await stat(name);
     const index = info.isDirectory();
     if (index) {
       name = await realpath(join(name, "index.html"));
       info = await stat(name);
     }
-    if (!inside(root, name) || !info.isFile()) return;
-    return { name, index };
-  } catch {
-    return undefined;
-  }
+    if (inside(root.real, name) && info.isFile()) return { name, index };
+  } catch {}
 }
 
-async function missing(directory: URL | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
+async function missing(root: Root | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
   closeUnread(req, res);
   if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
-  const home = directory && (await page(directory, "/index.md"));
+  const home = root && (await locate(root, "/index.md"));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
-  const next = home ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
-  res.writeHead(404, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
+  const next = home?.index === false ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
+  res.writeHead(404, markdownHeaders).end(`# Not found\n\nThere is no page at this address.${next}\n`);
 }
