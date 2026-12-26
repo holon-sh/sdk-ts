@@ -378,7 +378,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
     const description = [whole.parent, named, declared].map(node => docOf(documented(node))).find(Boolean);
     if (!description) refuse(name, "needs a doc comment directly above it");
-    const signature: Signature = { description: description ?? "" };
+    const signature: Signature = { description: description ?? "", ...(whole !== call && { task: true }) };
 
     const parameters = callable.getParameters().flatMap((parameter, index) => {
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(callable, index)];
@@ -420,9 +420,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const found: Record<string, Signature> = {};
   const calls = new Map(callsIn(source));
   for (const [call, callee] of calls) {
-    const declares = (callee: Api.Type | undefined) => [reads, writes, fn].includes(callee);
-    if (callee === wrapper && !declares(calls.get(call.arguments[0] as Ast.CallExpression))) refused.add(`${lineOf(call)}: task goes around the call that declares its function; write task(app.fn.write(...), { get })`);
-    if (!declares(callee)) continue;
+    if (![reads, writes, fn].includes(callee)) continue;
     const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     reading = call;

@@ -378,7 +378,7 @@ test("a function that its app cannot run is refused at its line", async t => {
     ["it = app.fn.write((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it: app\.fn\.write has no option now, because only a read can be an event source/],
     ['it = task(app.fn.read((_: { since?: Cursor }): string => "", { now: () => null }), { get: (): TaskState<{ rows: { id: string }[] }> => ({ status: "working" }) })', /it has now, so it returns rows at once and not the id of a task/],
     ["it = task((() => {}) as never, { get: (): null => null })", /task takes a function that app\.fn has declared/],
-    [`it = app.fn.read((): string => ""), later = task(it, { get: (): null => null })`, /task goes around the call that declares its function/],
+    ["it = task(before as never, { get: (): null => null })", /shared: task goes around the call that declares its function/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],

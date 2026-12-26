@@ -199,11 +199,13 @@ export function task(declared: object, tasks: Tasks<unknown>): object {
   return declared;
 }
 
-/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
+/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, whether `task` goes around it, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
 export interface Signature {
   description: string;
   /** Whether every form of its input takes `since?: Cursor`. */
   cursor?: boolean;
+  /** Whether its declaration stands in a call of `task`, so that its output is that of the completed task. */
+  task?: boolean;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
   maxInlineBytes?: number;
@@ -562,6 +564,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     return { structuredContent, content: told };
   };
   const start = (task: Tasks<unknown>): void => {
+    if (!signature.task) throw new TypeError(`${name}: task goes around the call that declares its function; write task(app.fn.write(...), { get })`);
     if (now) throw new TypeError(`${name} has now, so it returns rows at once and not the id of a task`);
     const asking = async <T>(what: string, effect: Effect, ask: () => Awaitable<T>): Promise<T> => {
       try {
