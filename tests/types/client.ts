@@ -51,7 +51,7 @@ export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: t
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
 export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
 const state = await exporting.status();
-export const progress: string | undefined = state.done ? state.value.url : state.message;
+export const done: string | undefined = state.done ? state.value.url : undefined;
 export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();
 await apps.reports.orders.watch({}, ({ ids }) => { ids.length satisfies number; }, { signal: AbortSignal.timeout(1000) });

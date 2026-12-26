@@ -95,7 +95,7 @@ export async function start(t: TestContext, app: App, variables: Record<string, 
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-interface Kept { status: string; result?: object; error?: object; statusMessage?: string; cancelled?: boolean }
+interface Kept { status: string; result?: object; error?: object; cancelled?: boolean }
 
 /** What Holon's endpoint does for the tasks of apps, at `/<name>/mcp` over HTTP: it holds one plain call to the app for each task. */
 export async function holon(t: TestContext, apps: Record<string, string>) {

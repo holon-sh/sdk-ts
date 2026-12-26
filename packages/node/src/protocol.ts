@@ -15,8 +15,6 @@ export const NOW = "sh.holon/now";
 export const TASK = "sh.holon/task";
 /** In the `_meta` of the call that Holon makes for a task, the task's id. A `tasks/cancel` of it aborts the call's signal, and the call is still answered once the function has returned. */
 export const RUN = "sh.holon/run";
-/** The `data.reason` of the refusal to start as a task what is not one. */
-export const NOT_A_TASK = "not_a_task";
 /** In the `_meta` of an error result, `true` says that the function crashed, so that the same call may work later. Without it the function refused. */
 export const FAILED = "sh.holon/failed";
 
@@ -97,23 +95,15 @@ export class ToolError extends Error {
   }
 }
 
-/** Thrown for a task that has no answer and never will have one, so its id can be forgotten. The message says why: somebody cancelled it, a crash or a deploy cut it, it ran for too long, its result was too large to keep, or Holon has no such task of this caller. As a `ToolError` it reaches the caller of a function that does not catch it. */
-export class TaskEnded extends ToolError {
-  override name: string = "TaskEnded";
-  /** Whether somebody cancelled it. How much the function did before it ended is unknown either way. */
-  readonly cancelled: boolean;
-  constructor(message: string, { cancelled = false, cause }: { cancelled?: boolean; cause?: unknown } = {}) {
-    super(message, { cause });
-    this.cancelled = cancelled;
-  }
-}
-/** Thrown by `start` when too many tasks are running, before the function runs. As a `ToolError` it reaches the caller of a function that does not catch it. */
+/** Thrown for a task that has no answer and never will have one, so its id can be forgotten. The message says why: a crash or a deploy cut it, it ran for too long, its result was too large to keep, or Holon has no such task of this caller. A function that does not catch it passes the message on. */
+export class TaskEnded extends ToolError { override name: string = "TaskEnded"; }
+/** Thrown for a task that somebody cancelled, once its function has returned. */
+export class TaskCancelled extends TaskEnded { override name: string = "TaskCancelled"; }
+/** Thrown by `start` when too many tasks are running, before the function runs. */
 export class TaskLimitError extends ToolError { override name: string = "TaskLimitError"; }
-/** Thrown by `start` when the function is not a task, before it runs: its app no longer marks it, or nothing in front of the app keeps tasks. */
-export class NotATask extends Error { override name: string = "NotATask"; }
 
-/** What a task has come to: what its function returned, or what the function last said of its progress. */
-export type TaskStatus<Out> = { done: true; value: Out } | { done: false; message?: string };
+/** Whether a task has ended, and then what its function returned. */
+export type TaskStatus<Out> = { done: true; value: Out } | { done: false };
 /** A function that was started as a task: its id, and what to ask about it. The work goes on whoever holds this. */
 export interface Task<Out> {
   /** The task's id, to keep and give to the function's `task` later. */
@@ -212,7 +202,7 @@ export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, op
 
 /** What a function marked `task: true` has beside its call. */
 export interface Startable<I, O> {
-  /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
+  /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. */
   readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;
   /** The task that `start` gave this id, without asking whether it exists. */
   readonly task: (id: string) => Task<O>;

@@ -13,6 +13,7 @@ import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } 
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { callerIdentifier, type Caller } from "./context.js";
+import { keepIdentity } from "./ext/platform.node.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
@@ -135,6 +136,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal, abandoned };
+    keepIdentity(request).catch(() => {});
     const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.on("close", () => {

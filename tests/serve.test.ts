@@ -6,7 +6,7 @@ import { Agent, createServer, request, type IncomingMessage } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
-import { json } from "node:stream/consumers";
+import { text } from "node:stream/consumers";
 import { setImmediate as turn, setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
@@ -354,24 +354,31 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
   assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
 });
 
-test("a subscription made for a caller ends with an error when it has to connect again after their identity has expired", { timeout: 10000 }, async t => {
-  // This server ends a stream as soon as it has confirmed the subscription.
-  environment(t, { PEER_MCP_URL: await listen(t, createServer(async (req, res) => {
-    const { id, method } = await json(req) as { id: number; method: string };
-    const active = { method: "notifications/events/active", params: { cursor: "1", heartbeatMs: 1000, _meta: { "io.modelcontextprotocol/subscriptionId": id } } };
-    const listed = { id, result: { resultType: "complete", events: [{ name: "room.said", delivery: ["push"], inputSchema: { type: "object" }, payloadSchema: {} }] } };
-    res.writeHead(200, { "content-type": "text/event-stream" }).end(`data: ${JSON.stringify({ jsonrpc: "2.0", ...(method === "events/list" ? listed : active) })}\n\n`);
-  })) });
-  const { peer } = createApps(identity, { peer: null });
-  const { now } = Date;
-  const expired = { name: "ToolError", message: /^The caller's identity has expired/ };
-  await during(t, signedIn("alice"), async () => {
-    const subscription = await peer.events.subscribe("room.said", {});
-    t.mock.method(Date, "now", () => now() + 3_600_000);
-    await assert.rejects(subscription[Symbol.asyncIterator]().next(), expired);
-    assert.equal(subscription.cursor, "1");
-    await assert.rejects(peer.events.subscribe("room.said", {}), expired);
+test("a call that goes on keeps its caller's identity for as long as Holon exchanges it, and a subscription ends with it", { timeout: 10000 }, async t => {
+  const { ping, received } = await dependency(t);
+  const [first, next] = [2, 60].map(seconds => signedIn("alice", Date.now() / 1000 + seconds)["x-holon-context"]);
+  const asked: string[] = [];
+  const platform = await listen(t, createServer(async (req, res) => {
+    const body = await text(req);
+    if (req.url !== "/auth/token") {
+      const { id, method } = JSON.parse(body);
+      const events = method === "events/list" ? [{ name: "said", delivery: ["poll"], inputSchema: { type: "object" }, payloadSchema: {} }] : [];
+      return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", events, cursor: "1" } }));
+    }
+    asked.push(body);
+    res.writeHead(asked.length === 1 ? 200 : 400).end(JSON.stringify({ access_token: next, expires_in: 2 }));
+  }));
+  environment(t, { HOLON_APPS_URL: new URL(platform).origin, ROOM_MCP_URL: platform });
+  await during(t, { "x-holon-context": first! }, async () => {
+    await pause(1500);
+    await ping();
+    assert.deepEqual(received(), [`- - ${next} Bearer peer-secret`]);
+    const subscription = await createApps(identity, { room: null }).room.events.subscribe("said", {});
+    const ended = { name: "ToolError", message: /^The caller's identity has expired/ };
+    await assert.rejects(subscription[Symbol.asyncIterator]().next(), ended);
+    await assert.rejects(ping(), ended);
   });
+  assert.equal(asked[0], `${new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: first!, subject_token_type: "urn:ietf:params:oauth:token-type:jwt" })}`);
 });
 
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {

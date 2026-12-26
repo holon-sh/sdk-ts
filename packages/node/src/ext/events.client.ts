@@ -1,7 +1,7 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { fetchEndpoint } from "#platform";
 import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
-import { ToolError, type CallOptions, type EventOccurrence, type EventType, type Protocol, type SubscribeOptions, type Subscription, type Untyped } from "../protocol.js";
+import { ToolError } from "../protocol.js";
+import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
 export function events(link: EndpointLink, contract: Contract | null, expect: Expect): Protocol<Untyped>["events"] {
@@ -31,15 +31,12 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const resolved = link.endpoint(true);
     const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    // The extension connects again after any error of `fetch`, and a request that this app refuses to send stays refused.
     const refused = new AbortController();
-    const fetch: typeof globalThis.fetch = (input, init) => (resolved.fetch ?? fetchEndpoint)(input, init).catch((error: unknown) => {
-      if (error instanceof ToolError) refused.abort(error);
-      throw error;
-    });
     const stopSignal = scopedSignal(signal, scopeSignal, callSignal, refused.signal);
     const ext = new EventsClientExtension();
-    const connection = link.connect({ ...resolved, fetch }, { extensions: [ext] });
+    const connection = link.connect(resolved, { extensions: [ext] });
+    // The extension would connect again for ever once the caller's identity has expired.
+    connection.client.onerror = error => { if (error instanceof ToolError) refused.abort(error); };
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {

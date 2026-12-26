@@ -1,16 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { text } from "node:stream/consumers";
-import { setTimeout as pause } from "node:timers/promises";
 import { ProtocolError } from "@modelcontextprotocol/client";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, ToolError, type Context } from "holon-sh/app";
-import { bindApps, createApps, NotATask, TaskEnded, TaskLimitError, type AppClient, type Untyped } from "holon-sh/runtime";
-import { connectClient, environment, holon, listen, scripted, start } from "./helpers.ts";
+import { bindApps, createApps, TaskCancelled, TaskEnded, TaskLimitError, type AppClient, type Untyped } from "holon-sh/runtime";
+import { environment, holon, scripted, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -191,8 +188,6 @@ test("a function started as a task goes on by itself, and its handle collects wh
   const { client, kept } = await running(t);
   const started = await client.report.start({ store: "sf" });
   assert.deepEqual(await started.status(), { done: false });
-  kept.get(started.id)!.statusMessage = "Reading orders";
-  assert.deepEqual(await started.status(), { done: false, message: "Reading orders" });
 
   const waiting = new AbortController();
   const wait = started.result({ signal: waiting.signal });
@@ -217,10 +212,7 @@ test("a start is refused, or asks its question, before there is a task", { timeo
   assert.equal(await cleared.result(), "cleared");
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
-  const refused = await alone.report.start({ store: "sf" }).catch((error: unknown) => error);
-  assert.ok(refused instanceof NotATask);
-  assert.match(refused.message, /^reports\.report: report cannot be started as a task here/);
-  await assert.rejects(alone.count.start(), { name: "NotATask" });
+  await assert.rejects(alone.report.start({ store: "sf" }), /report cannot be started as a task here/);
   assert.deepEqual(steps, []);
 });
 
@@ -229,7 +221,7 @@ test("a cancelled task ends when its function has returned, and as completed whe
   const { client, direct } = await running(t);
   const cut = await client.report.start({ store: "sf" });
   await cut.cancel();
-  await assert.rejects(cut.result(), { name: "TaskEnded", cancelled: true, message: "reports.report: the task was cancelled" });
+  await assert.rejects(cut.result(), { name: "TaskCancelled", message: "reports.report: the task was cancelled" });
   assert.deepEqual(steps, ["began sf"]);
 
   const stubborn = await client.report.start({ store: "stubborn" });
@@ -240,7 +232,7 @@ test("a cancelled task ends when its function has returned, and as completed whe
   const storing = await client.store.start();
   assert.equal(steps.at(-1), "began store");
   await storing.cancel();
-  await assert.rejects(storing.result(), { name: "TaskEnded", cancelled: true });
+  await assert.rejects(storing.result(), { name: "TaskCancelled" });
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
   await assert.rejects(alone.tasks.cancel(cut.id), { code: -32602 });
@@ -257,7 +249,7 @@ test("a task without an answer throws a TaskEnded, and one that failed throws wh
   };
   for (const reason of ["interrupted", "timed_out", "too_large", "one of a later Holon"]) {
     const ended = await failed(-32603, { reason });
-    assert.ok(ended instanceof TaskEnded && !ended.cancelled);
+    assert.ok(ended instanceof TaskEnded && ended instanceof ToolError && !(ended instanceof TaskCancelled));
     assert.equal(ended.message, "reports.report: It ended.");
   }
   for (const [code, data] of [[-32001, { status: 403 }], [-32603, undefined]] as const) {
@@ -265,77 +257,8 @@ test("a task without an answer throws a TaskEnded, and one that failed throws wh
     assert.ok(ProtocolError.isInstance(own) && own.code === code);
     assert.deepEqual(own.data, data);
   }
-  for (const [id, message] of [["task-0", /Task not found/], ["", /no task has an empty id/]] as const) {
-    const unknown = client.report.task(id);
-    for (const ask of [unknown.status, unknown.result, unknown.cancel]) {
-      await assert.rejects(ask(), (error: unknown) => error instanceof TaskEnded && !error.cancelled && message.test(error.message));
-    }
-  }
-});
-
-const shop = new App({ name: "com.example/shop", version: "1.0.0", description: "Shop" });
-const required = createApps({ name: "shop", version: "1" }, { reports: contract });
-/** The rows of a report, or null while it still runs. */
-const getReport = shop.fn.read(async ({ id }: { id: string }): Promise<{ rows: number | null }> => {
-  const state = await required.reports.report.task(id).status();
-  return { rows: state.done ? (state.value as { rows: number }).rows : null };
-});
-
-test("why a task has no answer reaches the caller of a function that collects it for them", { timeout: 20_000 }, async t => {
-  t.mock.method(console, "error", () => {});
-  const { client, direct, kept, url } = await running(t);
-  environment(t, { REPORTS_MCP_URL: direct, HOLON_APPS_URL: url });
-  const { shop: person } = bindApps({ name: "person", version: "1" }, { shop: null }, { shop: { endpoint: `${await start(t, { default: shop })}/mcp` } });
-  const collect = (id: string) => person.tools.call({ name: "getReport", arguments: { id } }).then(({ content }) => content);
-  const said = (text: string) => [{ type: "text", text }];
-  const run = await client.report.start({ store: "sf" });
-  assert.deepEqual(await collect(run.id), said('{"rows":null}'));
-  await run.cancel();
-  await run.result().catch(() => {});
-  assert.deepEqual(await collect(run.id), said("reports.report: the task was cancelled"));
-  assert.deepEqual(await collect("task-0"), said("reports.report: Task not found"));
-  // What the other app says of itself is still for the log.
-  kept.set("task-x", { status: "failed", error: { code: -32001, message: "The password of the store is wrong." } });
-  assert.match(JSON.stringify(await collect("task-x")), /getReport failed/);
-});
-
-/** Calls another app until that fails. */
-const callUntilRefused = shop.fn.read(async (): Promise<{ never: string }> => {
-  for (;;) {
-    await pause(200);
-    await required.reports.count();
-  }
-}, { task: true });
-
-test("a task goes on as its caller while Holon renews their identity, and a plain call does not", { timeout: 20_000 }, async t => {
-  const signedIn = (seconds: number) => `e30.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds, principal: { iss: "https://issuer.example", sub: "ana" } })).toString("base64url")}.signature`;
-  const renewed = signedIn(60);
-  const asked: string[] = [];
-  let seen: string | undefined;
-  const platform = await listen(t, createServer(async (req, res) => {
-    const body = await text(req);
-    const answer = (status: number, json: object) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
-    if (req.url !== "/auth/token") {
-      seen = String(req.headers["x-holon-context"]);
-      return void answer(200, { jsonrpc: "2.0", id: JSON.parse(body).id, result: { resultType: "complete", content: [], structuredContent: { count: 1 } } });
-    }
-    const { subject_token, ...form } = Object.fromEntries(new URLSearchParams(body));
-    asked.push(subject_token!);
-    if (JSON.stringify(form) !== JSON.stringify({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token_type: "urn:ietf:params:oauth:token-type:jwt" })) return void answer(400, { error: "invalid_request" });
-    // The second time, the task has been cancelled.
-    if (subject_token === renewed) return void answer(400, { error: "invalid_request" });
-    answer(200, { access_token: renewed, issued_token_type: "urn:ietf:params:oauth:token-type:jwt", token_type: "N_A", expires_in: 2 });
-  }));
-  environment(t, { REPORTS_MCP_URL: platform, HOLON_APPS_URL: new URL(platform).origin });
-  const endpoint = `${await start(t, { default: shop }, { HOLON_PLATFORM: "1" })}/mcp`;
-  for (const [_meta, last] of [[undefined, undefined], [{ "sh.holon/run": "run-1" }, renewed]] as const) {
-    const first = signedIn(3);
-    const client = await connectClient(t, endpoint, { headers: { "x-holon-context": first } });
-    const { content } = await client.callTool({ name: "callUntilRefused", arguments: {}, _meta });
-    assert.match(JSON.stringify(content), /The caller's identity has expired/);
-    assert.equal(seen, last ?? first);
-    assert.deepEqual(asked.slice(0, 2), last ? [first, renewed] : []);
-  }
+  const unknown = client.report.task("task-0");
+  for (const ask of [unknown.status, unknown.result, unknown.cancel]) await assert.rejects(ask(), { name: "TaskEnded", message: /Task not found/ });
 });
 
 test("a wait for a task outlasts a server that is away for a while, and a start tells its limit", { timeout: 20_000 }, async t => {
@@ -358,7 +281,7 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
   await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.message === "packer.pack: Too many tasks");
-  await assert.rejects(pack.start({}), (error: unknown) => !(error instanceof NotATask) && /^Error: packer\.pack ran, but not as a task/.test(String(error)));
+  await assert.rejects(pack.start({}), (error: unknown) => /^Error: packer\.pack ran, but not as a task/.test(String(error)));
 });
 
 test("on Holon an app starts another app's task through Holon, as the caller it acts for, and calls it directly", { timeout: 20_000 }, async t => {

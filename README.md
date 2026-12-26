@@ -160,34 +160,7 @@ export const stopExport = app.fn.write(
 
 The id works for the same person through the same app, in any process.
 
-`result` and `status` throw what a call of the function throws, such as a `ToolCallError` when it failed. A task that has no answer, and never will have one, throws a `TaskEnded`, and its id can be forgotten. The message says why:
-
-- Somebody cancelled it. `cancelled` is `true` then, and `false` for the others.
-- A crash, a deploy or a restart cut it, or it ran for too long. What it did before that is unknown, and nobody runs it again.
-- Its result is too large to keep.
-- Holon has no such task for you: its result expired, or someone else started it.
-
-A `TaskEnded` is a `ToolError`, which reaches the caller of a function that does not catch it. So `getExport` above needs no code for it: its caller reads, for example, "reports.exportOrders: the task was cancelled". To do something else, catch it:
-
-```ts
-// shop/server.ts, continued
-import { TaskEnded } from "holon-sh/runtime";
-
-/** The id of an export, or of a new one if that one was cut. */
-export const restartExport = app.fn.write(
-  async ({ exportId, store }: { exportId: string; store: string }): Promise<{ exportId: string }> => {
-    try {
-      await apps.reports.exportOrders.task(exportId).status();
-      return { exportId };
-    } catch (error) {
-      if (!(error instanceof TaskEnded) || error.cancelled) throw error;
-      return startExport({ store });
-    }
-  },
-);
-```
-
-`start` throws a `TaskLimitError` when too many tasks are running, and a `NotATask` when the function is not a task. Nothing ran then.
+`result` and `status` throw what a call of the function throws. A task that has no answer, and never will have one, throws a `TaskEnded` from `holon-sh/runtime`. Its message says why: somebody cancelled it (the error is then a `TaskCancelled`), a crash, a deploy or the time limit cut it, its result is too large to keep, or Holon has no such task for you. What a cut task did before is unknown, and nobody runs it again. A caller of `getExport` above reads that message, because a function that does not catch a `TaskEnded` passes it on.
 
 Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task can call other apps as the person who started it until it ends or is cancelled.
 

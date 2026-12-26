@@ -58,28 +58,17 @@ export async function fetchEndpoint(input: string | URL | Request, init: Request
   return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
-/**
- * Keeps the identity of whoever a task runs for until the task ends. Holon signs one for a few minutes, and exchanges it
- * for the next as long as the task runs ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1)).
- */
-export async function keepIdentity(request: Answering, ended: AbortSignal): Promise<void> {
-  const holon = process.env.HOLON_APPS_URL?.replace(/\/$/, "");
-  const left = () => (request.expiresAt ?? 0) * 1000 - Date.now();
-  while (holon && request.token && left() > 0) {
-    try {
-      // Halfway, which leaves time to ask again.
-      await sleep(Math.max(1000, left() / 2), undefined, { signal: ended, ref: false });
-      const body = new URLSearchParams({
-        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-        subject_token: request.token,
-        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-      });
-      const response = await fetchEndpoint(`${holon}/auth/token`, { method: "POST", body, signal: AbortSignal.any([ended, AbortSignal.timeout(10_000)]) });
-      const issued = await response.json() as { access_token: string; expires_in: number };
-      if (response.ok) Object.assign(request, { token: issued.access_token, expiresAt: Date.now() / 1000 + issued.expires_in });
-    } catch {
-      if (ended.aborted) return;
-    }
+/** Exchanges the identity of a call that goes on for the next one, which Holon gives only while the call is a task that runs ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1)). */
+export async function keepIdentity(request: Answering): Promise<void> {
+  const { signal } = request;
+  for (let left; (left = (request.expiresAt ?? 0) * 1000 - Date.now()) > 0;) {
+    await sleep(Math.max(1000, left / 2), undefined, { signal, ref: false });
+    const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: request.token, subject_token_type: "urn:ietf:params:oauth:token-type:jwt" });
+    const response = await fetchEndpoint(`${process.env.HOLON_APPS_URL}/auth/token`, { method: "POST", body, signal }).catch(() => undefined);
+    if (response?.status === 400) return;
+    if (!response?.ok) continue;
+    const { access_token, expires_in } = await response.json() as { access_token: string; expires_in: number };
+    Object.assign(request, { token: access_token, expiresAt: Date.now() / 1000 + expires_in });
   }
 }
 
