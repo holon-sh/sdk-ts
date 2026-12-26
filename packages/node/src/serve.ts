@@ -33,15 +33,13 @@ export async function load(entry: string): Promise<App> {
   return { default: app.default, frontend: app.frontend };
 }
 
-// Holon gives a pod 60 seconds to stop, of which it waits 5 before SIGTERM.
+// Holon gives a pod 60 seconds to stop, of which it waits 5 before SIGTERM, and the calls this cuts need a moment to clean up.
 const DRAIN_MS = 50_000;
-const CLEANUP_MS = 3_000;
 
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
  * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM. It then takes no more requests, ends the
- * streams that clients reopen, and exits once the calls in flight have been answered. After 50 seconds it aborts those that
- * are left, and gives them 3 seconds to clean up.
+ * streams that clients reopen, and exits once the calls in flight have been answered, or cuts them after 50 seconds.
  */
 export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
@@ -78,20 +76,16 @@ export async function serve(app: App): Promise<Server> {
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
     await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
-    if (interrupted) await sleep(CLEANUP_MS); // closing the app aborted those calls, and their functions may still clean up
+    if (interrupted) await sleep(3000); // their functions clean up
     await closing;
     await shutdownTelemetry();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
     process.exit();
   };
   process.once("SIGTERM", stop);
-  // Node ends a process for a rejection that nobody awaited, and this one also holds the calls of every other caller.
-  const forgotten = (error: unknown) => console.error(error);
-  process.on("unhandledRejection", forgotten);
   server.once("close", () => {
     leavePlatform?.();
     process.off("SIGTERM", stop);
-    if (!stopping.signal.aborted) process.off("unhandledRejection", forgotten); // else the functions may still clean up
   });
   const { port } = server.address() as AddressInfo;
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;

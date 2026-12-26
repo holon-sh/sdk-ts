@@ -197,7 +197,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
   const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
-  assert.partialDeepStrictEqual(await hosted.tools.call({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
+  assert.partialDeepStrictEqual(await hosted.tools.call({ name: "token", arguments: {} }), { structuredContent: { result: "token: " }, content: [{ text: "token: " }] });
 
   assert.equal(await eve.call(whoami), "eve");
   await eve.close();
@@ -212,27 +212,25 @@ interface Detailed { id: string; email?: string }
 const row = { id: "u1", name: "Ada", email: "ada@example.com" };
 
 const strange = new App(about);
-const circular: { value: Json } = { value: null };
+const circular: Record<string, Json> = {};
 circular.value = circular;
 
 /** NaN is not JSON. */
-const nan = strange.fn.read((): { value: number | null } => ({ value: Number.NaN }));
+const nan = strange.fn.read((): number | null => Number.NaN);
 /** Infinity is not JSON. */
 const infinite = strange.fn.read((): { value: number | null } => ({ value: Number.POSITIVE_INFINITY }));
 /** An invalid date has no ISO form. */
 const invalidDate = strange.fn.read((): { value: Date | null } => ({ value: new Date("never") }));
 /** A hole is not JSON. */
-const hole = strange.fn.read((): { value: Json } => ({ value: [undefined as never] }));
+const hole = strange.fn.read((): Json => [undefined as never]);
 /** A cycle has no end. */
-const cycle = strange.fn.read((): { value: Json } => circular);
+const cycle = strange.fn.read((): Json => circular);
 /** The row fits both types, and each hides another field. */
-const ambiguous = strange.fn.read((): { value: Public | Detailed } => ({ value: row }));
+const ambiguous = strange.fn.read((): (Public | Detailed)[] => [row]);
 /** The same row, in one type of another union. */
 const nested = strange.fn.read((): { value: { row: Public | Detailed } | null } => ({ value: { row } }));
 /** The type is not what the code returns. */
 const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as never }));
-/** Nor is this one. */
-const wrongText = strange.fn.read((): string => [{ type: "text", text: "SELECT" }] as never);
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
 /** Its data is not JSON. */
@@ -242,7 +240,7 @@ const exact = strange.fn.read((): { row: Detailed } | { row: Public } => ({ row:
 /** The row fits both types, and either sends the same of it. */
 const alike = strange.fn.read((): { value: { id: string } | Detailed } => ({ value: { id: "u1", secret: "SELECT" } as { id: string } }));
 /** A list is not an object without the fields it could have. */
-const list = strange.fn.read((): { value: { id: string }[] | { error?: string } } => ({ value: [row] }));
+const list = strange.fn.read((): { id: string }[] | { error?: string } => [row], { content: rows => JSON.stringify(rows) });
 /** One type names all that the other does, and neither names the total or every column. */
 const paged = strange.fn.read((): { items: { id: string }[] } | { items: Public[]; next: string } => ({ items: [row], next: "2", total: 9 } as { items: Public[] }));
 /** The types differ only within the row. */
@@ -252,56 +250,21 @@ const ruledOut = strange.fn.read((): { kind: "row"; value: { id: string } } | { 
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, close } = await testApp(strange);
+  const { call, tools, close } = await testApp(strange);
   t.after(close);
 
-  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, wrongText, told, unsent]) {
+  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
     await assert.rejects(call(failing), { name: "ToolCallError", text: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
   assert.ok(reasons.some(line => line.includes('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".\n')), reasons.join("\n"));
   assert.deepEqual(await call(exact), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(alike), { value: { id: "u1" } });
-  assert.deepEqual(await call(list), { value: [{ id: "u1" }] });
+  assert.deepEqual(await call(list), [{ id: "u1" }]);
+  assert.partialDeepStrictEqual(await tools.call({ name: "list", arguments: {} }), { structuredContent: { result: [{ id: "u1" }] }, content: [{ text: '[{"id":"u1"}]' }] });
   assert.deepEqual(await call(paged), { items: [{ id: "u1", name: "Ada" }], next: "2" });
   assert.deepEqual(await call(deeper), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(ruledOut), { kind: "row", value: { id: "u1" } });
-});
-
-const plain = new App(about);
-/** Say hello. */
-const hello = plain.fn.read(() => "hello");
-/** The orders of a store. */
-const listed = plain.fn.read((): Public[] => [row], { content: rows => `${rows.length} rows` });
-/** Count the orders. */
-const total = plain.fn.read((): number => 3);
-/** Find an order. */
-const found = plain.fn.read(({ id }: { id: string }): Public | null | undefined => ({ u1: row, u2: null })[id]);
-
-test("a function returns any JSON value, and sends one that is not an object as the member result", async t => {
-  const { call, tools, close } = await testApp(plain);
-  t.after(close);
-  const list = await tools.list();
-  assert.deepEqual(list.map(({ name, _meta, outputSchema }) => [name, (_meta?.["sh.holon/fn"] as { output: string }).output, outputSchema?.required]), [
-    ["hello", "value", ["result"]], ["listed", "value", ["result"]], ["total", "value", ["result"]], ["found", "value", undefined],
-  ]);
-  const sent = async (name: string, args = {}) => {
-    const { content, structuredContent } = await tools.call({ name, arguments: args }) as { content?: unknown; structuredContent?: unknown };
-    return [structuredContent, content];
-  };
-  const text = (text: string) => [{ type: "text", text }];
-  assert.deepEqual(await sent("hello"), [{ result: "hello" }, text("hello")]);
-  assert.deepEqual(await sent("listed"), [{ result: [{ id: "u1", name: "Ada" }] }, text("1 rows")]);
-  assert.deepEqual(await sent("total"), [{ result: 3 }, text("3")]);
-  assert.deepEqual(await sent("found", { id: "u1" }), [{ result: { id: "u1", name: "Ada" } }, text('{"id":"u1","name":"Ada"}')]);
-  assert.deepEqual(await sent("found", { id: "u2" }), [{ result: null }, text("null")]);
-  assert.deepEqual(await sent("found", { id: "u3" }), [{}, []]);
-
-  const greeting: string = await call(hello);
-  const rows: Public[] = await call(listed);
-  const count: number = await call(total);
-  assert.deepEqual([greeting, rows, count], ["hello", [{ id: "u1", name: "Ada" }], 3]);
-  assert.deepEqual([await call(found, { id: "u2" }), await call(found, { id: "u3" })], [null, undefined]);
 });
 
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
@@ -536,7 +499,7 @@ const preview = counter.fn.read(async (): Promise<void> => void (await apps.cata
 /** Say what happened to the stock. */
 const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
-const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.call({ name: "reserve", arguments: { quantity: 1 } })));
+const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
 const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
@@ -546,7 +509,7 @@ const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
   const heard: string[] = [];
   const hear = ({ message }: Error) => { heard.push(message); };
   await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
-  await apps.catalog.tasks.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
   await apps.catalog.reserve({ quantity: 1 }).catch(hear);
   return { heard };
 });

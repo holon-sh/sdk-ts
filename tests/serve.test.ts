@@ -422,16 +422,6 @@ test("an environment-bound subscription or watch ends with its signed-in request
   await assert.rejects(stalled.settled, /after its request has ended/);
 });
 
-test("a rejection that a function did not await is logged, and the app goes on", { timeout: 10000 }, async t => {
-  const root = temporary(t);
-  writeFileSync(join(root, "app.mjs"), "export default { async fetch() { void Promise.reject(new Error('forgotten')); return new Response('ok'); } };");
-  const { origin } = await spawnServe(t, join(root, "app.mjs"));
-  for (let call = 0; call < 3; call++) {
-    assert.equal(await (await fetch(`${origin}/mcp`, { method: "POST", body: "{}" })).text(), "ok");
-    await pause(20);
-  }
-});
-
 test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
@@ -450,7 +440,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.deepEqual(await exited, [0, null]);
 });
 
-test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds, which has 3 more to clean up", { timeout: 10000 }, async t => {
+test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds, with 3 more to clean up", { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   syncBuiltinESMExports();
   t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
@@ -476,7 +466,6 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
     const { closed } = await (await connectClient(t, `${origin}/mcp`)).listen({ toolsListChanged: true });
     exited.resetCalls();
     const exit = new Promise<void>(resolve => exited.mockImplementation((() => resolve()) as typeof process.exit));
-    const listening = process.listenerCount("unhandledRejection");
     process.emit("SIGTERM");
     await closed;
     t.mock.timers.tick(49_999);
@@ -486,7 +475,7 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
       t.mock.timers.tick(1);
       await assert.rejects(working);
       for (let turns = 0; turns < 50; turns++) await turn();
-      assert.deepEqual([signal.aborted, exited.callCount(), process.listenerCount("unhandledRejection")], [true, 0, listening]);
+      assert.deepEqual([signal.aborted, exited.callCount()], [true, 0]);
       t.mock.timers.tick(3_000);
     } else {
       answer.resolve();

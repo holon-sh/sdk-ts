@@ -38,7 +38,7 @@ export const reminder: ToolCall = apps.asApp().notes.remind.prepare({ at: "09:00
 export const listing: ToolCall = apps.mail.tools.prepare({ name: "tasks", arguments: { list: "inbox" } });
 export const recap: ToolCall = apps.notes.tools.prepare({ name: "events", arguments: { since: "monday" } });
 export const open: ToolResult<{ open: number }> = await apps.mail.tools.call({ name: "tasks", arguments: { list: "inbox" } });
-export const started: ToolResult<{ threads: string[] }> | CreateTaskResult = await apps.mail.tasks.call({ name: "search", arguments: { query: "invoices" } });
+export const started: ToolResult<{ threads: string[] }> | CreateTaskResult = await apps.mail.tasks.start({ name: "search", arguments: { query: "invoices" } });
 export const { count }: { count: number } = await apps.mail.resources["mail://unread"].read();
 for await (const { data } of await apps.mail.events.subscribe("mail.arrived", { folder: "inbox" })) data.subject satisfies string;
 await apps.actAs("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });

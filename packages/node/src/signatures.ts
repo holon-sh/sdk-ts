@@ -51,7 +51,7 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   maxItems: { on: "array", schema: values => ({ maxItems: Math.min(...values.map(Number)) }) },
   accept: { on: "file", schema: accept => ({ accept }) },
   maxSize: { on: "file", schema: values => ({ maxSize: Math.min(...values.map(Number)) }) },
-  cursor: { on: "string", schema: () => ({ description: "The id of the last row the caller has" }) },
+  cursor: { on: "string", schema: () => ({}) },
   format: {
     on: "string",
     schema: ([format, ...others]) => {
@@ -205,8 +205,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const isHidden = (node: Ast.Node | undefined) =>
     Boolean(node && (ast.isPropertyDeclaration(node) || ast.isParameterDeclaration(node)) && ast.getCombinedModifierFlags(node) & (ast.ModifierFlags.Private | ast.ModifierFlags.Protected));
 
-  /** The schema of an argument, which is an object, or when `sending` that of a result, in which `value` says that a member `result` holds what is not simply an object. */
-  function objectOf(root: Api.Type, place: string, sending: boolean): { schema: JsonSchemaType; files: number; value: boolean } {
+  function objectOf(root: Api.Type, place: string, sending: boolean): [schema: JsonSchemaType, files: number, value: boolean] {
     const defs = new Map<Api.Type, { name?: string; schema?: JsonSchemaType }>();
     let unnamed = 0;
     const free = (type: Api.Type) => {
@@ -222,10 +221,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
       if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
       if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
-      if (sending && flags & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) return { type: "string" }; // TypeScript has checked it
-      if (flags & TypeFlags.TemplateLiteral) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
+      if (!sending && flags & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
       if (type.isStringLiteralType() || type.isNumberLiteralType() || type.isBooleanLiteralType()) return { const: type.value };
-      if (flags & TypeFlags.String) return { type: "string" };
+      if (flags & TypeFlags.StringLike) return { type: "string" };
       if (flags & TypeFlags.Number) return { type: "number" };
       if (flags & TypeFlags.Boolean) return { type: "boolean" };
       if (flags & TypeFlags.Null) return { type: "null" };
@@ -295,7 +293,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
           if (additional) members[property.name] = { not: {} };
         } else {
           const description = docOf(declaration);
-          members[property.name] = { ...schemaOf(held, at, inside, absent), ...(description && { description }) };
+          members[property.name] = { ...(description && { description }), ...schemaOf(held, at, inside, absent) };
           if (!absent) required.push(property.name);
         }
       }
@@ -307,10 +305,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
     const before = refused.size;
     const schema = schemaOf(root, place, 0, true);
-    const isObject = (schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object"));
     const always = present(root).length === partsOf(root).length;
-    const value = sending && !(isObject && always);
-    if (refused.size === before && !sending && !isObject) refuse(place, "must be an object (or union of objects) of named arguments");
+    const value = !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object")) || (sending && !always);
+    if (refused.size === before && value && !sending) refuse(place, "must be an object (or union of objects) of named arguments");
     const resolve = (each: JsonSchemaType) => [...defs.values()].find(({ name }) => name && each.$ref === `#/$defs/${name}`)?.schema ?? each;
     const totals = new Map<JsonSchemaType, number | undefined>();
     const nested = new Set<JsonSchemaType>();
@@ -337,7 +334,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
     const files = refused.size === before ? bytesOf(schema, place) : 0;
     const whole: JsonSchemaType = value ? { properties: { result: schema }, ...(always && { required: ["result"] }) } : schema;
-    return { schema: { type: "object", ...whole, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files, value };
+    return [{ type: "object", ...whole, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files, value];
   }
 
   const brandOf = (type: Api.Type, member: string): Api.Type | undefined => {
@@ -392,7 +389,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const [input, extra] = parameters;
     if (extra) refuse(name, "second parameter must be Context");
     if (input) {
-      const { schema: inputSchema, files: maxInlineBytes } = objectOf(input, `${name} input`, false);
+      const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
       const cursor = present(input).every(part => {
         const since = checker.getPropertyOfType(part, "since");
         return since && since.flags & SymbolFlags.Optional && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
@@ -408,7 +405,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     } else if (!given.every(isText) && (!ast.isFunctionLike(declared) || !declared.type)) {
       refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
     } else if (given.length) {
-      const { schema: outputSchema, value } = objectOf(result, `${name} result`, true);
+      const [outputSchema, , value] = objectOf(result, `${name} result`, true);
       Object.assign(signature, { outputSchema, ...(value && { value }) });
     }
     return signature;

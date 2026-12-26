@@ -173,7 +173,7 @@ interface Fn extends Write {
   write: Write;
 }
 
-/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file or a value that is not an object, which it sends as the member `result`. */
+/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
 export interface Signature {
   description: string;
   /** Whether every form of its input takes `since?: Cursor`. */
@@ -671,7 +671,7 @@ export class App implements McpHttpHandler {
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
-      return Object.defineProperty(declared, "name", { value: name });
+      return Object.defineProperties(declared, { name: { value: name }, "~holon.value": { value: signature.value } });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });

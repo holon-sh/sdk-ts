@@ -87,59 +87,11 @@ A server's tools are functions on its client. The rest of MCP is under its own n
 ```ts
 await apps.huggingface.tools.list();
 await apps.huggingface.tools.call({ name: "hub_repo_search", arguments: { query: "llama" } });
-await apps.video.tasks.call({ name: "render", arguments: { scene: "intro" } });
+await apps.video.tasks.start({ name: "render", arguments: { scene: "intro" } });
 await apps.chat.resources["chat://messages"].read();
 ```
 
-`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tasks.call` does the same and lets the server answer with a task of its own instead. To start a function of an app that is [marked as a task](#tasks), use its `start`. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
-
-### From a script
-
-Holon tells an app where the apps it requires are. A script that you run yourself reads the address of each from an environment variable, `<NAME>_MCP_URL`:
-
-```sh
-REPORTS_MCP_URL=https://holon.example.com/mcp/reports node scripts/export.ts
-```
-
-Or give the address in code, with an `authProvider` where the server asks who is calling:
-
-```ts
-import { createApps } from "#holon-sh";
-
-const { reports } = createApps({ reports: { endpoint: "https://holon.example.com/mcp/reports" } });
-```
-
-## Functions
-
-An app's functions are MCP tools, described by their types and doc comments:
-
-```ts
-// shop/server.ts
-import { App } from "holon-sh/app";
-import { cancel, openOrders, type Order } from "./orders.ts"; // shop's own code
-
-const app = new App();
-export default app;
-
-/** List the open orders. */
-export const listOrders = app.fn.read(async (): Promise<Order[]> => openOrders());
-
-/** Cancel an order. */
-export const cancelOrder = app.fn.write(
-  async ({ orderId }: { orderId: string }): Promise<void> => {
-    await cancel(orderId);
-  },
-  { confirm: ({ orderId }) => `Cancel order ${orderId}?` }, // cancelOrder runs once the caller accepts
-);
-```
-
-A function returns any JSON value, a `File` or nothing, and a TypeScript caller gets just that. Over MCP a value that is not an object is the member `result`, so other clients see `{ "result": [...] }` for `listOrders`.
-
-`confirm` gets the function's arguments and returns the question to ask, or `null` to ask nothing. With `ask("Cancel every order?", { typed: "cancel" })`, from `holon-sh/app`, the caller accepts by typing that text. Another app answers the question with `elicit`, and gets a `ToolCallError` when it does not:
-
-```ts
-await apps.shop.cancelOrder({ orderId }, { elicit: ({ message }) => ({ action: "accept" }) });
-```
+`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
 
 ## Tasks
 
@@ -220,10 +172,6 @@ The id works for the same person through the same app, in any process.
 | `NotATask` | From `start`: the function is not a task, so nothing ran. |
 
 Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task that runs for more than 5 minutes calls other apps with [`actAs(...)` or `asApp()`](#acting-on-behalf-of-a-user-or-the-app).
-
-A deploy gives the calls that are running, tasks included, 50 seconds to finish. It then aborts the `signal` of those that are left, and gives them 3 seconds to clean up.
-
-A start is refused only when Holon has no memory left for another task. Then nothing ran, so start it again later. Holon keeps a task's result for up to an hour, and drops the oldest ones sooner if it runs out of memory. A result may be 1 MiB as MCP sends it, which is about 500 KiB of data, because a value is sent twice, as text and as data. For more, return a link.
 
 ## Watching a read
 
@@ -349,7 +297,7 @@ await serve(await import("./server.ts"));
 
 It serves MCP at `/mcp` and your app's frontend at every other path. It listens on 127.0.0.1:3000 unless you set `PORT` or `HOST`.
 
-On SIGTERM it takes no more requests and exits once the calls in flight have been answered. It aborts those that still run after 50 seconds, and gives them 3 seconds to clean up.
+On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or cuts them after 50 seconds, with 3 more to clean up.
 
 ## The caller and the origin
 

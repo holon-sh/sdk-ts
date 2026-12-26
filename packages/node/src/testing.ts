@@ -67,8 +67,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   const client = bindApps(identity, { app: null }, { app: binding }).app;
   const link = endpointLink(identity, "app", () => binding);
 
-  let listed: ReturnType<typeof client.tools.list> | undefined;
-  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const result = await client.tools.call({ name, arguments: input }, {
       ...options,
@@ -85,8 +84,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    const mark = (await (listed ??= client.tools.list())).find(tool => tool.name === name)?._meta?.["sh.holon/fn"] as { output?: string } | undefined;
-    return mark?.output === "value" ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
+    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
   };
   const close = async () => {
     http.closeAllConnections();

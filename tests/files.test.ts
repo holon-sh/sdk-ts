@@ -51,7 +51,7 @@ void (({ save, attach, open, tools, tasks }: AppClient<{ inputs: { attach: { rec
   // @ts-expect-error
   save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
   tools.call({ name: "save", arguments: { file: blob } });
-  tasks.call({ name: "save", arguments: { file: blob } });
+  tasks.start({ name: "save", arguments: { file: blob } });
   attach({ receipt: blob, more: [{ scan: blob }] });
   const sent = { id: "a", mimeType: "text/plain", size: 4, data: "cGFpZA==" };
   attach.prepare({ receipt: sent, more: [{ scan: sent }] });

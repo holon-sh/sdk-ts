@@ -82,11 +82,7 @@ function file(input: {
 }, ctx?: Readonly<Context>): { id: string; error?: never } | { error: string; id?: never } { return { id: "1" }; }
 const filing = app.fn.write(file);
 /** Say goodbye. */
-const goodbye = ${made}.fn.read((): string & MaxLength<80> => "goodbye");
-/** Name the newest row. */
-const named = ${made}.fn.read((): \`row-\${number}\` => "row-1");
-/** The newest row. */
-const latest = ${made}.fn.read(async (): Promise<Row[] | number | null | void> => {});
+const goodbye = ${made}.fn.read((): \`bye \${number}\` | (string & MaxLength<80>)[] | void => []);
 export default app;
 `,
   });
@@ -125,9 +121,7 @@ export default app;
       },
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
-    goodbye: { description: "Say goodbye.", ...value({ type: "string", maxLength: 80 }) },
-    named: { description: "Name the newest row.", ...value({ type: "string" }) },
-    latest: { description: "The newest row.", outputSchema: { ...sent({ result: { anyOf: [{ type: "null" }, { type: "number" }, { type: "array", items: { $ref: "#/$defs/Row" } }] } }, []), $defs: { Row: sent({ count: { type: "integer" } }) } }, value: true },
+    goodbye: { description: "Say goodbye.", outputSchema: sent({ result: { anyOf: [{ type: "array", items: { type: "string", maxLength: 80 } }, { type: "string" }] } }, []), value: true },
   });
 });
 
@@ -219,7 +213,6 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(): { user: User } => ({ user: new User() })", "result.user.key: only a plain public property", "result.user.hash: only a plain public property", "result.user.#salt: only a plain public property", "result.user.salt: only a plain public property", "result.user.name: only a plain public property"],
   ["() => ({ hash: '' })", "result: write an explicit return type"],
   ["(): any => ''", "result: any says nothing"],
-  ["() => ['']", "result: write an explicit return type"],
   ['(input: { a: File; b: File & Accept<"text/csv">; c: Blob[] }): void => {}', `input.a: File ${importFile}`, `input.b: File ${importFile}`, `input.c[]: Blob ${importFile}`],
   ["(input: { a: string & MaxSize<5>; b: Attachment & Minimum<1> }): void => {}", "input.a: maxSize only applies to file", "input.b: minimum only applies to number"],
   ["(input: { a: Attachment & { name: string } }): void => {}", "input.a: only Accept and MaxSize narrow a File"],
