@@ -257,15 +257,17 @@ const crashing = Symbol("holon.crashing");
 
 type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext, server: McpServer) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
+const callerKey = (http: Parameters<typeof getContext>[0] = {}): string => {
+  const { principal, caller } = getContext(http);
+  return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller], sorted);
+};
+
 function confirmations(): Confirm {
   let codec: RequestStateCodec<string> | undefined;
   return async (name, input, { question, typed }, raw, { server }) => {
     codec ??= createRequestStateCodec<string>({
       key: crypto.getRandomValues(new Uint8Array(32)),
-      bind: ({ http = {} }) => {
-        const { principal, caller } = getContext(http);
-        return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller]);
-      },
+      bind: ({ http }) => callerKey(http),
     });
     const call = new TextEncoder().encode(JSON.stringify([name, input, question, typed], sorted));
     const current = Buffer.from(await crypto.subtle.digest("SHA-256", call)).toString("base64url");
@@ -618,11 +620,11 @@ export class App implements McpHttpHandler {
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
     const tools = new Map<string, (server: McpServer) => void>();
-    const runs = new Map<string, AbortController>();
+    const runs = new Map<string, { controller: AbortController; owner: string }>();
     const events = extensions.find(each => each instanceof EventsExtension) ?? new EventsExtension({ maxSubscriptions: Number.MAX_SAFE_INTEGER });
     let sources = false;
     let reads = false;
-    let tasks = false;
+    const taskNames = new Set<string>();
     const asking = new Set<string>();
     const taking = new Map<string, number>();
     const verify = requestState?.verify;
@@ -634,29 +636,34 @@ export class App implements McpHttpHandler {
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools.values()) register(server);
-      server.server.use("tools/call", (call, ctx, next) => {
+      server.server.use("tools/call", async (call, ctx, next) => {
         const name = String(call.params?.name);
         // Whoever keeps tasks in front of the app takes this mark out, so here nobody would answer with a task.
         if (ctx.mcpReq._meta?.[TASK] === true) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `${name} cannot be started as a task here, because only Holon keeps tasks`, { reason: NOT_A_TASK });
-        const run = tasks && ctx.mcpReq._meta?.[RUN];
+        const run = taskNames.has(name) ? ctx.mcpReq._meta?.[RUN] : undefined;
         const crash: { error?: Error } = {};
         const answer = async (signal: AbortSignal) => {
           const result = await next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal, [crashing]: crash }, asking.has(name) && { [confirming]: true }) });
           if (crash.error) throw crash.error; // from here, because McpServer makes a result of what a tool throws
           return result;
         };
-        if (typeof run !== "string") return answer(ctx.mcpReq.signal);
-        const caller = holder.getStore()?.abandoned ?? new AbortController();
-        runs.set(run, caller);
-        return answer(AbortSignal.any([ctx.mcpReq.signal, caller.signal])).finally(() => runs.delete(run));
+        if (typeof run !== "string" || !run) return answer(ctx.mcpReq.signal);
+        if (runs.has(run)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Task ${run} is already running`);
+        const entry = { controller: holder.getStore()?.abandoned ?? new AbortController(), owner: callerKey(ctx.http) };
+        runs.set(run, entry);
+        try {
+          return await answer(AbortSignal.any([ctx.mcpReq.signal, entry.controller.signal]));
+        } finally {
+          if (runs.get(run) === entry) runs.delete(run);
+        }
       });
       server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
-      if (tasks) {
+      if (taskNames.size > 0) {
         server.server.assertCanSetRequestHandler("tasks/cancel");
-        server.server.setRequestHandler("tasks/cancel", { params: naming }, ({ taskId }) => {
-          const caller = runs.get(taskId);
-          if (!caller) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
-          caller.abort();
+        server.server.setRequestHandler("tasks/cancel", { params: naming }, ({ taskId }, raw) => {
+          const entry = runs.get(taskId);
+          if (!entry || entry.owner !== callerKey(raw.http)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
+          entry.controller.abort();
           return {};
         });
       }
@@ -705,7 +712,7 @@ export class App implements McpHttpHandler {
       register(first);
       reads ||= read;
       sources ||= Boolean(options.now);
-      tasks ||= options.task === true;
+      if (options.task === true) taskNames.add(name);
       tools.set(name, register);
       if (options.confirm) asking.add(name);
       const declared: Run = (...args) => {

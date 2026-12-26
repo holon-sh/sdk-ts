@@ -554,6 +554,8 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
 const waiting = Promise.withResolvers<void>();
 const aborted = Promise.withResolvers<void>();
 let ran = false;
+let taskBegan = Promise.withResolvers<void>();
+let taskRelease = Promise.withResolvers<void>();
 const cancelled = new App(about);
 /** Reset everything. */
 const reset = cancelled.fn.write((): void => void (ran = true), {
@@ -566,6 +568,19 @@ const reset = cancelled.fn.write((): void => void (ran = true), {
     return "Reset?";
   },
 });
+const hold = async (signal: AbortSignal): Promise<{ aborted: boolean }> => {
+  taskBegan.resolve();
+  await Promise.race([taskRelease.promise, once(signal, "abort")]);
+  return { aborted: signal.aborted };
+};
+/** Run a cancellable task. */
+const taskWork = cancelled.fn.write(async ({ signal }: Context): Promise<{ aborted: boolean }> => {
+  const result = await hold(signal);
+  signal.throwIfAborted();
+  return result;
+}, { task: true });
+/** Run ordinary work that is not a task. */
+const plainWork = cancelled.fn.write(({ signal }: Context): Promise<{ aborted: boolean }> => hold(signal));
 
 test("a cancelled call aborts its function's signal, and a confirmed function that has not started never does", async t => {
   const logged = t.mock.method(console, "error", () => {});
@@ -584,6 +599,35 @@ test("a cancelled call aborts its function's signal, and a confirmed function th
   await setTimeout(100);
   assert.equal(ran, false);
   assert.equal(logged.mock.callCount(), 0);
+});
+
+test("tasks/cancel cancels only an active task run belonging to the same caller", async t => {
+  t.after(() => cancelled.close());
+  const as = (sub: string) => {
+    const fetch: typeof globalThis.fetch = (input, init) => cancelled.fetch(new Request(input, init), { authInfo: { token: "", clientId: "test", scopes: [], extra: { iss: "https://issuer.test", sub } } });
+    return bindApps(about, { app: null }, { app: { endpoint: "http://cancelled.test/mcp", fetch } }).app;
+  };
+  const [ada, eve] = [as("ada"), as("eve")];
+  const startRun = (name: string, run: string) => {
+    [taskBegan, taskRelease] = [Promise.withResolvers(), Promise.withResolvers()];
+    return ada.tools.call({ name, arguments: {}, _meta: { "sh.holon/run": run } });
+  };
+
+  const plainCall = startRun("plainWork", "plain-1");
+  await taskBegan.promise;
+  await assert.rejects(ada.tasks.cancel("plain-1"), { code: -32602, message: /Task not found/ });
+  taskRelease.resolve();
+  assert.partialDeepStrictEqual(await plainCall, { structuredContent: { aborted: false } });
+
+  const taskCall = startRun("taskWork", "run-1");
+  await taskBegan.promise;
+  await assert.rejects(eve.tasks.cancel("run-1"), { code: -32602, message: /Task not found/ });
+  for (const caller of [ada, eve]) await assert.rejects(caller.tools.call({ name: "taskWork", arguments: {}, _meta: { "sh.holon/run": "run-1" } }), { code: -32602, message: /already running/ });
+  await ada.tasks.cancel("run-1");
+  assert.partialDeepStrictEqual(await taskCall, { isError: true, content: [{ text: "taskWork was cancelled." }] });
+  await assert.rejects(ada.tasks.cancel("run-1"), { code: -32602, message: /Task not found/ });
+  taskRelease.resolve();
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "taskWork", arguments: {}, _meta: { "sh.holon/run": "run-1" } }), { structuredContent: { aborted: false } });
 });
 
 test("an app that cannot run is refused when it is made", async t => {
