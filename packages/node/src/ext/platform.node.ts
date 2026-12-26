@@ -8,18 +8,10 @@ export { checkCall } from "../holder.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
-export async function base64(file: File): Promise<string> {
-  return Buffer.from(await new Response(file.stream()).arrayBuffer()).toString("base64");
+export async function encodeFile(file: File): Promise<{ digest?: string; data?: string }> {
+  const bytes = Buffer.from(await new Response(file.stream()).arrayBuffer());
+  return { digest: createHash("sha256").update(bytes).digest("base64url"), ...(bytes.length && { data: bytes.toString("base64") }) };
 }
-
-export async function sha256(file: File): Promise<string | undefined> {
-  const hash = createHash("sha256");
-  for await (const chunk of file.stream()) hash.update(chunk);
-  return hash.digest("base64url");
-}
-
-const dispatch = (fetch: typeof undici.fetch, agent: undici.Agent, input: string | URL | Request, init: RequestInit): Promise<Response> =>
-  fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
@@ -53,7 +45,7 @@ const REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
 export async function fetchEndpoint(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) })));
-  const { body, status, statusText, headers } = await dispatch(fetch, agent, input, init);
+  const { body, status, statusText, headers } = await (fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>);
   return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
