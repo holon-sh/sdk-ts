@@ -24,7 +24,7 @@ export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, tasks?: ClientExtension, mode?: { cleanup?: boolean }): Promise<T>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, extension?: ClientExtension, mode?: { cleanup?: boolean }): Promise<T>;
   /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
   endpoint(kept?: boolean): Endpoint;
   connect(binding: Endpoint, extension?: ClientExtension): Connection;
@@ -101,14 +101,14 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
-  const connected: EndpointLink["connected"] = async (given, run, tasks, mode) => {
+  const connected: EndpointLink["connected"] = async (given, run, extension, mode) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(tasks !== undefined);
+    const resolved = endpoint(extension !== undefined);
     throwIfScopeEnded(resolved.scopeSignal);
     const signal = mode?.cleanup ? given?.signal : scopedSignal(given?.signal, resolved.callSignal);
     const options = signal ? { ...given, signal } : given ?? {};
     options.signal?.throwIfAborted();
-    const active = connect(identity, resolved, tasks);
+    const active = connect(identity, resolved, extension);
     try {
       await untilAborted(active.ready, options.signal);
       return await run(active, options);

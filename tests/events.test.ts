@@ -4,8 +4,10 @@ import { ProtocolError } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { bindApps, type Contract, type EndpointBinding, type Subscription } from "holon-sh/runtime";
-import { scripted, serve } from "./helpers.ts";
+import { App } from "holon-sh/app";
+import { bindApps, createApps, type Contract, type EndpointBinding, type Subscription } from "holon-sh/runtime";
+import { testApp } from "holon-sh/testing";
+import { environment, scripted, serve } from "./helpers.ts";
 
 async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
@@ -88,10 +90,39 @@ test("cancelling a subscription ends it, though its next occurrence has already 
   assert.equal((await occurrences.next()).done, true);
 });
 
-test("listing event types from a server that never answers ends at the caller's timeout", { timeout: 10_000 }, async t => {
+let afterEnd!: Promise<unknown>, ended = Promise.withResolvers<void>();
+let insideAbort!: Promise<unknown>, reached = Promise.withResolvers<void>();
+const { dep } = createApps({ name: "caller", version: "1" }, { dep: null });
+const callerApp = new App({ name: "com.example/caller", version: "1.0.0", description: "Caller" });
+/** Check request scope. */
+const checkScope = callerApp.fn.read((): void => { afterEnd = ended.promise.then(() => dep.events.list()); });
+/** Check caller hangup. */
+const checkHangup = callerApp.fn.read(async (): Promise<void> => { insideAbort = dep.events.list(); await reached.promise; await insideAbort; });
+
+test("listing event types honors timeout, caller signal, request scope, and caller cancellation", { timeout: 10_000 }, async t => {
   const { client } = await rooms(t);
-  const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
-  await assert.rejects(client(null, { fetch: stalled }).list({ timeout: 50 }), { name: "TimeoutError" });
+  const stalled = client(null, { fetch: (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init) });
+  await assert.rejects(stalled.list({ timeout: 50 }), { name: "TimeoutError" });
+  const abort = new AbortController();
+  const listing = stalled.list({ signal: abort.signal });
+  abort.abort(new DOMException("stop", "AbortError"));
+  await assert.rejects(listing, { name: "AbortError" });
+  await assert.rejects(stalled.list({ signal: AbortSignal.abort() }), { name: "AbortError" });
+
+  ended = Promise.withResolvers<void>();
+  reached = Promise.withResolvers<void>();
+  environment(t, { DEP_MCP_URL: await scripted(t, () => { reached.resolve(); return undefined; }) });
+  const caller = await testApp(callerApp, { principal: { subject: "ada" } });
+  t.after(() => caller.close());
+  await caller.call(checkScope);
+  ended.resolve();
+  await assert.rejects(afterEnd, /after its request has ended without actAs/);
+  const stop = new AbortController();
+  const pending = caller.call(checkHangup, {}, { signal: stop.signal });
+  await reached.promise;
+  stop.abort();
+  await assert.rejects(pending);
+  await assert.rejects(insideAbort);
 });
 
 test("a server's refusal of an events request reaches the caller", { timeout: 10_000 }, async t => {
