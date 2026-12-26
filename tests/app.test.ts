@@ -712,7 +712,9 @@ import { SourceTextModule, SyntheticModule } from "node:vm";
 import { pathToFileURL } from "node:url";
 import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
 const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
-const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop." } };
+const since = { type: "object", properties: { since: { type: "string" } }, additionalProperties: false };
+const rings = { type: "object", properties: { rings: { type: "array", items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } } }, required: ["rings"] };
+const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop." }, rang: { description: "Rang.", cursor: true, inputSchema: since, outputSchema: rings } };
 const about = { name: "a", version: "1", description: "a" };
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
 delete globalThis.crypto;
@@ -726,11 +728,12 @@ async function evaluate(file) {
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
     export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
+    export const rang = app.fn.read(() => ({ rings: [] }), { now: () => null });
   \`, { identifier: pathToFileURL(file).href });
   await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
   await server.evaluate();
   await server.namespace.default.createServer().close();
-  assert.deepEqual(["ping", "pong", "drop"].map(name => server.namespace[name].name), ["ping", "pong", "drop"]);
+  assert.deepEqual(["ping", "pong", "drop", "rang"].map(name => server.namespace[name].name), ["ping", "pong", "drop", "rang"]);
 }
 await evaluate("server.ts");
 const { getCallSites } = util;
