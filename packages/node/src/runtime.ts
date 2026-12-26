@@ -178,7 +178,10 @@ function tools(link: Link, contract: Contract | null) {
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.get(taskId, patient(options)) as Promise<DetailedTask>),
     update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.update(taskId, inputResponses, patient(options))),
-    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options))),
+    cancel: async (taskId: string, options?: CallOptions) => {
+      checkCall(`${name}.tasks/cancel`, "destructive");
+      return withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options)));
+    },
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);

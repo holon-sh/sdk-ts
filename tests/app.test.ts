@@ -503,6 +503,8 @@ const preview = counter.fn.read(async (): Promise<void> => void (await apps.cata
 const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
 const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
+/** Stop an order. */
+const stop = counter.fn.read(async (): Promise<void> => apps.catalog.tasks.cancel("reserve:1:lamp"));
 /** Order everything. */
 const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
@@ -536,6 +538,7 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
     [history, "history is declared read and called catalog.events, which may be destructive"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
+    [stop, "stop is declared read and called catalog.tasks/cancel, which may be destructive"],
     [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);
