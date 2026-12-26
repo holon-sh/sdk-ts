@@ -378,7 +378,7 @@ function sourceOf(name: string, now: Run, { cursor, outputSchema }: Signature) {
 const contextOf = (raw: ServerContext): Context => ({ ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw });
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
-function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, events: EventsExtension, tasks: Map<string, TaskSource>): { register: (server: McpServer) => void; start: (tasks: Tasks<unknown>) => void } {
+function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, events: EventsExtension, tasks: Map<string, TaskSource>, changing: (run: Run) => Run): { register: (server: McpServer) => void; start: (tasks: Tasks<unknown>) => void } {
   const { title, content, destructive, idempotent, confirm, now, page: shown, ...unknown } = options;
   if (now && effect !== "read") throw new TypeError(`${name}: app.fn.write has no option now, because only a read can be an event source`);
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
@@ -452,7 +452,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
         if (state?.status === "failed") return { status: "completed", result: failure(state.message) };
         return state && { status: state.status, ...("message" in state && { statusMessage: state.message }) };
       }),
-      cancel: (id, raw) => asking("cancel", "destructive", async () => task.cancel?.(id, contextOf(raw))),
+      cancel: (id, raw) => asking("cancel", "destructive", changing(async () => task.cancel?.(id, contextOf(raw)))),
     });
   };
   const config = {
@@ -577,7 +577,6 @@ export class App implements McpHttpHandler {
         return result;
       });
       server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
-      server.server.use("tasks/cancel", (cancel, ctx, next) => next(cancel, ctx).finally(this.changed));
       return server;
     };
     const first = serve();
@@ -599,7 +598,7 @@ export class App implements McpHttpHandler {
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       // The query of some database clients is no Promise and runs when it is awaited, which a tool call always does and an app that calls the function may not.
-      const { register, start } = tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, events, tasks);
+      const { register, start } = tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, events, tasks, changing);
       if (signature.maxInlineBytes) {
         const encoded = 4 * Math.ceil(signature.maxInlineBytes / 3);
         const needed = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE + encoded;

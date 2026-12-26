@@ -8,7 +8,7 @@ import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/valida
 /** The tasks that one function starts, by the ids that it returns. */
 export interface TaskSource {
   get(id: string, raw: ServerContext): Promise<{ status: "working"; statusMessage?: string } | { status: "completed"; result: CallToolResult } | { status: "cancelled" } | null>;
-  cancel(id: string, raw: ServerContext): Promise<void>;
+  cancel(id: string, raw: ServerContext): Promise<unknown>;
 }
 
 const params = fromJsonSchema<{ taskId: string }>({ type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }, new CfWorkerJsonSchemaValidator());
