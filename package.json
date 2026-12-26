@@ -5,9 +5,6 @@
   "workspaces": [
     "packages/node"
   ],
-  "engines": {
-    "node": ">=22.19"
-  },
   "scripts": {
     "build": "npm run build -w packages/node",
     "typecheck": "npm run build && tsc && tsc -p tests/types && tsc -p tests/types/page",
