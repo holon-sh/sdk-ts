@@ -14,6 +14,7 @@ import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
 import { callerIdentifier, type Caller } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
+import { isRecord } from "./protocol.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -242,7 +243,6 @@ function prefersMarkdown(accept = ""): boolean {
 }
 
 const tokenForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -279,14 +279,14 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
   } catch {
     return undefined;
   }
-  if (!isObject(body)) return undefined;
+  if (!isRecord(body)) return undefined;
   const { exp, sub_id: id, client_id, scope, act, tctx } = body;
   const expiresAt = typeof exp === "number" && Number.isFinite(exp) ? exp : undefined;
   if (id == null) return { expiresAt };
-  const claims = isObject(tctx) ? tctx.claims : undefined;
-  if (!isObject(id) || !isString(id.iss) || !id.iss || !isString(id.sub) || !id.sub
+  const claims = isRecord(tctx) ? tctx.claims : undefined;
+  if (!isRecord(id) || !isString(id.iss) || !id.iss || !isString(id.sub) || !id.sub
     || client_id != null && !isString(client_id) || scope != null && !isString(scope)
-    || claims != null && !isObject(claims) || act != null && !isObject(act)) return undefined;
+    || claims != null && !isRecord(claims) || act != null && !isRecord(act)) return undefined;
   const extra = { iss: id.iss, sub: id.sub, ...(claims && { claims }), ...(act && { act }) };
   return { person: { clientId: client_id ?? "", scopes: (scope ?? "").split(" ").filter(Boolean), extra }, expiresAt };
 }

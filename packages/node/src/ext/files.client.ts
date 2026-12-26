@@ -5,7 +5,7 @@ import { encodeFile } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
 import type { File } from "../files.js";
 import type { Connection } from "../link.js";
-import type { CallOptions } from "../protocol.js";
+import { isRecord, type CallOptions } from "../protocol.js";
 
 /** Client extension for the MCP files extension: advertises that files are sent and taken inline. */
 export const filesExtension: ClientExtension = {
@@ -13,8 +13,7 @@ export const filesExtension: ClientExtension = {
   setup: ctx => ctx.capability({}),
 };
 
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const isFile = (value: unknown): value is File => isObject(value) && typeof value.stream === "function";
+const isFile = (value: unknown): value is File => isRecord(value) && typeof value.stream === "function";
 
 /** Writes arguments as JSON, which finds the files they hold, with a text of its own in the place of each file. */
 export function written(args: unknown): { json: string; files: Map<string, File> } {
@@ -41,7 +40,7 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
   let ready = true;
   try {
     const settings = (await connection.client.discover(options)).capabilities.extensions?.[EXTENSION];
-    if (!isObject(settings) || settings.revision != null) return refuse("the server does not accept files");
+    if (!isRecord(settings) || settings.revision != null) return refuse("the server does not accept files");
     const most = typeof settings.maxInlineBytes === "number" ? settings.maxInlineBytes : 0;
     const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
     if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);

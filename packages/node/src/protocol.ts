@@ -46,6 +46,9 @@ export type DetailedTask = TaskFields & (
 /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
 export type CreateTaskResult = TaskFields & { resultType: "task"; status: DetailedTask["status"] };
 
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+export const textOf = (content: CallToolResult["content"]): string => content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
+
 function parseJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }
 }
@@ -60,7 +63,7 @@ export class ToolCallError extends Error {
   readonly data?: unknown;
   constructor(app: string, tool: string, result: ToolCallError["result"]) {
     const asking = result.resultType === "input_required";
-    const text = (asking ? undefined : result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n")) || undefined;
+    const text = (asking ? undefined : textOf(result.content)) || undefined;
     const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
       ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
       : []).filter(Boolean).join(" ");

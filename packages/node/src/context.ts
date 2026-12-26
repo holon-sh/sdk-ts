@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import type { ServerContext } from "@modelcontextprotocol/server";
-import { ToolError } from "./protocol.js";
+import { isRecord, ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
 export interface AddressClaims {
@@ -44,9 +44,6 @@ const reservedApps = new Set([
   "identity", "mcpb", "v0.1", "llms.txt",
 ]);
 const reservedSessions = new Set(["dev", "admin", "console"]);
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Compute the deterministic resource identifier for a calling app and session. */
 export function callerIdentifier(app: string, session: string): string {

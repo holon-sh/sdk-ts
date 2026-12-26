@@ -38,7 +38,6 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
 }
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
-const textOf = (result: CompleteResult<unknown>) => (result.content[0] as { text: string }).text;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
 const read = (file: File | undefined) => new Response(file?.stream()).text();
 
