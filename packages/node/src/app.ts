@@ -580,7 +580,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
         if (state?.status === "failed") return { status: "completed", result: failure(state.message) };
         return state && { status: state.status, ...("message" in state && { statusMessage: state.message }) };
       }),
-      cancel: (id, raw) => asking("cancel", effect, async () => task.cancel?.(id, contextOf(raw))),
+      cancel: (id, raw) => asking("cancel", "destructive", async () => task.cancel?.(id, contextOf(raw))),
     });
   };
   const answer = answering(returned => (tasks.has(name) ? created(name, returned) : render(returned, content)));

@@ -134,18 +134,21 @@ test("a task and a call send the x-mcp-header arguments their contract declares,
 const reports = new App({ name: "com.example/reports", version: "1.0.0", description: "Reports" });
 const jobs = new Map<string, TaskState<{ rows: number }>>();
 
+/** Drop a report. */
+export const drop = reports.fn.write(({ id }: { id: string }): void => void jobs.set(id, { status: "cancelled" }));
+
 /** Write a report on a store. */
 const report = asTask(reports.fn.write(async ({ store }: { store: string }): Promise<string> => {
   if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
   jobs.set(store, store === "quick" ? { status: "completed", value: { rows: 1 } } : { status: "working" });
   return store;
-}), {
+}, { destructive: false }), {
   get: async (id, { principal }): Promise<TaskState<{ rows: number }> | null> => {
     if (id === "locked") throw new ToolError(`${principal?.subject ?? "Nobody"} may not see it.`);
     if (id === "broken") throw new Error("secret");
     return jobs.get(id) ?? null;
   },
-  cancel: id => void jobs.set(id, { status: "cancelled" }),
+  cancel: id => drop({ id }),
   content: ({ rows }) => `${rows} rows`,
 });
 
@@ -197,7 +200,8 @@ test("a function with task starts work that its caller follows by its id, and a 
   const plain = await connectClient(t, endpoint);
   assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
   assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema, _meta }) => [name, outputSchema?.required, _meta]), [
-    ["report", ["rows"], { "sh.holon/fn": { effect: "destructive", output: "object", confirm: false, task: true } }],
+    ["drop", undefined, { "sh.holon/fn": { effect: "destructive", output: "void", confirm: false } }],
+    ["report", ["rows"], { "sh.holon/fn": { effect: "write", output: "object", confirm: false, task: true } }],
     ["clear", undefined, { "sh.holon/fn": { effect: "destructive", output: "void", confirm: true, task: true } }],
     ["forget", ["result"], { "sh.holon/fn": { effect: "read", output: "value", confirm: false, task: true } }],
   ]);
@@ -226,7 +230,7 @@ test("a task ends as its app says, and one that the app does not know is refused
   await assert.rejects(result(), { name: "ToolCallError", text: "The store closed." });
   const changed = t.mock.method(reports, "changed");
   await cancel();
-  assert.equal(changed.mock.callCount(), 1);
+  assert.equal(changed.mock.callCount(), 2); // after drop, and after the cancel
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
   await client.clear.task("clear:1:all").cancel();
 
