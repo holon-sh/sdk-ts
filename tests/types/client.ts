@@ -54,7 +54,9 @@ const state = await exporting.status();
 export const progress: string | undefined = state.done ? state.value.url : state.message;
 export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();
-await apps.reports.orders.watch({}, ({ ids }) => { ids.length satisfies number; }, { signal: AbortSignal.timeout(1000) });
+for await (const { ids } of apps.reports.orders.watch({}, { signal: AbortSignal.timeout(1000) })) ids.length satisfies number;
+for await (const { ids } of apps.reports.orders.watch()) ids.length satisfies number;
+for await (const { count } of apps.mail.resources["mail://unread"].watch()) count satisfies number;
 export const awaited: { url: string } = await apps.reports.exportOrders({ store: "sf" });
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
@@ -66,9 +68,13 @@ await apps.reports.pack.start({ id: "1" });
 // @ts-expect-error
 apps.reports.pack.task("1");
 // @ts-expect-error
-await apps.reports.pack.watch({ id: "1" }, () => {});
+apps.reports.pack.watch({ id: "1" });
 // @ts-expect-error
-await apps.reports.exportOrders.watch({ store: "sf" }, () => {});
+apps.reports.exportOrders.watch({ store: "sf" });
+// @ts-expect-error
+apps.reports.orders.watch({}, () => {});
+// @ts-expect-error
+(await apps.reports.orders.watch({})).ids;
 // @ts-expect-error
 await apps.reports.orders.start({});
 // @ts-expect-error
@@ -76,9 +82,9 @@ await apps.reports.exportOrders.start({ shop: "sf" });
 // @ts-expect-error
 await relayed.exportOrders.start({ store: "sf" });
 // @ts-expect-error
-await relayed.orders.watch({}, () => {});
+relayed.orders.watch({});
 // @ts-expect-error
-await apps.mail.search.watch({ query: "invoices" }, () => {});
+apps.mail.search.watch({ query: "invoices" });
 // @ts-expect-error
 await apps.mail.search({ query: 1 });
 // @ts-expect-error

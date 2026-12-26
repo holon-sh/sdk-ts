@@ -6,7 +6,7 @@ import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
-import type { CallOptions } from "./protocol.js";
+import { FAILED, ToolCallError, type CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
 export interface Connection {
@@ -187,8 +187,9 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
 
-/** Whether an error came from a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
+/** Whether an error came from a function, a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
 export function isPassing(error: unknown): boolean {
+  if (error instanceof ToolCallError) return error.result._meta?.[FAILED] === true;
   if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
   if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
   return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));
@@ -196,5 +197,18 @@ export function isPassing(error: unknown): boolean {
 
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
+
+/** Attempts something until it works, and throws only a refusal. The first of the failures in a row that it waits out goes to the console, since nothing else tells of them. `waking` gives a signal that ends a wait early. */
+export async function untilAnswered<T>(label: string, attempt: () => Promise<T>, signal: AbortSignal | undefined, waking: () => AbortSignal | undefined = () => signal): Promise<T> {
+  for (let failures = 1; ; failures++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (signal?.aborted || !isPassing(error)) throw error;
+      if (failures === 1) console.warn(`${label} failed and is tried again until it works.`, error);
+    }
+    await sleep(retryDelay(failures), waking());
+  }
+}
 
 export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;

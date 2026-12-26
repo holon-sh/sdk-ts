@@ -215,8 +215,8 @@ export interface Startable<I, O> {
 }
 /** What a function declared with `app.fn.read` has beside its call. */
 export interface Watchable<I, O> {
-  /** Calls the function, then again whenever its app says that something changed and at least once a minute, and calls `onChange` with each answer that differs from the last. Resolves when `signal` aborts. It rejects when the first call fails, when a later one is refused, and with what `onChange` throws. It goes on through anything else, such as a deploy. */
-  readonly watch: (input: I, onChange: (value: O) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
+  /** The function's answers, to loop over with `for await`: the first at once, and then each one that differs from the last. Nothing runs before the loop does. It calls the function again whenever its app says that something changed, and at least once a minute. Leaving the loop ends the watch, and so does `signal`, after which the loop ends as if there were no more answers. The loop throws what a call throws when the function refuses, and waits while the app is away or fails, also before the first answer. */
+  readonly watch: (...input: [...Input<I>, options?: { signal?: AbortSignal }]) => AsyncIterable<O>;
 }
 
 interface ToolMethods<S extends Server> {
@@ -240,13 +240,13 @@ interface TaskMethods<S extends Server> {
 type ResourceMethods<S extends Server> = { readonly [U in keyof S["resources"]]: {
   /** Reads the resource's first text content as JSON, checked against the contract. */
   readonly read: (options?: CallOptions) => Promise<S["resources"][U]>;
-  /** Reads the resource, then again whenever the server says it changed, until aborted. Needs a server that supports subscriptions. */
-  readonly watch: (onChange: (value: S["resources"][U]) => void | Promise<void>, options?: { signal?: AbortSignal }) => Promise<void>;
+  /** The resource's contents, to loop over as a function's `watch`. It reads again whenever the server says that the resource changed, and at least once a minute. */
+  readonly watch: (options?: { signal?: AbortSignal }) => AsyncIterable<S["resources"][U]>;
 } };
 interface EventMethods<S extends Server> {
   /** The event types the server offers. */
   readonly list: (options?: CallOptions) => Promise<EventType[]>;
-  /** Resolves once the server has confirmed the subscription, which then reconnects and resumes from its cursor by itself, and rejects when the server offers no such event. A server that refuses or ends the subscription rejects it, or iterating it, with a ProtocolError carrying the server's code and data. An occurrence's data is checked against the contract. */
+  /** Resolves once the server has confirmed the subscription, which then reconnects and resumes from its cursor by itself, and rejects when the server offers no such event. It waits for a server that is away. A server that refuses or ends the subscription rejects it, or iterating it, with a ProtocolError carrying the server's code and data. An occurrence's data is checked against the contract. */
   readonly subscribe: <K extends keyof S["subscriptions"] & string>(name: K, args: S["subscriptions"][K], options?: SubscribeOptions) => Promise<Subscription<Of<S["occurrences"], K>>>;
 }
 /** MCP's own namespaces. These are all the names Holon puts on a client, and they win over a tool of the same name. */

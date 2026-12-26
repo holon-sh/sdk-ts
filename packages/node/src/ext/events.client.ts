@@ -1,5 +1,5 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { scopedSignal, throwIfScopeEnded, untilAborted, untilAnswered, type EndpointLink, type Expect } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
@@ -31,18 +31,27 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
     const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
-    const ext = new EventsClientExtension();
-    const connection = link.connect(resolved, { extensions: [ext] });
-
-    let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
-    try {
-      await untilAborted(connection.ready, stopSignal);
-      sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
-    } catch (error) {
-      await connection.close();
-      throwIfScopeEnded(scopeSignal, signal);
-      throw error;
-    }
+    const open = async () => {
+      const ext = new EventsClientExtension();
+      const connection = link.connect(resolved, { extensions: [ext] });
+      try {
+        await untilAborted(connection.ready, stopSignal);
+        let retried: Error | undefined;
+        connection.client.onerror = error => { if (error.message.includes("is retried")) retried = error; };
+        const sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
+        // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
+        if (retried && sub.cursor === null) {
+          await sub.cancel();
+          throw retried.cause;
+        }
+        return { connection, sub };
+      } catch (error) {
+        await connection.close();
+        throwIfScopeEnded(scopeSignal, signal);
+        throw error;
+      }
+    };
+    const { connection, sub } = await untilAnswered(`The subscription to ${name} ${event}`, open, stopSignal);
 
     let closed: Promise<void> | undefined;
     const stop = () => (closed ??= (async () => {

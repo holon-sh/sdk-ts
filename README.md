@@ -187,17 +187,21 @@ export const orders = app.fn.read(
 );
 ```
 
-`watch` calls back with the answer, and again each time the answer is different:
+`watch` gives its answers to loop over: the first at once, and another each time the answer is different:
 
 ```ts
-// shop/screen.ts
-import { apps } from "#holon-sh";
+// shop/server.ts, continued
+let orderCount = 0; // for the functions of shop to use
 
-/** Prints how many orders a store has, now and after each change, until `signal` aborts. */
-export async function showOrders(store: string, signal: AbortSignal): Promise<void> {
-  await apps.asApp().reports.orders.watch({ store }, ({ orders }) => console.log(`${store}: ${orders.length} orders`), { signal });
+/** Keeps `orderCount` current for as long as shop runs. */
+async function countOrders(): Promise<void> {
+  for await (const { orders } of apps.asApp().reports.orders.watch({ store: "sf" })) orderCount = orders.length;
 }
+
+void countOrders(); // without `await`, because shop serves nothing until this file has loaded
 ```
+
+Nothing runs before the loop does, and leaving the loop ends the watch. To end it from elsewhere, pass a signal: `watch({ store: "sf" }, { signal })`.
 
 When a function declared with `app.fn.write` ends, the app tells its watchers to read again. Say so yourself after a change that no such function made:
 
@@ -212,7 +216,7 @@ export async function orderPaid(orderId: string): Promise<void> {
 }
 ```
 
-A watch also reads again after a reconnect and once a minute. It goes on when a read fails, and ends with a `ToolCallError` when the function refuses with a `ToolError`.
+A watch also reads again after a reconnect and once a minute. While `reports` is away or its function fails, the loop waits, also for its first answer, and a warning in the console says so. When the function refuses with a `ToolError`, the loop throws a `ToolCallError`, as a call does.
 
 ## Events
 
@@ -252,7 +256,7 @@ export async function reserveNewOrders(): Promise<void> {
 }
 ```
 
-If the connection drops, the client reconnects and picks up where it left off.
+`subscribe` waits for `reports` if that is not up yet. If the connection drops later, the client reconnects and picks up where it left off.
 
 A server that is not an `App` can register event types with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
 

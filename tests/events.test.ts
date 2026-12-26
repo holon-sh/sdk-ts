@@ -101,3 +101,36 @@ test("a server's refusal of an events request reaches the caller", { timeout: 10
   await assert.rejects(events.list(), refusal);
   await assert.rejects(events.subscribe("room.said", {}), refusal);
 });
+
+test("a subscription waits for a server that is away when it starts, and tells of it once", { timeout: 15_000 }, async t => {
+  const warned = t.mock.method(console, "warn", () => {});
+  const { client, say } = await rooms(t);
+  const failures = [() => new Response("no healthy upstream", { status: 503 }), () => { throw new TypeError("fetch failed"); }];
+  const { subscribe } = client(null, { fetch: async (input, init) => failures.shift()?.() ?? fetch(input, init) });
+  const subscription = await subscribe("room.said", { room: "a" });
+  await say("one");
+  assert.deepEqual(await take(subscription, 1), ["one"]);
+  assert.equal(failures.length, 0);
+  assert.deepEqual(warned.mock.calls.map(({ arguments: [text] }) => text), ["The subscription to app room.said failed and is tried again until it works."]);
+
+  const away = client(null, { fetch: async () => { throw new TypeError("fetch failed"); } });
+  await assert.rejects(away.subscribe("room.said", { room: "a" }, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
+});
+
+test("a subscription is given once the server has said where it starts, also when its first requests fail", { timeout: 15_000 }, async t => {
+  t.mock.method(console, "warn", () => {});
+  const { client, say } = await rooms(t);
+  let failures = 0;
+  const { subscribe } = client(null, { fetch: async (input, init) => {
+    const method = new Headers(init?.headers).get("mcp-method");
+    if (method === "events/list" || failures === 3) return fetch(input, init);
+    failures++;
+    const { id } = JSON.parse(String(init?.body)) as { id: number };
+    return Response.json({ jsonrpc: "2.0", id, error: { code: -32603, message: "no database" } });
+  } });
+  const subscription = await subscribe("room.said", { room: "a" });
+  assert.equal(failures, 3);
+  assert.ok(subscription.cursor);
+  await say("one");
+  assert.deepEqual(await take(subscription, 1), ["one"]);
+});
