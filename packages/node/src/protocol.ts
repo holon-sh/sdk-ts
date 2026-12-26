@@ -40,7 +40,7 @@ export type CompleteResult<Output> = Completed & { isError?: false; structuredCo
 /** Full tool result: successful typed output, an application error, or an input-required continuation. */
 export type ToolResult<Output> = CompleteResult<Output> | (Completed & { isError: true; structuredContent?: unknown }) | InputRequiredResult;
 
-/** What a function declared with `app.fn` returns when that is not an object: text, nothing, or another JSON value. */
+/** What a function declared with `app.fn` returns when that is not an object: nothing, or a JSON value, which it sends as the member `result`. A string of an app with an earlier SDK is `text`. */
 export type Returns = "text" | "void" | "value";
 /** What typed calls return, by tool name: the outputs O, with what the functions F names return in place of what they send. */
 export type Returned<O, F> = {
@@ -108,7 +108,7 @@ export class TaskLimitError extends Error {
 /** Thrown by `start` when the function is not a task, before it runs: its app no longer marks it, or nothing in front of the app keeps tasks. */
 export class NotATask extends Error { override name: string = "NotATask"; }
 
-/** What a task has come to: what its function returned, or what the function last said of its progress. */
+/** What a task has come to: what its function returned, or while it runs, the last message of an MCP progress notification from it or of Holon, such as that it was asked to stop. */
 export type TaskStatus<Out> = { done: true; value: Out } | { done: false; message?: string };
 /** A function that was started as a task: its id, and what to ask about it. The work goes on whoever holds this. */
 export interface Task<Out> {
@@ -228,8 +228,8 @@ interface ToolMethods<S extends Server> {
   readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: AsData<S["inputs"][K]> }) => ToolCall;
 }
 interface TaskMethods<S extends Server> {
-  /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
-  readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
+  /** `tools.call` that lets the server decide to answer with a task instead of the result: `resultType` tells the two apart. A function of an app has `start` for this, which never runs in place. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
+  readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
   readonly get: (taskId: string, options?: CallOptions) => Promise<DetailedTask>;
   /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */

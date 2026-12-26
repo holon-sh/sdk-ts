@@ -30,14 +30,14 @@ interface Row {
 
 const rows: Row[] = [
   {
-    name: "tasks.start returns the task as the server sent it",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "task" } }),
+    name: "tasks.call returns the task as the server sent it",
+    act: app => app.tasks.call({ name: "pack", arguments: { answer: "task" } }),
     request: "tools/call pack declared",
     returns: { ...created, content: [], ...served },
   },
   {
-    name: "tasks.start returns the tool result when the server answers directly",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "direct" } }),
+    name: "tasks.call returns the tool result when the server answers directly",
+    act: app => app.tasks.call({ name: "pack", arguments: { answer: "direct" } }),
     request: "tools/call pack declared",
     returns: { resultType: "complete", ...packed, ...served },
   },
@@ -123,12 +123,12 @@ test("a task and a call send the x-mcp-header arguments their contract declares,
     ],
   });
   const options = { headers: { "x-workspace": "a" } };
-  await app.tasks.start({ name: "route", arguments: { tenant: "acme" } }, options);
+  await app.tasks.call({ name: "route", arguments: { tenant: "acme" } }, options);
   await app.tools.call({ name: "ping", arguments: { tenant: "gamma" } }, options);
   assert.deepEqual(tenantHeaders, ["acme", null, "gamma"]);
 
   const untyped = packer(t);
-  await untyped.app.tasks.start({ name: "route", arguments: { tenant: "beta" } }, options);
+  await untyped.app.tasks.call({ name: "route", arguments: { tenant: "beta" } }, options);
   assert.equal(untyped.tenantHeaders.at(-1), "beta");
 });
 

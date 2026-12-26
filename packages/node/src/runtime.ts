@@ -188,7 +188,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
   const call = ((request, options) => checked(request, options)) as Protocol<Untyped>["tools"]["call"];
   const kept = { tasks: true };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze({
-    start: ((request, options) => checked(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
+    call: ((request, options) => checked(request, options, true)) as Protocol<Untyped>["tasks"]["call"],
     get: (taskId: string, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().get(taskId, patient(options)) as Promise<DetailedTask>, kept),
     update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().update(taskId, inputResponses, patient(options)), kept),
     cancel: (taskId: string, options?: CallOptions) => link.connected(options, (connection, options) => connection.tasks().cancel(taskId, patient(options)), kept),

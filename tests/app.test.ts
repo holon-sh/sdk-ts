@@ -144,7 +144,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   });
   for (const [name, description, hints, holon] of [
     ["mine", "List the caller's open orders.", { readOnlyHint: true }, { effect: "read", output: "object", confirm: false }],
-    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "text", confirm: false }],
+    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "value", confirm: false }],
     ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { effect: "write", output: "void", confirm: false }],
     ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { effect: "destructive", output: "object", confirm: true }],
     ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { effect: "destructive", output: "object", confirm: false }],
@@ -266,6 +266,42 @@ test("a result is what its type declares, or a failure that says nothing of it",
   assert.deepEqual(await call(paged), { items: [{ id: "u1", name: "Ada" }], next: "2" });
   assert.deepEqual(await call(deeper), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(ruledOut), { kind: "row", value: { id: "u1" } });
+});
+
+const plain = new App(about);
+/** Say hello. */
+const hello = plain.fn.read(() => "hello");
+/** The orders of a store. */
+const listed = plain.fn.read((): Public[] => [row], { content: rows => `${rows.length} rows` });
+/** Count the orders. */
+const total = plain.fn.read((): number => 3);
+/** Find an order. */
+const found = plain.fn.read(({ id }: { id: string }): Public | null | undefined => ({ u1: row, u2: null })[id]);
+
+test("a function returns any JSON value, and sends one that is not an object as the member result", async t => {
+  const { call, tools, close } = await testApp(plain);
+  t.after(close);
+  const list = await tools.list();
+  assert.deepEqual(list.map(({ name, _meta, outputSchema }) => [name, (_meta?.["sh.holon/fn"] as { output: string }).output, outputSchema?.required]), [
+    ["hello", "value", ["result"]], ["listed", "value", ["result"]], ["total", "value", ["result"]], ["found", "value", undefined],
+  ]);
+  const sent = async (name: string, args = {}) => {
+    const { content, structuredContent } = await tools.call({ name, arguments: args }) as { content?: unknown; structuredContent?: unknown };
+    return [structuredContent, content];
+  };
+  const text = (text: string) => [{ type: "text", text }];
+  assert.deepEqual(await sent("hello"), [{ result: "hello" }, text("hello")]);
+  assert.deepEqual(await sent("listed"), [{ result: [{ id: "u1", name: "Ada" }] }, text("1 rows")]);
+  assert.deepEqual(await sent("total"), [{ result: 3 }, text("3")]);
+  assert.deepEqual(await sent("found", { id: "u1" }), [{ result: { id: "u1", name: "Ada" } }, text('{"id":"u1","name":"Ada"}')]);
+  assert.deepEqual(await sent("found", { id: "u2" }), [{ result: null }, text("null")]);
+  assert.deepEqual(await sent("found", { id: "u3" }), [{}, []]);
+
+  const greeting: string = await call(hello);
+  const rows: Public[] = await call(listed);
+  const count: number = await call(total);
+  assert.deepEqual([greeting, rows, count], ["hello", [{ id: "u1", name: "Ada" }], 3]);
+  assert.deepEqual([await call(found, { id: "u2" }), await call(found, { id: "u3" })], [null, undefined]);
 });
 
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
@@ -500,7 +536,7 @@ const preview = counter.fn.read(async (): Promise<void> => void (await apps.cata
 /** Say what happened to the stock. */
 const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
-const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
+const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.call({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
 const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
@@ -510,7 +546,7 @@ const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
   const heard: string[] = [];
   const hear = ({ message }: Error) => { heard.push(message); };
   await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
-  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.tasks.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
   await apps.catalog.reserve({ quantity: 1 }).catch(hear);
   return { heard };
 });

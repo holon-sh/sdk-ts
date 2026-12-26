@@ -28,6 +28,7 @@ const made = `new App({ name: "com.example/app", version: "0.1.0", description: 
 
 const sent = (properties: object, required = Object.keys(properties)) => ({ type: "object", properties, ...(required.length && { required }) });
 const object = (properties: object, required?: string[]) => ({ ...sent(properties, required), additionalProperties: false });
+const value = (result: object) => ({ outputSchema: sent({ result }), value: true });
 
 test("derive reads the functions that a file declares, with every constraint and named type", t => {
   const root = project(t, {
@@ -82,6 +83,8 @@ function file(input: {
 const filing = app.fn.write(file);
 /** Say goodbye. */
 const goodbye = ${made}.fn.read((): string & MaxLength<80> => "goodbye");
+/** The newest row. */
+const latest = ${made}.fn.read(async (): Promise<Row[] | number | null | void> => {});
 export default app;
 `,
   });
@@ -93,7 +96,7 @@ export default app;
     renaming: { description: "Rename a row.", inputSchema: object({ id: { type: "string" } }) },
     removing: { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) },
     wiping: { description: "Wipe every row.", inputSchema: object({ all: { type: "boolean" } }) },
-    hello: { description: "Say hello.", text: true },
+    hello: { description: "Say hello.", ...value({ type: "string" }) },
   }));
   assert.deepEqual(derive(join(root, "app.ts")), {});
   const row = object({ count: { type: "integer" } });
@@ -120,7 +123,8 @@ export default app;
       },
       outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" } }), sent({ error: { type: "string" } })] },
     },
-    goodbye: { description: "Say goodbye.", text: true },
+    goodbye: { description: "Say goodbye.", ...value({ type: "string", maxLength: 80 }) },
+    latest: { description: "The newest row.", outputSchema: { ...sent({ result: { anyOf: [{ type: "null" }, { type: "number" }, { type: "array", items: { $ref: "#/$defs/Row" } }] } }, []), $defs: { Row: sent({ count: { type: "integer" } }) } }, value: true },
   });
 });
 
@@ -211,9 +215,8 @@ const refusals: [declared: string, ...why: string[]][] = [
   ["(input: Context, ctx: Context): void => {}", `input: ${noInput}`],
   ["(): { user: User } => ({ user: new User() })", "result.user.key: only a plain public property", "result.user.hash: only a plain public property", "result.user.#salt: only a plain public property", "result.user.salt: only a plain public property", "result.user.name: only a plain public property"],
   ["() => ({ hash: '' })", "result: write an explicit return type"],
-  ["(): { a: string } | undefined => undefined", "result: cannot be undefined"],
   ["(): any => ''", "result: any says nothing"],
-  ["(): string[] => []", "result: must be an object"],
+  ["() => ['']", "result: write an explicit return type"],
   ['(input: { a: File; b: File & Accept<"text/csv">; c: Blob[] }): void => {}', `input.a: File ${importFile}`, `input.b: File ${importFile}`, `input.c[]: Blob ${importFile}`],
   ["(input: { a: string & MaxSize<5>; b: Attachment & Minimum<1> }): void => {}", "input.a: maxSize only applies to file", "input.b: minimum only applies to number"],
   ["(input: { a: Attachment & { name: string } }): void => {}", "input.a: only Accept and MaxSize narrow a File"],
@@ -342,8 +345,8 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
   const bundle = deriveAll(root);
   const text = object({ text: { type: "string" } });
   assert.deepEqual(bundle.files, {
-    "server.ts": { hello: { description: "Say hello.", inputSchema: object({ cents: { type: "integer" } }), text: true } },
-    "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, text: true }, shout: { description: "Shout text.", inputSchema: text, text: true } },
+    "server.ts": { hello: { description: "Say hello.", inputSchema: object({ cents: { type: "integer" } }), ...value({ type: "string" }) } },
+    "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, ...value({ type: "string" }) }, shout: { description: "Shout text.", inputSchema: text, ...value({ type: "string" }) } },
   });
   assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"], "../server.ts": bundle.files["server.ts"] });
   writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/orders", $schema: "https://example.com" }));
