@@ -9,7 +9,7 @@ import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./app.js";
 import type { FileRules } from "./ext/files.shared.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
-import { TAKEN } from "./protocol.js";
+import { TAKEN, isRecord } from "./protocol.js";
 
 const SERVER_FIELDS = ["name", "version", "description", "title", "websiteUrl"] as const;
 /** App metadata read from `server.json` when omitted from `new App(...)`. */
@@ -42,9 +42,8 @@ export function readServerDefaults(file: string): ServerDefaults | undefined {
   if (!dir) return undefined;
   const path = join(dir, "server.json");
   const written: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof written !== "object" || written === null || Array.isArray(written)) throw new TypeError(`${path} must contain a JSON object`);
-  const record = written as Record<string, unknown>;
-  return Object.fromEntries(SERVER_FIELDS.filter(field => typeof record[field] === "string").map(field => [field, record[field]]));
+  if (!isRecord(written)) throw new TypeError(`${path} must contain a JSON object`);
+  return Object.fromEntries(SERVER_FIELDS.filter(field => typeof written[field] === "string").map(field => [field, written[field]]));
 }
 
 type TypeScript = { api: typeof Api; ast: typeof Ast };

@@ -4,7 +4,6 @@ import { downloads } from "holon-sh/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, ToolError } from "holon-sh/app";
-import type { Context } from "holon-sh/context";
 import { bindApps, createApps, type AppClient, type Untyped } from "holon-sh/runtime";
 import { task as asTask, TaskCancelled, type TaskState } from "holon-sh/tasks";
 import { testApp } from "holon-sh/testing";

@@ -14,7 +14,7 @@ import { getContext, type Context } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
-import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
+import { app as wiping, state } from "./fixtures/wipe.ts";
 import { connectClient, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
