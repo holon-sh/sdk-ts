@@ -10,14 +10,14 @@ import { environment, listen, serve, type Message } from "./helpers.ts";
 
 function orders() {
   const server = new McpServer({ name: "orders", version: "1" });
-  server.registerTool("get_order", { inputSchema: z.strictObject({ id: z.string() }) }, async ({ id }) => ({ content: [], structuredContent: { id } }));
+  server.registerTool("get_order", { inputSchema: z.strictObject({ id: z.string() }) }, async ({ id }) => ({ content: [], structuredContent: { id, declared: server.server.getClientCapabilities() } }));
   return server;
 }
 
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] } as const;
 const identity = { name: "checkout", version: "1" };
 
-test("an explicit and an environment-bound call each send a server one request, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
+test("an explicit and an environment-bound call each send a server one request, clients declare only that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
   const requests: unknown[] = [];
@@ -26,7 +26,8 @@ test("an explicit and an environment-bound call each send a server one request, 
     requests.push(req.headers["mcp-method"]);
   });
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint } });
-  await bound.orders.get_order({ id: "a" });
+  const { structuredContent } = await bound.orders.get_order({ id: "a" }) as { structuredContent: unknown };
+  assert.deepEqual(structuredContent, { id: "a", declared: { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": {} } } });
   await bound.orders.get_order({ id: "b" });
   const apps = createApps(identity, { payments: null });
   process.env.PAYMENTS_MCP_URL = endpoint;
