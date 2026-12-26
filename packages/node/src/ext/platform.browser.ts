@@ -1,4 +1,4 @@
-import type { File } from "./files.js";
+import type { File } from "../files.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 

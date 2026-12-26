@@ -99,7 +99,8 @@ A call lasts as long as its caller waits. Mark a function `task: true` when its 
 
 ```ts
 // reports/server.ts
-import { App, type Context } from "holon-sh/app";
+import { App } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
 import { allOrders, upload } from "./orders.ts"; // reports' own code
 
 const app = new App();
@@ -304,7 +305,8 @@ On SIGTERM it takes no more requests and exits once the calls in flight have bee
 A function's `Context` tells it who called and which address the app was reached at. Use the address to build links that work wherever the app runs:
 
 ```ts
-import { App, type Context } from "holon-sh/app";
+import { App } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
 
 const app = new App();
 export default app;
@@ -313,7 +315,7 @@ export default app;
 export const share = app.fn.read(({ principal, origin }: Context): string => `${origin}/?by=${principal?.subject ?? "guest"}`);
 ```
 
-`principal` is the signed-in user, or null when there is none. Outside a function, such as in a resource, `getContext` from `holon-sh/context` reads both from the MCP SDK's `ctx.http`.
+`principal` is the signed-in user, or null when there is none. Outside a function, such as in a resource, `getContext` from the same module reads both from the MCP SDK's `ctx.http`.
 
 ## A page in MCP Apps hosts
 

@@ -3,7 +3,7 @@
 import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
 import { base64, sha256 } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
-import type { File } from "./files.js";
+import type { File } from "../files.js";
 import type { Connection } from "../link.js";
 import type { CallOptions } from "../protocol.js";
 

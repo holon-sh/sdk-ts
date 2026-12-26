@@ -2,10 +2,11 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { InsufficientScopeError, ProtocolError, SdkHttpError } from "@modelcontextprotocol/client";
-import { downloads } from "holon-sh/ext/files";
+import { downloads } from "holon-sh/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, ToolError, type Context } from "holon-sh/app";
+import { App, ToolError } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
 import { bindApps, createApps, NotATask, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, type AppClient, type Untyped } from "holon-sh/runtime";
 import { environment, holon, scripted, start } from "./helpers.ts";
 

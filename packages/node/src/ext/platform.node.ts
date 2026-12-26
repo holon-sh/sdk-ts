@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type * as undici from "undici";
 import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import { ToolError } from "../protocol.js";
-import type { File } from "./files.js";
+import type { File } from "../files.js";
 
 export { checkCall } from "../holder.js";
 

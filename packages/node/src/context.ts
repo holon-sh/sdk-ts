@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
+import type { ServerContext } from "@modelcontextprotocol/server";
 import { ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
@@ -25,6 +26,13 @@ export interface EgressDestination { host: string; ports: number[] }
 export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
 /** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
 export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
+/** The caller and request context passed to an app function. */
+export interface Context extends Readonly<RequestContext> {
+  /** Aborted when the caller cancels the call or goes away. */
+  readonly signal: AbortSignal;
+  /** The MCP SDK's own context of the request. */
+  readonly mcp: ServerContext;
+}
 
 interface Admitted { iss?: unknown; sub?: unknown; claims?: IdentityClaims; act?: Record<string, unknown>; caller?: unknown }
 

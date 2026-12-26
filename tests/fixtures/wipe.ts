@@ -1,5 +1,6 @@
 import { createRequestStateCodec, inputRequired } from "@modelcontextprotocol/server";
-import { App, ask, type Context } from "holon-sh/app";
+import { App, ask } from "holon-sh/app";
+import type { Context } from "holon-sh/context";
 
 export const state = { question: "Go ahead?", typed: undefined as string | undefined, wiped: [] as string[] };
 

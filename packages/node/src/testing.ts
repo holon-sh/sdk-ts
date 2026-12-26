@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { HolonFn, Sent } from "./app.js";
-import { downloads } from "./ext/files.js";
+import { downloads } from "./files.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";

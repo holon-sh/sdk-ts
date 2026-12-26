@@ -21,8 +21,8 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
-import type { Caller, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/ext/files";
+import { App, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import type { Caller, Context, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/files";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
 
@@ -142,7 +142,7 @@ test("derive reads the files that a function takes, at any depth, the most bytes
   const root = project(t, {
     "server.ts": `
 import { App, type Json, type MaxItems } from "holon-sh/app";
-import type { Accept, File, MaxSize } from "holon-sh/ext/files";
+import type { Accept, File, MaxSize } from "holon-sh/files";
 type Photo = File & Accept<"image/*" | ".heic"> & MaxSize<20971520>;
 type Note = File & MaxSize<1>;
 interface Page { scan: File & MaxSize<9> & MaxSize<5> }
@@ -181,7 +181,7 @@ const save = app.fn.read(async (): Promise<File> => new Blob([]));
   });
 });
 
-const importFile = `is the platform's own class; import type { File } from "holon-sh/ext/files"`;
+const importFile = `is the platform's own class; import type { File } from "holon-sh/files"`;
 const onlyFile = "a function that returns a file returns exactly a File";
 const uncounted = "nothing says how many files this type holds; use a list of files & MaxItems<N>";
 const noInput = "a caller cannot say who it is in an argument; take Context as the last parameter";
@@ -386,7 +386,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", han
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, Cursor } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Cursor } from "holon-sh/app"; import type { Context } from "holon-sh/context"; import type { File, MaxSize } from "holon-sh/files";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};

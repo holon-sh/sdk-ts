@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import { App, type MaxItems } from "holon-sh/app";
-import { downloads, type Accept, type File, type MaxSize } from "holon-sh/ext/files";
+import { downloads, type Accept, type File, type MaxSize } from "holon-sh/files";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { press } from "./fixtures/press.ts";
