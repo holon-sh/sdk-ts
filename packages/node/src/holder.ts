@@ -37,9 +37,9 @@ export const refusal = (caller: Pick<Running, "name" | "effect">, called: string
     ? `${caller.name} is declared ${caller.effect === "read" ? "read" : "destructive: false"} and called ${called}, which ${effect === "write" ? "is not read-only" : "may be destructive"}`
     : undefined;
 
-export function refuse(why: string): never {
+export function refuse(why: string, Thrown: new (why: string) => Error = Error): never {
   console.error(why);
-  throw new Error(why);
+  throw new Thrown(why);
 }
 
 export function checkCall(called: string, effect: Effect): void {

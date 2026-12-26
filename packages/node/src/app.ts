@@ -27,8 +27,10 @@ import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
+import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, ToolError, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
+
+export { ToolError };
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -93,16 +95,6 @@ export interface Question {
 /** Builds the question a `confirm` callback asks. With `typed`, the caller accepts by typing that text. */
 export function ask(question: string, { typed }: { typed?: string } = {}): Question {
   return { [questionBrand]: true, question, typed };
-}
-
-/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
-export class ToolError extends Error {
-  override name: string = "ToolError";
-  readonly data?: Record<string, unknown>;
-  constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
-    super(message, { cause });
-    this.data = data;
-  }
 }
 
 /** Rethrows a `ToolCallError` that has text as a `ToolError` with the same text and data, so that the caller reads what the other app said, and any other error as it is. */

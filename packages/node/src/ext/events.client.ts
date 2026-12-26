@@ -1,5 +1,6 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { expect, isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
+import { ToolError } from "../protocol.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
@@ -32,7 +33,8 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
     const resolved = link.endpoint(true);
     const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
+    const expired = new AbortController();
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal, expired.signal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, ext);
 
@@ -40,7 +42,11 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
     try {
       await untilAborted(connection.ready, stopSignal);
       let failed: unknown;
-      connection.client.onerror = error => { if (error.message.includes("is retried")) failed = error.cause; };
+      connection.client.onerror = error => {
+        if (error.message.includes("is retried")) failed = error.cause;
+        // The extension would connect again for ever once the caller's identity has expired.
+        if (error instanceof ToolError) expired.abort(error);
+      };
       sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
       // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
       if (failed && sub.cursor === null) throw failed;
@@ -90,6 +96,7 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
         } finally {
           await stop();
         }
+        expired.signal.throwIfAborted();
       },
     };
   };
