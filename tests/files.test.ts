@@ -5,9 +5,8 @@ import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextpro
 import { App, type MaxItems } from "holon-sh/app";
 import { downloads, type Accept, type File, type MaxSize } from "holon-sh/files";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
-import { testApp } from "holon-sh/testing";
 import { press } from "./fixtures/press.ts";
-import { connectClient, environment, scripted, serve, start } from "./helpers.ts";
+import { connectClient, environment, openApp, scripted, serve, start } from "./helpers.ts";
 
 const EXTENSION = "io.modelcontextprotocol/files";
 const fileInput = { type: "object", "x-mcp-file": { maxSize: 64 }, properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" }, digest: { type: "object" }, data: { type: "string" } }, required: ["id", "mimeType", "size"] };
@@ -147,12 +146,6 @@ const archive = new App({ name: "com.example/archive", version: "0.1.0", descrip
 /** Keep a file. */
 const keep = archive.fn.write((input: { page: { is: "thumbnail"; scan: File & MaxSize<1> } | { is: "original"; scan: File & MaxSize<4> }; padding?: string }): void => {});
 
-async function serving(t: TestContext, app = album) {
-  const client = await testApp(app);
-  t.after(() => client.close());
-  return client;
-}
-
 test("an app takes files from the first function declared to, and keeps the subscribers it had", { timeout: 10000 }, async t => {
   const url = `${await start(t, { default: press })}/mcp`;
   const print = { name: "print", arguments: { padding: "a".repeat(4_194_304) } };
@@ -175,7 +168,7 @@ const jpeg = (name: string, body: string) => new globalThis.File([body], name, {
 
 test("a function takes files at any depth of its input, and its confirm sees only what they are", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const client = await serving(t);
+  const client = await openApp(t, album);
   const asked = { confirm: "Add a.jpg, image/jpeg, 5 bytes?" };
   const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new globalThis.File([], "c.HEIC")], pages: [{ scan: new globalThis.File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
   assert.deepEqual(added, ["a.jpg image/jpeg 5 alpha", "b", "c.HEIC application/octet-stream 0 ", "d.pdf application/pdf;version=2 5 delta"]);
@@ -184,7 +177,7 @@ test("a function takes files at any depth of its input, and its confirm sees onl
 });
 
 test("a returned file is embedded in the result, whatever its size", async t => {
-  const client = await serving(t);
+  const client = await openApp(t, album);
   const copied = await client.tools.call({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
   assert.deepEqual(copied.content, [
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
@@ -206,7 +199,7 @@ test("an app takes the most bytes of files that one of its functions declares, b
   for (const over of [{ file: file("a", 4_000_001) }, { more: [most.more[0], file("c", 1_000_001)] }, { more: [...most.more, file("d", 1)] }]) {
     assert.equal((await connected.callTool({ name: "copy", arguments: { ...most, ...over } })).isError, true);
   }
-  const limited = await serving(t, archive);
+  const limited = await openApp(t, archive);
   const scan = new Blob(["scan"]);
   await limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(900_000) });
   await assert.rejects(limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(1_000_000) }), /1000000/);
@@ -214,7 +207,7 @@ test("an app takes the most bytes of files that one of its functions declares, b
 });
 
 test("a function is given a file's name without its folders and drives", async t => {
-  const client = await serving(t);
+  const client = await openApp(t, album);
   for (const [name, given] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]]) {
     const { content } = await client.tools.call({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
     assert.partialDeepStrictEqual(content, [{ text: `${given} (text/plain, 0 bytes)` }]);
@@ -222,7 +215,7 @@ test("a function is given a file's name without its folders and drives", async t
 });
 
 test("a call whose files are not what the function takes does nothing", async t => {
-  const client = await serving(t);
+  const client = await openApp(t, album);
   const { ran: before } = await client.call(count);
   const photo = { id: "a", name: "a.jpg", mimeType: "image/jpeg", size: 5, data: btoa("alpha") };
   for (const [photos, why] of [
@@ -241,7 +234,7 @@ test("a call whose files are not what the function takes does nothing", async t 
 });
 
 test("a caller that does not declare the files extension is offered each function without the files it can do without", async t => {
-  const client = await serving(t);
+  const client = await openApp(t, album);
   const tools = await client.tools.list();
   assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
   assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "file", "object"]);

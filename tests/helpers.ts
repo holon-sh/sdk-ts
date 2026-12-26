@@ -12,6 +12,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
+import { testApp } from "holon-sh/testing";
 
 export { buffer as readBody } from "node:stream/consumers";
 
@@ -21,6 +22,13 @@ export function environment(t: TestContext, variables: Record<string, string>) {
   const saved = process.env;
   process.env = { ...saved, ...variables };
   t.after(() => { process.env = saved; });
+}
+
+/** A test's client of an app, closed when the test ends. */
+export async function openApp(t: TestContext, ...served: Parameters<typeof testApp>) {
+  const client = await testApp(...served);
+  t.after(() => client.close());
+  return client;
 }
 
 export function withHeaders(extra: Record<string, string>): typeof fetch {
