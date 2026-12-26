@@ -227,7 +227,9 @@ const open = board.fn.read(async (): Promise<void> => {
 
 test("in an app a watch ends with the request it was made for, and one for the app itself goes on", { timeout: 20_000 }, async t => {
   fresh(t);
-  environment(t, { SHOP_MCP_URL: `${await start(t, { default: shop })}/mcp` });
+  const served = await testApp(shop);
+  t.after(served.close);
+  environment(t, { SHOP_MCP_URL: served.url });
   const client = await testApp(board, { principal: { subject: "ada" } });
   t.after(() => client.close());
   await client.call(open);
