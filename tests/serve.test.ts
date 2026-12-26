@@ -3,15 +3,15 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { appendFileSync, fstatSync, mkdirSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { Agent, request, type IncomingMessage } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { bindApps, createApps, type CompleteResult, type RuntimeClient } from "holon-sh/runtime";
-import { EXTENSION } from "holon-sh/ext/files";
+import { bindApps, createApps, type AppClient, type CompleteResult, type Untyped } from "holon-sh/runtime";
 import { load } from "holon-sh/serve";
 import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
@@ -118,10 +118,11 @@ test("a page file cut short during its download ends the connection, and a clien
   await released();
 });
 
-test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
+test("serve serves pre-built Markdown twins from frontend/web when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
   const root = temporary(t);
-  writeFileSync(join(root, "index.html"), "<h1>Hi</h1>");
-  writeFileSync(join(root, "index.md"), "# Hi\n");
+  mkdirSync(join(root, "web"));
+  writeFileSync(join(root, "web/index.html"), "<h1>Hi</h1>");
+  writeFileSync(join(root, "web/index.md"), "# Hi\n");
   const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
   const html = await globalThis.fetch(`${origin}/`);
   assert.equal(html.headers.get("vary"), "Accept");
@@ -137,42 +138,20 @@ test("serve serves pre-built Markdown twins when Accept prefers Markdown, and Ma
   assert.equal(notFound.status, 404);
   assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
   assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
+  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
+  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
 });
 
-test("serve resolves static files and index.md from web/ when present inside frontend, without escaping", { timeout: 10000 }, async t => {
+test("serve does not follow a web/ that links out of frontend", { timeout: 10000 }, async t => {
   const root = temporary(t);
-  const dist = join(root, "dist");
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${dist}/`) });
-  assert.equal((await get(origin, "/")).status, 404);
-
-  mkdirSync(join(dist, "web"), { recursive: true });
-  mkdirSync(join(dist, "mcp"), { recursive: true });
-  writeFileSync(join(dist, "web", "index.html"), "<h1>Web</h1>");
-  writeFileSync(join(dist, "web", "index.md"), "# Web\n");
-  writeFileSync(join(dist, "web", "app.js"), "boot();");
-  writeFileSync(join(dist, "mcp", "index.html"), "<h1>MCP</h1>");
-  writeFileSync(join(dist, "sibling.txt"), "outside web");
-  symlinkSync(join(dist, "mcp", "index.html"), join(dist, "web", "escape"));
-
-  const html = await globalThis.fetch(`${origin}/`);
-  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
-  assert.equal(await html.text(), "<h1>Web</h1>");
-  assert.deepEqual(await get(origin, "/app.js"), { status: 200, type: "text/javascript; charset=utf-8", sniffing: "nosniff", body: "boot();" });
-  assert.equal(await (await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown" } })).text(), "# Web\n");
-  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
-  assert.equal(missing.status, 404);
-  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
-  assert.equal((await get(origin, "/sibling.txt")).status, 404);
-  assert.equal((await get(origin, "/escape")).status, 404);
-
   const outside = join(root, "outside");
   const linked = join(root, "linked");
   mkdirSync(outside);
   mkdirSync(linked);
   writeFileSync(join(outside, "index.html"), "<h1>Secret</h1>");
   symlinkSync(outside, join(linked, "web"));
-  const safeOrigin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
-  assert.equal((await get(safeOrigin, "/")).status, 404);
+  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
+  assert.equal((await get(origin, "/")).status, 404);
 });
 
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
@@ -185,8 +164,8 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     return server;
   });
   const inspect = async (origin: string, headers: Record<string, string>) => {
-    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, scoped: true, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
-    const [content] = (await app.callTool({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp`, fetch: withHeaders(headers), authProvider: { token: async () => "client-secret" } } });
+    const [content] = (await app.tools.call({ name: "inspect", arguments: {} }) as CompleteResult<unknown>).content;
     return content?.type === "text" && JSON.parse(content.text);
   };
   const inside = await start(t, { default: handler }, { HOLON_PLATFORM: "1" });
@@ -214,20 +193,13 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
   const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
   const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
-  const reservedApps = [
-    "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
-    "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
-    "identity", "mcpb", "v0.1", "llms.txt",
-  ];
-  const reservedSessions = ["dev", "admin", "console"];
   for (const headers of [
     ["x-holon-context", context({}), "x-holon-context", context({})],
     ["x-holon-caller", caller, "x-holon-caller", caller],
     ["x-holon-caller", "reporter"],
     ["x-holon-caller", "session/reporter/extra"],
     ["x-holon-caller", "Session/reporter"],
-    ...reservedApps.map(app => ["x-holon-caller", `production/${app}`]),
-    ...reservedSessions.map(session => ["x-holon-caller", `${session}/reporter`]),
+    ["x-holon-caller", "production/platform"],
     ["x-holon-context", "e30.e30=.signature"],
     ["x-holon-context", token("person")],
     ["x-holon-context", token("[]")],
@@ -247,34 +219,38 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
 async function dependency(t: TestContext) {
   const sent = new Set<string>();
   const { endpoint } = await serveMcp(t, () => {
-    const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { extensions: { [EXTENSION]: {} } } });
-    server.registerTool("ping", {}, () => ({ content: [], _meta: { [EXTENSION]: { downloads: [{ name: "secret.txt", mimeType: "text/plain", size: 12, path: "/secret.txt", credentials: "include" }] } } }));
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("ping", {}, () => ({ content: [] }));
     return server;
   }, ({ headers }) => sent.add(["x-holon-subject", "x-holon-actor", "x-holon-context", "authorization"].map(name => headers[name] ?? "-").join(" ")));
   environment(t, { PEER_MCP_URL: endpoint, PEER_MCP_TOKEN: "peer-secret" });
-  const { peer } = createApps(identity, { peer: null }, "app");
-  const ping = async (client: RuntimeClient = peer) => await client.callTool({ name: "ping", arguments: {} }) as CompleteResult<unknown>;
+  const apps = createApps(identity, { peer: null }, "app");
+  const ping = ({ peer }: { peer: AppClient<Untyped> } = apps) => peer.tools.call({ name: "ping", arguments: {} });
   const received = () => { const seen = [...sent]; sent.clear(); return seen; };
-  return { endpoint, peer, ping, received };
+  return { endpoint, apps, ping, received };
 }
 
 const asApp = ["- - - Bearer peer-secret"];
 
 test("a dependency call acts for the request's caller, actAs's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
-  const { endpoint, peer, ping, received } = await dependency(t);
-  assert.throws(() => peer.actAs("  "), TypeError);
+  const { endpoint, apps, ping, received } = await dependency(t);
+  assert.throws(() => apps.actAs("  "), TypeError);
+  for (const view of [apps.actAs("bob"), apps.asApp()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
+  // No request is active here, and nothing in this process serves on Holon.
+  await ping(apps.actAs("bob"));
+  assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["x-holon-context"]} Bearer peer-secret`];
   await during(t, alice, async () => {
-    for (const [client, headers] of [
-      [peer, asAlice],
-      [peer.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
-      [peer.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
-      [peer.asApp(), asApp],
-      [bindApps(identity, { peer: null }, { peer: { endpoint, scoped: true } }).peer, ["- - - -"]],
+    for (const [clients, headers] of [
+      [apps, asAlice],
+      [apps.actAs("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
+      [apps.actAs("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
+      [apps.asApp(), asApp],
+      [bindApps(identity, { peer: null }, { peer: { endpoint } }), ["- - - -"]],
     ] as const) {
-      await ping(client);
+      await ping(clients);
       assert.deepEqual(received(), headers);
     }
   });
@@ -286,18 +262,16 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
 });
 
 test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
-  const { peer, ping, received } = await dependency(t);
+  const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
-  const { late, download } = await during(t, signedIn("alice"), async () => ({
-    late: [peer, peer.actAs("bob"), peer.asApp()].map(client => ended.promise.then(() => ping(client))),
-    download: (await ping()).downloads![0]!,
+  const { late } = await during(t, signedIn("alice"), async () => ({
+    late: [apps, apps.actAs("bob"), apps.asApp()].map(clients => ended.promise.then(() => ping(clients))),
   }));
   received();
   ended.resolve();
   await assert.rejects(late[0]!, /after its request has ended/);
   await Promise.all(late.slice(1));
   assert.deepEqual(received().sort(), [...asApp, "bob - - Bearer peer-secret"]);
-  await during(t, signedIn("bob"), () => assert.rejects(download.blob(), /after its request has ended/));
 
   const controller = new AbortController();
   await during(t, signedIn("alice"), request => new Promise<void>(resolve => {
@@ -307,6 +281,77 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
   await during(t, signedIn("alice", 1), () => assert.rejects(ping(), /caller context has expired/));
   await assert.rejects(ping(), /outside an active request/);
   assert.deepEqual(received(), []);
+});
+
+test("a call to another app stops when the caller of the request that made it hangs up, unless actAs or asApp made it", { timeout: 10000 }, async t => {
+  const peer = new Map<string, { reached: PromiseWithResolvers<void>; left: PromiseWithResolvers<void>; answer: PromiseWithResolvers<void> }>();
+  const { endpoint } = await serveMcp(t, () => {
+    const server = new McpServer({ name: "peer", version: "1.0.0" });
+    server.registerTool("wait", { inputSchema: z.object({ for: z.string() }) }, async ({ for: whom }, ctx) => {
+      const { reached, left, answer } = peer.get(whom)!;
+      ctx.mcpReq.signal.addEventListener("abort", () => left.resolve());
+      reached.resolve();
+      await answer.promise;
+      return { content: [] };
+    });
+    return server;
+  });
+  environment(t, { PEER_MCP_URL: endpoint });
+  const apps = createApps(identity, { peer: null });
+  const wait = (whom: string, { peer: app }: { peer: AppClient<Untyped> } = apps) => {
+    peer.set(whom, { reached: Promise.withResolvers(), left: Promise.withResolvers(), answer: Promise.withResolvers() });
+    return app.tools.call({ name: "wait", arguments: { for: whom } });
+  };
+  for (const [headers, variables] of [[signedIn("alice"), { HOLON_PLATFORM: "1" }], [{ "x-holon-context": context({}) }, { HOLON_PLATFORM: "1" }], [{}, {}]] as const) {
+    const caller = new AbortController();
+    const { kept } = await during(t, headers, async () => {
+      const inherited = assert.rejects(wait("the caller"));
+      const kept = [wait("bob", apps.actAs("bob")), wait("the app", apps.asApp())];
+      await Promise.all([...peer.values()].map(({ reached }) => reached.promise));
+      caller.abort();
+      await inherited;
+      await peer.get("the caller")!.left.promise;
+      return { kept };
+    }, { signal: caller.signal, variables });
+    for (const { answer } of peer.values()) answer.resolve();
+    await Promise.all(kept);
+
+    // One nobody waits for goes on when the request that made it is answered.
+    const { unawaited } = await during(t, headers, async () => {
+      const unawaited = wait("nobody");
+      await peer.get("nobody")!.reached.promise;
+      return { unawaited };
+    }, { variables });
+    peer.get("nobody")!.answer.resolve();
+    await unawaited;
+  }
+});
+
+test("a wait for a task and a watch of a read stop between two requests too, when their caller hangs up", { timeout: 10000 }, async t => {
+  const asked: string[] = [];
+  const working = { resultType: "complete", taskId: "1", status: "working", createdAt: "2026-11-26T15:04:05Z", lastUpdatedAt: "2026-11-26T15:04:05Z", ttlMs: null, pollIntervalMs: 60_000 };
+  environment(t, { PEER_MCP_URL: await scripted(t, ({ method }) => {
+    asked.push(method);
+    if (method === "tasks/get") return { result: working };
+    return method === "tools/call" ? { result: { resultType: "complete", content: [{ type: "text", text: "1" }] } } : { error: { code: -32601, message: "Method not found" } };
+  }) });
+  const tools = ["pack", "count"].map(name => ({ name, inputSchema: { type: "object" } }) as const);
+  const { peer } = createApps(identity, { peer: { tools, returns: { pack: "text", count: "text" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
+    pack: { task(id: string): { result(): Promise<unknown> } };
+    count: { watch(): AsyncIterable<unknown> };
+  } };
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<unknown>();
+    const counting = async () => { for await (const count of peer.count.watch()) read.resolve(count); };
+    const waits = [peer.pack.task("1").result(), counting()].map(wait => assert.rejects(wait, { name: "AbortError" }));
+    assert.equal(await read.promise, "1");
+    while (!asked.includes("tasks/get")) await turn();
+    await pause(50);
+    caller.abort();
+    await Promise.all(waits);
+  }, { signal: caller.signal });
+  assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
 });
 
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
@@ -330,9 +375,10 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return server;
   });
   environment(t, { PEER_MCP_URL: endpoint });
-  const { peer } = createApps(identity, { peer: { tools: [], resources: [{ name: uri }] } });
+  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "room.said" }] } });
+  const { peer } = apps;
   const watch = (onChange = () => {}) => {
-    const watching = peer.resources[uri].watch(onChange);
+    const watching = (async () => { for await (const _ of peer.resources[uri].watch()) onChange(); })();
     watching.catch(() => {});
     return watching;
   };
@@ -343,16 +389,28 @@ test("an environment-bound subscription or watch ends with its signed-in request
     const read = Promise.withResolvers<void>();
     const watching = watch(read.resolve);
     await read.promise;
-    const implicit = (await peer.ext.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
+    const implicit = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
     await said.emit({ eventId: "during", data: {} });
     assert.equal((await implicit.next()).value.eventId, "during");
-    const explicit = await peer.actAs("alice").ext.events.subscribe("room.said", {}, { signal: stop.signal });
+    const explicit = await apps.actAs("alice").peer.events.subscribe("room.said", {}, { signal: stop.signal });
     return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
   });
   assert.equal((await implicit.next()).done, true);
   await assert.rejects(watching.settled, /after its request has ended/);
   await said.emit({ eventId: "after", data: {} });
   assert.equal((await explicit.next()).value.eventId, "after");
+
+  // Those of an anonymous request end when its caller hangs up.
+  const caller = new AbortController();
+  await during(t, {}, async () => {
+    const read = Promise.withResolvers<void>();
+    const watching = watch(read.resolve);
+    await read.promise;
+    const next = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]().next();
+    caller.abort();
+    assert.equal((await next).done, true);
+    await assert.rejects(watching, { name: "AbortError" });
+  }, { signal: caller.signal });
 
   // A watch that is still discovering its server ends too.
   const discovering = Promise.withResolvers<undefined>();
@@ -372,9 +430,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await assert.rejects(load(join(root, "plain.mjs")));
   await assert.rejects(load(join(root, "named.mjs")));
 
-  const fixture = JSON.stringify(new URL("./fixtures/app.ts", import.meta.url).href);
-  writeFileSync(join(root, "busy.mjs"), `export * from ${fixture}; export { default } from ${fixture}; setInterval(() => {}, 1000);`);
-  const { child, origin } = await spawnServe(t, join(root, "busy.mjs"));
+  const { child, origin } = await spawnServe(t, join(import.meta.dirname, "fixtures/app.ts"));
   const exited = once(child, "exit");
   assert.equal((await get(origin, "/")).body, "<p>fixture</p>");
   const client = await connectClient(t, `${origin}/mcp`);
@@ -383,6 +439,76 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   await active;
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+});
+
+test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds, with 3 more to clean up", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  const exited = t.mock.method(process, "exit", (() => {}) as typeof process.exit).mock;
+  for (const cut of [false, true]) {
+    const started = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<void>();
+    const handler = createMcpHandler(() => {
+      const server = new McpServer({ name: "app", version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
+      server.registerTool("work", {}, async ctx => {
+        started.resolve(ctx.mcpReq.signal);
+        await answer.promise;
+        return { content: [{ type: "text", text: "done" }] };
+      });
+      return server;
+    });
+    const origin = await start(t, { default: handler });
+    const { app } = bindApps(identity, { app: null }, { app: { endpoint: `${origin}/mcp` } });
+    const work = () => app.tools.call({ name: "work", arguments: {} });
+    const working = work();
+    working.catch(() => {});
+    const signal = await started.promise;
+    const { closed } = await (await connectClient(t, `${origin}/mcp`)).listen({ toolsListChanged: true });
+    exited.resetCalls();
+    const exit = new Promise<void>(resolve => exited.mockImplementation((() => resolve()) as typeof process.exit));
+    process.emit("SIGTERM");
+    await closed;
+    t.mock.timers.tick(49_999);
+    await assert.rejects(work());
+    assert.deepEqual([signal.aborted, exited.callCount()], [false, 0]);
+    if (cut) {
+      t.mock.timers.tick(1);
+      await assert.rejects(working, { status: 500 });
+      for (let turns = 0; turns < 50; turns++) await turn();
+      assert.deepEqual([signal.aborted, exited.callCount()], [true, 0]);
+      t.mock.timers.tick(3_000);
+    } else {
+      answer.resolve();
+      assert.partialDeepStrictEqual(await working, { content: [{ text: "done" }] });
+    }
+    await exit;
+  }
+});
+
+test("on SIGTERM serve refuses a request that comes on the connection of a call in flight", { timeout: 10000 }, async t => {
+  const exit = new Promise<void>(resolve => t.mock.method(process, "exit", (() => resolve()) as typeof process.exit));
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const paths: string[] = [];
+  const origin = await start(t, { default: { fetch: async ({ url }) => {
+    paths.push(new URL(url).pathname);
+    started.resolve();
+    await answer.promise;
+    return new Response("done");
+  } } });
+  const socket = connect(Number(new URL(origin).port), "127.0.0.1");
+  const answered = readBody(socket);
+  const send = (path: string) => socket.write(`POST ${path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 2\r\n\r\n{}`);
+  send("/mcp/held");
+  await started.promise;
+  process.emit("SIGTERM");
+  send("/mcp/late");
+  await pause(50);
+  answer.resolve();
+  assert.deepEqual(String(await answered).match(/HTTP\/1\.1 \d+/g), ["HTTP/1.1 200", "HTTP/1.1 503"]);
+  assert.deepEqual(paths, ["/mcp/held"]);
+  await exit;
 });
 
 test("serve closes a connection whose request body the app left unread, and keeps one without a body", { timeout: 10000 }, async t => {

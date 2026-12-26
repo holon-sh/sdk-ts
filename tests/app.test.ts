@@ -6,11 +6,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createMcpHandler } from "@modelcontextprotocol/server";
-import { App, ask, relay, ToolError, type Confirmed, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
+import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { App, ask, relay, ToolError, type Context, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
 import { getContext } from "holon-sh/context";
 import { createPage } from "holon-sh/page";
-import { bindApps, type RuntimeClient } from "holon-sh/runtime";
+import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, purge, state, wipe } from "./fixtures/wipe.ts";
 import { connectClient, start, temporary } from "./helpers.ts";
@@ -74,23 +76,23 @@ const create = shop.fn.write((
 });
 
 /** Cancel one of the caller's orders. */
-const remove = shop.fn.destructive(({ id }: { id: string }, { value: order }: Confirmed<StoredOrder>): { removed: string } => {
-  orders.delete(order.id);
+const remove = shop.fn.write(({ id }: { id: string }, { principal }: Context): { removed: string } => {
+  orders.delete(own(id, principal).id);
   return { removed: id };
 }, {
   title: "Cancel order",
-  confirm: ({ id }, { principal }) => ask(`Cancel the order for ${own(id, principal).item}?`, own(id, principal)),
+  confirm: ({ id }, { principal }) => `Cancel the order for ${own(id, principal).item}?`,
 });
 
 /** Clear the read cache. */
-const clearCache = shop.fn.destructive((): { cleared: number } => ({ cleared: 7 }), { idempotent: true, confirm: false });
+const clearCache = shop.fn((): { cleared: number } => ({ cleared: 7 }), { idempotent: true });
 
 /** Say who is calling. */
 const whoami = shop.fn.read(async ({ principal }: Context): Promise<string | undefined> => principal?.subject);
 
 const recorded: () => void = () => orders.size;
 /** Record a visit. */
-const visit = shop.fn.write(recorded);
+const visit = shop.fn.write(recorded, { destructive: false });
 
 /** Fail without saying why. */
 const crash = shop.fn.read((): { ok: boolean } => {
@@ -111,7 +113,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   const anonymous = await testApp(shop);
   t.after(() => anonymous.close());
 
-  const tools = Object.fromEntries((await ada.listTools()).tools.map(tool => [tool.name, tool]));
+  const tools = Object.fromEntries((await ada.tools.list()).map(tool => [tool.name, tool]));
   const order = {
     type: "object",
     properties: {
@@ -142,7 +144,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
   });
   for (const [name, description, hints, holon] of [
     ["mine", "List the caller's open orders.", { readOnlyHint: true }, { effect: "read", output: "object", confirm: false }],
-    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "text", confirm: false }],
+    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "value", confirm: false }],
     ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { effect: "write", output: "void", confirm: false }],
     ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { effect: "destructive", output: "object", confirm: true }],
     ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { effect: "destructive", output: "object", confirm: false }],
@@ -153,9 +155,9 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   const sent = { ...lamp, placedAt: "2026-01-15T10:00:00.000Z" };
   assert.deepEqual(await ada.call(mine), { orders: [sent] });
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "mine", arguments: {} }), { content: [{ type: "text", text: "first placed 2026-01-15" }] });
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "mine", arguments: {} }), { content: [{ type: "text", text: "first placed 2026-01-15" }] });
   assert.deepEqual(await ada.call(lookup, { id: "ada-1" }), { found: true, order: sent });
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "lookup", arguments: { id: "eve-1" } }), {
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "lookup", arguments: { id: "eve-1" } }), {
     structuredContent: { found: false, id: "eve-1" },
     content: [{ type: "text", text: '{"found":false,"id":"eve-1"}' }],
   });
@@ -184,8 +186,8 @@ test("an app's functions are MCP tools that their types describe", async t => {
   await assert.rejects(ada.call(clearCache, {}, { confirm: "Sure?" }), /did not ask/);
   assert.deepEqual(await ada.call(remove, { id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), { removed: "ada-1" });
 
-  await assert.rejects(ada.call(crash), ({ text }: { text?: string }) => {
-    const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(text ?? "")?.[1];
+  await assert.rejects(ada.call(crash), ({ message }: Error) => {
+    const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(message)?.[1];
     const [first, ...rest] = String(logged.mock.calls.at(-1)!.arguments[0]).split("\n");
     assert.equal(first, `crash failed (${reference})`);
     assert.ok(rest.every(line => line.startsWith("  ")), rest.join("\n"));
@@ -195,8 +197,7 @@ test("an app's functions are MCP tools that their types describe", async t => {
 
   const elsewhere: typeof fetch = (input, init) => shop.fetch(new Request(input, init), { authInfo: { token: "secret", clientId: "web", scopes: [] } });
   const { hosted } = bindApps(about, { hosted: null }, { hosted: { endpoint: "http://shop.test/mcp", fetch: elsewhere } });
-  t.after(() => hosted.close());
-  assert.partialDeepStrictEqual(await hosted.callTool({ name: "token", arguments: {} }), { content: [{ text: "token: " }] });
+  assert.partialDeepStrictEqual(await hosted.tools.call({ name: "token", arguments: {} }), { structuredContent: { result: "token: " }, content: [{ text: "token: " }] });
 
   assert.equal(await eve.call(whoami), "eve");
   await eve.close();
@@ -211,27 +212,25 @@ interface Detailed { id: string; email?: string }
 const row = { id: "u1", name: "Ada", email: "ada@example.com" };
 
 const strange = new App(about);
-const circular: { value: Json } = { value: null };
+const circular: Record<string, Json> = {};
 circular.value = circular;
 
 /** NaN is not JSON. */
-const nan = strange.fn.read((): { value: number | null } => ({ value: Number.NaN }));
+const nan = strange.fn.read((): number | null => Number.NaN);
 /** Infinity is not JSON. */
 const infinite = strange.fn.read((): { value: number | null } => ({ value: Number.POSITIVE_INFINITY }));
 /** An invalid date has no ISO form. */
 const invalidDate = strange.fn.read((): { value: Date | null } => ({ value: new Date("never") }));
 /** A hole is not JSON. */
-const hole = strange.fn.read((): { value: Json } => ({ value: [undefined as never] }));
+const hole = strange.fn.read((): Json => [undefined as never]);
 /** A cycle has no end. */
-const cycle = strange.fn.read((): { value: Json } => circular);
+const cycle = strange.fn.read((): Json => circular);
 /** The row fits both types, and each hides another field. */
-const ambiguous = strange.fn.read((): { value: Public | Detailed } => ({ value: row }));
+const ambiguous = strange.fn.read((): (Public | Detailed)[] => [row]);
 /** The same row, in one type of another union. */
 const nested = strange.fn.read((): { value: { row: Public | Detailed } | null } => ({ value: { row } }));
 /** The type is not what the code returns. */
 const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as never }));
-/** Nor is this one. */
-const wrongText = strange.fn.read((): string => [{ type: "text", text: "SELECT" }] as never);
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
 /** Its data is not JSON. */
@@ -241,7 +240,7 @@ const exact = strange.fn.read((): { row: Detailed } | { row: Public } => ({ row:
 /** The row fits both types, and either sends the same of it. */
 const alike = strange.fn.read((): { value: { id: string } | Detailed } => ({ value: { id: "u1", secret: "SELECT" } as { id: string } }));
 /** A list is not an object without the fields it could have. */
-const list = strange.fn.read((): { value: { id: string }[] | { error?: string } } => ({ value: [row] }));
+const list = strange.fn.read((): { id: string }[] | { error?: string } => [row], { content: rows => JSON.stringify(rows) });
 /** One type names all that the other does, and neither names the total or every column. */
 const paged = strange.fn.read((): { items: { id: string }[] } | { items: Public[]; next: string } => ({ items: [row], next: "2", total: 9 } as { items: Public[] }));
 /** The types differ only within the row. */
@@ -260,17 +259,18 @@ const dateAsObject = strange.fn.read((): { at: { label?: string } } => ({ at: ne
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, close } = await testApp(strange);
+  const { call, tools, close } = await testApp(strange);
   t.after(close);
 
-  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, wrongText, told, unsent]) {
-    await assert.rejects(call(failing), { name: "ToolCallError", text: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
+  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
+    await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
   assert.ok(reasons.some(line => line.includes('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".\n')), reasons.join("\n"));
   assert.deepEqual(await call(exact), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(alike), { value: { id: "u1" } });
-  assert.deepEqual(await call(list), { value: [{ id: "u1" }] });
+  assert.deepEqual(await call(list), [{ id: "u1" }]);
+  assert.partialDeepStrictEqual(await tools.call({ name: "list", arguments: {} }), { structuredContent: { result: [{ id: "u1" }] }, content: [{ text: '[{"id":"u1"}]' }] });
   assert.deepEqual(await call(paged), { items: [{ id: "u1", name: "Ada" }], next: "2" });
   assert.deepEqual(await call(deeper), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(ruledOut), { kind: "row", value: { id: "u1" } });
@@ -291,10 +291,10 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   t.after(() => elsewhere.close());
 
   const call = { name: "wipe", arguments: { table: "users", rows: { from: 1, to: 2 } } };
-  const { requestState } = await ada.callTool(call) as { requestState?: string };
+  const { requestState } = await ada.tools.call(call) as { requestState?: string };
   const accepted = { ...call, requestState, inputResponses: { confirm: { action: "accept" as const } } };
-  const asksAgain = async (what: string, client: Pick<typeof ada, "callTool">, request: typeof accepted) =>
-    assert.partialDeepStrictEqual(await client.callTool(request), { resultType: "input_required" }, what);
+  const asksAgain = async (what: string, client: Pick<typeof ada, "tools">, request: typeof accepted) =>
+    assert.partialDeepStrictEqual(await client.tools.call(request), { resultType: "input_required" }, what);
 
   for (const [what, options] of [
     ["another person", { principal: { subject: "eve" }, caller }],
@@ -309,30 +309,81 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     await asksAgain(what, other, accepted);
   }
   await asksAgain("another server of the app", elsewhere, accepted);
-  const receipt = await ada.callTool({ name: "pay", arguments: {} }) as { requestState?: string };
-  assert.partialDeepStrictEqual(await ada.callTool({ name: "pay", arguments: {}, requestState: receipt.requestState }), { content: [{ text: "paid" }] });
+  const receipt = await ada.tools.call({ name: "pay", arguments: {} }) as { requestState?: string };
+  assert.partialDeepStrictEqual(await ada.tools.call({ name: "pay", arguments: {}, requestState: receipt.requestState }), { content: [{ text: "paid" }] });
   await asksAgain("the state of a tool in setup", ada, { ...accepted, requestState: receipt.requestState });
-  for (const forged of [requestState, "paid"]) await assert.rejects(ada.callTool({ name: "pay", arguments: {}, requestState: forged }), /Invalid or expired requestState/);
+  for (const forged of [requestState, "paid"]) await assert.rejects(ada.tools.call({ name: "pay", arguments: {}, requestState: forged }), /Invalid or expired requestState/);
   await asksAgain("an answer nobody asked for", ada, { ...accepted, requestState: undefined });
   await asksAgain("other arguments", ada, { ...accepted, arguments: { ...call.arguments, table: "orders" } });
   await asksAgain("another function", ada, { ...accepted, name: "purge" });
   state.question = "Really?";
   await asksAgain("another question", ada, accepted);
-  state.question = " ";
-  assert.partialDeepStrictEqual(await ada.callTool(call), { isError: true });
-  state.question = "Go ahead?";
+  assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, inputResponses: { confirm: { action: "decline" } } }), { isError: true }, "a refusal of the earlier question");
+  for (const blank of [{ question: " " }, { question: "Go ahead?", typed: " " }]) {
+    Object.assign(state, blank);
+    await assert.rejects(ada.tools.call(call), { code: -32603 }, JSON.stringify(blank));
+  }
+  Object.assign(state, { question: "Go ahead?", typed: "users" });
+  await asksAgain("a question that now wants text typed", ada, accepted);
+  state.typed = undefined;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 601_000 });
   await asksAgain("an expired question", ada, accepted);
   t.mock.timers.reset();
   for (const confirm of [{ action: "decline" }, { action: "cancel" }, { action: "accept", content: { sure: false } }, { action: "accept", content: "no" as never }] as const) {
-    assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
+    assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, inputResponses: { confirm } }), { isError: true }, JSON.stringify(confirm));
   }
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-  const older = await wiping.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: accepted }) }));
-  assert.match(await older.text(), /"wipe asks its caller to confirm first, which this client cannot do\."/);
-  assert.deepEqual(state.wiped, []);
-  assert.partialDeepStrictEqual(await ada.callTool({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
-  assert.deepEqual(state.wiped, ["users as users by ada"]);
+  const host = async (mode: "auto" | "legacy", capabilities: ClientCapabilities, extra: object = {}) => {
+    const [near, far] = InMemoryTransport.createLinkedPair();
+    serveStdio(wiping.createServer, { transport: far });
+    const client = new Client({ name: "host", version: "1.0.0" }, { capabilities, versionNegotiation: { mode } });
+    if (capabilities.elicitation) client.setRequestHandler("elicitation/create", () => ({ action: "accept", content: {} }));
+    await client.connect(near);
+    return client.callTool({ ...call, ...extra }, { allowInputRequired: true });
+  };
+  const asked = await host("auto", { elicitation: {} }) as { requestState?: string };
+  const answered = { requestState: asked.requestState, inputResponses: accepted.inputResponses };
+  const refused = (text: string) => ({ isError: true, content: [{ text }] });
+  const cannot = refused("wipe asks its caller to confirm first, which this client cannot do.");
+  for (const [what, mode, capabilities, extra, expected] of [
+    ["an accept from a client that cannot be asked", "auto", {}, answered, { structuredContent: { wiped: "users" } }],
+    ["content nobody asked for, from a client that cannot be asked", "auto", {}, { ...answered, inputResponses: { confirm: { action: "accept", content: { sure: true } } } }, refused("wipe was not confirmed, so it did nothing.")],
+    ["no elicitation", "auto", {}, {}, cannot],
+    ["elicitation by url only", "auto", { elicitation: { url: {} } }, {}, cannot],
+    ["an older client whose call claims what its handshake did not", "legacy", {}, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: { elicitation: {} } } }, cannot],
+    ["an older client whose call denies what its handshake declared", "legacy", { elicitation: {} }, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: {} } }, { structuredContent: { wiped: "users" } }],
+  ] as const) assert.partialDeepStrictEqual(await host(mode, capabilities, extra), expected, what);
+  assert.deepEqual(state.wiped.splice(0), ["users by undefined", "users by undefined"]);
+  assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, arguments: { rows: { to: 2, from: 1 }, table: "users" } }), { structuredContent: { wiped: "users" } });
+  assert.deepEqual(state.wiped, ["users by ada"]);
+});
+
+const vault = new App(about);
+let asking: string | null = "Unlock the vault?";
+let unlocked = 0;
+/** Unlock the vault. */
+const unlock = vault.fn.write((): void => void unlocked++, { confirm: () => asking && ask(asking, { typed: "unlock" }) });
+/** Forget what to ask. */
+const forget = vault.fn.write((): void => void unlocked++, { confirm: (() => {}) as never });
+
+test("a caller accepts by typing the text asked for, and is asked nothing when confirm returns null", async t => {
+  t.mock.method(console, "error", () => {});
+  const { call, tools, close } = await testApp(vault);
+  t.after(close);
+  const asked = await tools.call({ name: "unlock", arguments: {} }) as { requestState?: string };
+  assert.partialDeepStrictEqual(asked, {
+    inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
+  });
+  for (const typed of [undefined, "Unlock"]) await assert.rejects(call(unlock, {}, { confirm: "Unlock the vault?", typed }), /unlock was not confirmed, so it did nothing\. Type unlock to confirm\.$/);
+  await assert.rejects(call(forget), /failed\. The app's logs have the cause/);
+  assert.equal(unlocked, 0);
+  await call(unlock, {}, { confirm: "Unlock the vault?", typed: "unlock" });
+  asking = null;
+  for (const action of ["decline", "cancel"] as const) {
+    assert.partialDeepStrictEqual(await tools.call({ name: "unlock", arguments: {}, requestState: asked.requestState, inputResponses: { confirm: { action } } }), { isError: true }, action);
+  }
+  assert.equal(unlocked, 1);
+  await call(unlock);
+  assert.equal(unlocked, 2);
 });
 
 const shelf = new App(about);
@@ -346,7 +397,7 @@ const look = () => peek();
 /** Change a price. */
 const reprice = shelf.fn.write((): void => void changed.push("price"));
 /** Discard everything. */
-const discard = shelf.fn.destructive((): void => void changed.push("everything"), { confirm: false });
+const discard = shelf.fn.write((): void => void changed.push("everything"));
 /** Read a price. */
 const priceOf = shelf.fn.read((): { cents: number } => ({ cents: 450 }));
 /** Call one function too many. */
@@ -355,7 +406,7 @@ const peek = shelf.fn.read(async (): Promise<void> => {
   for (const each of [priceOf, reprice]) each();
 });
 /** Withdraw an item. */
-const withdraw = shelf.fn.destructive((_: Confirmed): void => void changed.push("item"), {
+const withdraw = shelf.fn.write((): void => void changed.push("item"), {
   async confirm() {
     raise();
     return "Withdraw?";
@@ -390,19 +441,19 @@ const show = shelf.fn.read((): { ok: boolean } => ({ ok: true }), {
   },
 });
 /** Change more than was confirmed. */
-const tidy = shelf.fn.write((_: Confirmed): void => throwAway(), { confirm: () => "Tidy?" });
+const tidy = shelf.fn.write((): void => throwAway(), { destructive: false, confirm: () => "Tidy?" });
 /** Confirm for the caller. */
-const retire = shelf.fn.destructive((): void => {
+const retire = shelf.fn.write((): void => {
   // @ts-expect-error
-  withdraw({ value: undefined } as Confirmed);
-}, { confirm: false });
+  withdraw();
+});
 
 test("a function calls only functions of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
   const { call, close } = await testApp(shelf);
   t.after(close);
 
-  const priceChanged = "is declared read and called reprice, which is declared write";
+  const priceChanged = "is declared read and called reprice, which may be destructive";
   for (const [refused, refusal] of [
     [() => call(peek), `peek ${priceChanged}`],
     [() => call(outer), `peek ${priceChanged}`],
@@ -410,7 +461,7 @@ test("a function calls only functions of its own effect or weaker", async t => {
     [() => call(withdraw), `withdraw's confirm ${priceChanged}`],
     [() => call(show), `show's content ${priceChanged}`],
     [() => call(query), `query ${priceChanged}`],
-    [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared write and called discard, which is declared destructive"],
+    [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared destructive: false and called discard, which may be destructive"],
     [() => call(retire), "withdraw asks its caller first, so it runs only as a tool call"],
   ] as const) {
     await assert.rejects(refused(), /failed\. The app's logs have the cause/, refusal);
@@ -444,52 +495,66 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
   stock -= quantity;
 });
 /** Clear the stock. */
-const clear = stockroom.fn.destructive((): void => { stock = 0; }, { confirm: false });
+const clear = stockroom.fn.write((): void => { stock = 0; });
 
-let catalog: RuntimeClient;
-let vague: RuntimeClient;
+const stocked = (["reserve", "clear", "events"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
+const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
+  about,
+  {
+    catalog: { tools: stocked, annotations: { reserve: { destructiveHint: false }, clear: { readOnlyHint: false }, events: { readOnlyHint: false } } },
+    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } },
+  },
+  { catalog: { endpoint }, vague: { endpoint } },
+);
+let apps: ReturnType<typeof bind>;
 const counter = new App(about);
 /** Say what an order would be. */
-const preview = counter.fn.read((): void => void catalog.callTool({ name: "reserve", arguments: { quantity: 1 } }));
+const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
+/** Say what happened to the stock. */
+const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
-const begin = counter.fn.read(async (): Promise<void> => void (await catalog.startTask({ name: "reserve", arguments: { quantity: 1 } })));
+const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Order everything. */
-const empty = counter.fn.write(async (): Promise<void> => void (await catalog.tools.clear!()));
+const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
-const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await catalog.tools.reserve!({ quantity }).catch(relay)));
+const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity }).catch(relay)), { destructive: false });
+/** Say why each way to order is refused. */
+const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
+  const heard: string[] = [];
+  const hear = ({ message }: Error) => { heard.push(message); };
+  await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
+  await apps.catalog.reserve({ quantity: 1 }).catch(hear);
+  return { heard };
+});
 /** Call what does not say that it changes anything. */
 const trust = counter.fn.read(async (): Promise<void> => {
-  await vague.tools.reserve!({ quantity: 1 });
-  await vague.tools.clear!();
+  await apps.vague.reserve({ quantity: 1 });
+  await apps.vague.clear();
 });
 
-test("a function calls only tools of its own effect or weaker, and relay passes on what another app says", async t => {
+test("a function calls only tools of its own effect or weaker, by any way of calling one, and relay passes on what another app says", async t => {
   const logged = t.mock.method(console, "error", () => {});
   const endpoint = `${await start(t, { default: stockroom })}/mcp`;
-  const { tools } = await (await connectClient(t, endpoint)).listTools();
-  const annotations = { reserve: { destructiveHint: false }, clear: { readOnlyHint: false } };
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
-  const copied: typeof import("holon-sh/runtime") = await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href);
-  ({ catalog, vague } = copied.bindApps(
-    about,
-    { catalog: { tools, annotations }, vague: { tools, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } } },
-    { catalog: { endpoint }, vague: { endpoint } },
-  ));
-  t.after(() => Promise.all([catalog.close(), vague.close()]));
+  apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
   const { call, close } = await testApp(counter);
   t.after(close);
 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
+    [history, "history is declared read and called catalog.events, which may be destructive"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
-    [empty, "empty is declared write and called catalog.clear, which may be destructive"],
+    [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);
     assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
     logged.mock.resetCalls();
   }
+  const why = "refusals is declared read and called catalog.reserve, which is not read-only";
+  assert.deepEqual(await call(refusals), { heard: [why, why, why] });
   assert.equal(stock, 2);
   await assert.rejects(call(order, { quantity: 3 }), { text: "Only 2 left.", data: { left: 2 } });
   const offline = Object.assign(new Error("offline"), { text: "SELECT" });
@@ -505,7 +570,7 @@ const aborted = Promise.withResolvers<void>();
 let ran = false;
 const cancelled = new App(about);
 /** Reset everything. */
-const reset = cancelled.fn.destructive((_: Confirmed): void => void (ran = true), {
+const reset = cancelled.fn.write((): void => void (ran = true), {
   async confirm({ signal, mcp }) {
     if (mcp.mcpReq.inputResponses) {
       waiting.resolve();
@@ -525,7 +590,7 @@ test("a cancelled call aborts its function's signal, and a confirmed function th
   await waiting.promise;
   cancelling.abort();
   await assert.rejects(call);
-  await client.listTools();
+  await client.tools.list();
   const closing = performance.now();
   await client.close();
   assert.ok(performance.now() - closing < 1000);
@@ -578,7 +643,7 @@ test("an app serves the page that its directory, file or Page is, and what setup
 
   const { origin, client, ...directory } = await served(site);
   assert.equal(client.getInstructions(), "Open the page first.");
-  assert.partialDeepStrictEqual(client.getServerCapabilities()!.extensions, { "com.example/more": {} });
+  assert.deepEqual(client.getServerCapabilities()!.extensions, { "io.modelcontextprotocol/ui": {}, "com.example/more": {} });
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
@@ -588,8 +653,10 @@ test("an app serves the page that its directory, file or Page is, and what setup
   assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");
-    assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<p>fixture</p>" }] });
+    assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
   }
+  const { read: view } = await served(new App({ ...about, page: createPage(web) }));
+  assert.partialDeepStrictEqual(await view(), { contents: [{ text: "<p>fixture</p>" }] });
   const { home, read } = await served(new App({ ...about, page: createPage(new URL(`${web}/missing.html`)) }));
   assert.equal(home.status, 404);
   await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes("fixtures"));
@@ -616,6 +683,17 @@ test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even 
   assert.equal(await (await fetch(origin)).text(), "<h1>Web</h1>");
   assert.equal(await (await fetch(`${origin}/app.js`)).text(), "console.log('web');");
   assert.equal((await fetch(`${origin}/sibling.txt`)).status, 404);
+});
+
+test("an app reads its one HTML file, not the index.html beside it, when the file's URL has a query or fragment", async t => {
+  const root = temporary(t);
+  writeFileSync(join(root, "index.html"), "<h1>Index</h1>");
+  writeFileSync(join(root, "page.html"), "<h1>Page</h1>");
+  for (const name of ["page.html?v=1", "page.html#top"]) {
+    const app = new App({ ...about, page: new URL(name, pathToFileURL(`${root}/`)) });
+    const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
+    assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), { contents: [{ text: "<h1>Page</h1>" }] }, name);
+  }
 });
 
 test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
@@ -647,7 +725,7 @@ import { SourceTextModule, SyntheticModule } from "node:vm";
 import { pathToFileURL } from "node:url";
 import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
 const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
-const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop.", confirmed: true } };
+const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop." } };
 const about = { name: "a", version: "1", description: "a" };
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
 delete globalThis.crypto;
@@ -660,7 +738,7 @@ async function evaluate(file) {
     const app = new App();
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
-    export const drop = app.fn.destructive(() => {}, { confirm: () => "Drop?" });
+    export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
   \`, { identifier: pathToFileURL(file).href });
   await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
   await server.evaluate();
