@@ -49,25 +49,6 @@
       "import": "./dist/testing.js"
     }
   },
-  "typesVersions": {
-    "*": {
-      "runtime": [
-        "./dist/runtime.d.ts"
-      ],
-      "context": [
-        "./dist/context.d.ts"
-      ],
-      "ext/files": [
-        "./dist/ext/files.d.ts"
-      ],
-      "serve": [
-        "./dist/serve.d.ts"
-      ],
-      "page": [
-        "./dist/page.d.ts"
-      ]
-    }
-  },
   "imports": {
     "#platform": {
       "node": "./dist/ext/platform.node.js",
@@ -91,7 +72,6 @@
     "@opentelemetry/exporter-trace-otlp-proto": ">=0.302.0 <1",
     "@opentelemetry/resources": "^3.1.2",
     "@opentelemetry/sdk-trace": "^3.1.2",
-    "ipaddr.js": "^2.5.0",
     "mime": "^4.1.2",
     "undici": "^8.14.1"
   },

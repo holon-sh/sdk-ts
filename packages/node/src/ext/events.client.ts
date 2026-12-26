@@ -1,9 +1,9 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
-import type { CallOptions, EventOccurrence, EventType, SubscribeOptions, Subscription } from "../protocol.js";
-import type { Contract, RuntimeClient } from "../runtime.js";
+import { expect, isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
+import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
+import type { Contract } from "../runtime.js";
 
-export function events(link: EndpointLink, contract: Contract | null, expect: Expect): RuntimeClient["ext"]["events"] {
+export function events(link: EndpointLink, contract: Contract | null): Protocol<Untyped>["events"] {
   const { name } = link;
 
   const list = async (options?: CallOptions): Promise<EventType[]> => {
@@ -11,7 +11,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const timeout = options?.timeout !== undefined ? AbortSignal.timeout(Math.max(0, options.timeout)) : undefined;
     const signal = scopedSignal(options?.signal, timeout);
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(), { extensions: [ext] });
+    const connection = link.connect(link.endpoint(true), ext);
     try {
       await untilAborted(connection.ready, signal);
       const { events } = await untilAborted(ext.list(), signal);
@@ -24,24 +24,32 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
   const subscribe = async (
     event: string,
     args: Record<string, unknown> = {},
-    { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
+    options: SubscribeOptions = {},
+    failures = 1,
   ): Promise<Subscription> => {
+    const { signal, onGap, maxAgeMs, cursor, delivery } = options;
     signal?.throwIfAborted();
-    const resolved = link.endpoint();
-    const { scopeSignal } = resolved;
+    const resolved = link.endpoint(true);
+    const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal);
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
     const ext = new EventsClientExtension();
-    const connection = link.connect(resolved, { extensions: [ext] });
+    const connection = link.connect(resolved, ext);
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
       await untilAborted(connection.ready, stopSignal);
+      let failed: unknown;
+      connection.client.onerror = error => { if (error.message.includes("is retried")) failed = error.cause; };
       sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
+      // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
+      if (failed && sub.cursor === null) throw failed;
     } catch (error) {
       await connection.close();
       throwIfScopeEnded(scopeSignal, signal);
-      throw error;
+      if (stopSignal?.aborted || !isPassing(error)) throw error;
+      await sleep(retryDelay(failures), stopSignal);
+      return subscribe(event, args, options, failures + 1);
     }
 
     let closed: Promise<void> | undefined;
@@ -86,5 +94,5 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     };
   };
 
-  return Object.freeze({ list, subscribe: subscribe as RuntimeClient["ext"]["events"]["subscribe"] });
+  return Object.freeze({ list, subscribe: subscribe as Protocol<Untyped>["events"]["subscribe"] });
 }
