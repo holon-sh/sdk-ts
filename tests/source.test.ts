@@ -1,12 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EVENTS_EXTENSION_ID, EventsExtension, type ListEventsResult, type PollEventsResult } from "@modelcontextprotocol/server/ext/events";
+import { z } from "zod";
 import { App, ToolError, type Context, type Cursor } from "holon-sh/app";
 import { connectClient, start } from "./helpers.ts";
 
 interface Order { id: number; store: string; note?: string }
 
 const about = { name: "com.example/shop", version: "1.0.0", description: "Orders" };
-const shop = new App(about);
+const own = new EventsExtension();
+own.registerEvent("restarted", { emitOnly: true, payloadSchema: z.object({}) });
+const shop = new App({ ...about, extensions: [own] });
 const rows: Order[] = [];
 let newest: unknown = null;
 
@@ -28,42 +32,47 @@ const noted = shop.fn.read(({ since }: { since?: Cursor } = {}): { notes: { id: 
 /** List the stores. */
 const stores = shop.fn.read((_ctx: Context): { stores: string[] } => ({ stores: ["sf"] }), { task: true });
 
-const NOW = "sh.holon/now";
-
-test("an event source is a read with now, which a call can ask for its position instead of its rows", { timeout: 10_000 }, async t => {
+test("an event source is a read with now, whose rows clients poll as MCP events", { timeout: 10_000 }, async t => {
   t.mock.method(console, "error", () => {});
-  const client = await connectClient(t, `${await start(t, { default: shop })}/mcp`);
+  const endpoint = `${await start(t, { default: shop })}/mcp`;
+  const client = await connectClient(t, endpoint);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name, _meta }) => [name, _meta?.["sh.holon/fn"]]), [
-    ["orderPlaced", { effect: "read", output: "object", confirm: false, now: true }],
-    ["noted", { effect: "read", output: "object", confirm: false, now: true }],
+    ["orderPlaced", { effect: "read", output: "object", confirm: false }],
+    ["noted", { effect: "read", output: "object", confirm: false }],
     ["stores", { effect: "read", output: "object", confirm: false, task: true }],
   ]);
   assert.deepEqual(tools[0]!.inputSchema, { type: "object", properties: { store: { type: "string" }, since: { type: "string" } }, required: ["store"], additionalProperties: false });
-  assert.equal(client.getServerCapabilities()?.resources?.subscribe, true);
+  const { resources, extensions } = client.getServerCapabilities()!;
+  assert.deepEqual([resources?.subscribe, extensions?.[EVENTS_EXTENSION_ID]], [true, {}]);
 
-  const ask = (name: string, args: Record<string, unknown>, _meta?: Record<string, unknown>) => client.callTool({ name, arguments: args, _meta });
-  const position = async (store = "sf") => {
-    const { content, structuredContent, _meta, isError } = await ask("orderPlaced", { store }, { [NOW]: true });
-    assert.deepEqual([content, structuredContent, isError], [[], { orders: [] }, undefined]);
-    return _meta?.[NOW];
+  const any = z.looseObject({});
+  const { events } = await client.request({ method: "events/list" }, any) as unknown as ListEventsResult;
+  assert.deepEqual(events.map(({ name, delivery }) => [name, delivery]), [["restarted", ["poll", "push"]], ["orderPlaced", ["poll"]], ["noted", ["poll"]]]);
+  const order = { type: "object", properties: { id: { type: "number" }, store: { type: "string" }, note: { type: "string" } }, required: ["id", "store"] };
+  assert.deepEqual(events[1], {
+    name: "orderPlaced",
+    description: "Orders placed in a store, oldest first.",
+    delivery: ["poll"],
+    inputSchema: { type: "object", properties: { store: { type: "string" } }, required: ["store"], additionalProperties: false },
+    payloadSchema: { ...order, $defs: { Order: order } },
+  });
+
+  const poll = async (cursor?: string, { name = "orderPlaced", store = "sf", ...params }: { name?: string; store?: string; maxEvents?: number } = {}) => {
+    const { events, ...rest } = await client.request({ method: "events/poll", params: { name, arguments: name === "orderPlaced" ? { store } : {}, cursor, ...params } }, any) as unknown as PollEventsResult;
+    return [events.map(({ eventId, data }) => [eventId, data]), rest.cursor, rest.hasMore];
   };
-  assert.deepEqual(await position(), { position: null });
+  for (newest of [null, undefined, ""]) assert.deepEqual(await poll(), [[], "start", false]);
   rows.push({ id: 8, store: "sf" }, { id: 9, store: "la" }, { id: 10, store: "sf" }, { id: 11, store: "sf" });
   newest = 8;
-  assert.deepEqual(await position(), { position: "8" });
-  newest = "8-a";
-  assert.deepEqual(await position(), { position: "8-a" });
-  assert.deepEqual((await ask("orderPlaced", { store: "sf", since: "8" })).structuredContent, { orders: [{ id: 10, store: "sf" }, { id: 11, store: "sf" }] });
+  assert.deepEqual(await poll(), [[], "8", false]);
+  assert.deepEqual(await poll("start"), [[["8", { id: 8, store: "sf" }], ["10", { id: 10, store: "sf" }]], "10", true]);
+  assert.deepEqual(await poll("8", { maxEvents: 1 }), [[["10", { id: 10, store: "sf" }]], "10", true]);
+  assert.deepEqual(await poll("11"), [[], "11", false]);
+  assert.deepEqual(await poll("start", { name: "noted" }), [[["1", { id: 1 }], ["a", { id: "a" }]], "a", true]);
+  assert.deepEqual((await client.callTool({ name: "orderPlaced", arguments: { store: "sf", since: "8" } })).structuredContent, { orders: [{ id: 10, store: "sf" }, { id: 11, store: "sf" }] });
 
-  assert.deepEqual((await ask("noted", {}, { [NOW]: true }))._meta?.[NOW], { position: "a" });
-  assert.deepEqual((await ask("noted", {})).structuredContent, { notes: [{ id: 1 }, { id: "a" }] });
-
-  const refused = await ask("orderPlaced", { store: "closed" }, { [NOW]: true });
-  assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: "The store is closed." }]]);
-  for (newest of [undefined, "", 1.5, {}]) await assert.rejects(ask("orderPlaced", { store: "sf" }, { [NOW]: true }), { code: -32603 });
-  const plain = await ask("stores", {}, { [NOW]: true });
-  assert.deepEqual([plain.isError, plain.content], [true, [{ type: "text", text: "stores is not an event source, so it did nothing." }]]);
+  for (const cursor of [undefined, "8"]) await assert.rejects(poll(cursor, { store: "closed" }), { code: -32024, message: /The store is closed\.$/ });
   rows.unshift({ id: Number.MAX_SAFE_INTEGER + 1, store: "sf" });
-  await assert.rejects(ask("orderPlaced", { store: "sf" }), { code: -32603 });
+  await assert.rejects(poll("start"), { code: -32603, message: /orderPlaced failed\. The app's logs have the cause/ });
 });

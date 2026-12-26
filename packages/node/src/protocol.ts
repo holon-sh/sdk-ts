@@ -8,9 +8,6 @@ export type Constraint<K extends string, V extends string | number = "true"> = {
 
 /** The resource whose updates say that something in an app changed. It holds nothing to read. */
 export const CHANGES = "holon://changes";
-/** In the `_meta` of a call, `true` asks an event source for its position instead of its rows. In that of the answer, `{ position }` is the `id` of the newest row as text, or `null`. */
-export const NOW = "sh.holon/now";
-
 /** In the `_meta` of a call, `true` asks for a task or a refusal, never for the result. */
 export const TASK = "sh.holon/task";
 /** In the `_meta` of the call that Holon makes for a task, the task's id. A `tasks/cancel` of it aborts the call's signal, and the call is still answered once the function has returned. */
