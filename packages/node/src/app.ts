@@ -14,7 +14,7 @@ import { created, tasksExtension, type Content, type Tasks, type TaskSource } fr
 import type { File } from "./files.js";
 import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, ToolError, type Constraint } from "./protocol.js";
+import { CHANGES, ToolError, isRecord, type Constraint } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
 
 export { ToolError };
@@ -182,7 +182,7 @@ function signatureHere(): [name: string, signature: Signature] {
 }
 
 const sorted = (_: string, value: unknown): unknown =>
-  typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
+  isRecord(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
 const confirming = Symbol("holon.confirming");
 const crashing = Symbol("holon.crashing");
