@@ -99,7 +99,8 @@ A call lasts as long as its caller waits. For work that should go on without the
 
 ```ts
 // reports/server.ts
-import { App, task, type Context, type TaskState } from "holon-sh/app";
+import { App, type Context } from "holon-sh/app";
+import { task, type TaskState } from "holon-sh/tasks";
 import { addExport, findExport, stopExport } from "./exports.ts"; // reports' own table of exports, and the worker that does them
 
 const app = new App();
@@ -165,7 +166,7 @@ export const stopExport = app.fn.write(
 );
 ```
 
-A call, `result` and `status` throw a `ToolCallError` for a task that failed, as for a function that refused, and a `TaskCancelled` of `holon-sh/runtime` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
+A call, `result` and `status` throw a `ToolCallError` for a task that failed, as for a function that refused, and a `TaskCancelled` of `holon-sh/tasks` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
 
 ## Watching a read
 

@@ -9,7 +9,7 @@ import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/e
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
-import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js";
+import { created, tasksExtension, type Content, type Tasks, type TaskSource } from "./ext/tasks.server.js";
 import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
@@ -100,21 +100,6 @@ export type Sent<T> =
   T extends object ? { [K in keyof T]: Sent<T[K]> } :
   T;
 
-/** Where a task is, as the function that started it reports from its own store. */
-export type TaskState<T> =
-  | { status: "working"; message?: string }
-  | { status: "completed"; value: T }
-  | { status: "failed"; message: string }
-  | { status: "cancelled" };
-
-type Content<T> = (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
-
-interface Tasks<T> {
-  get: (id: string, ctx: Context) => Awaitable<TaskState<T> | null>;
-  cancel?: (id: string, ctx: Context) => Awaitable<void>;
-  content?: Content<T>;
-}
-
 interface Options<F extends AppFunction> {
   title?: string;
   page?: boolean | { visibility: ("model" | "app")[] };
@@ -133,22 +118,6 @@ interface Write {
 interface Fn extends Write {
   read<F extends AppFunction>(run: F, options?: ReadOptions<F>): F & Declared<F, "read">;
   write: Write;
-}
-
-const starting = new WeakMap<object, (tasks: Tasks<unknown>) => void>();
-
-/**
- * Says that a function declared with `app.fn` starts work and returns an id for it that nobody can guess. The app does that
- * work and keeps its state itself: `get` returns the state, or `null` when this caller has no such task, and `cancel` stops
- * the work. What callers get of the function is the `value` of the completed task, sent as any other return value.
- */
-export function task<In, E extends Effect, F, T>(declared: F & HolonFn<In, string, E, F>, tasks: Tasks<T>): F & HolonFn<In, T, E, F>;
-export function task<In, E extends Effect, F, T>(declared: HolonFn<In, string, E, F>, tasks: Tasks<T>): HolonFn<In, T, E, F>;
-export function task(declared: object, tasks: Tasks<unknown>): object {
-  const start = starting.get(declared);
-  if (!start) throw new TypeError("task takes a function that app.fn has declared; write task(app.fn.write(...), { get })");
-  start(tasks);
-  return declared;
 }
 
 /** What a function's types say: its description, its schemas, whether it takes a `Cursor`, whether `task` goes around it, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
@@ -612,13 +581,11 @@ export class App implements McpHttpHandler {
       if (options.confirm) asking.add(name);
       tools.set(name, register);
       const run = read ? given : changing(given);
-      const declared = Object.defineProperties((...args: unknown[]) => {
+      return Object.defineProperties((...args: unknown[]) => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
-      }, { name: { value: name }, "~holon.value": { value: signature.value } });
-      starting.set(declared, start);
-      return declared;
+      }, { name: { value: name }, "~holon.value": { value: signature.value }, "~holon.task": { value: start } });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });

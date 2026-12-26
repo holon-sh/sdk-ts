@@ -1,9 +1,27 @@
 // Server side of the MCP tasks extension:
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
 import { fromJsonSchema, MissingRequiredClientCapabilityError, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
 import { declaresTasksExtension, TASKS_EXTENSION_ID, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
+import type { Context, Sent } from "../app.js";
+import type { File } from "./files.js";
+
+/** Where a task is, as the function that started it reports from its own store. */
+export type TaskState<T> =
+  | { status: "working"; message?: string }
+  | { status: "completed"; value: T }
+  | { status: "failed"; message: string }
+  | { status: "cancelled" };
+
+export type Content<T> = (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : string | ContentBlock[] | Promise<string | ContentBlock[]>;
+
+/** What the author of a function that starts tasks says of them. */
+export interface Tasks<T> {
+  get: (id: string, ctx: Context) => TaskState<T> | null | Promise<TaskState<T> | null>;
+  cancel?: (id: string, ctx: Context) => void | Promise<void>;
+  content?: Content<T>;
+}
 
 /** The tasks that one function starts, by the ids that it returns. */
 export interface TaskSource {

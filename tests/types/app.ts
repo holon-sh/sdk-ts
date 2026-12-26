@@ -1,5 +1,6 @@
-import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent, task, type TaskState } from "holon-sh/app";
+import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
 import type { File } from "holon-sh/ext/files";
+import { task, type TaskState } from "holon-sh/tasks";
 import { testApp } from "holon-sh/testing";
 
 interface Order {

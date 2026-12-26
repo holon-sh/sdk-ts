@@ -122,7 +122,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const app = checker.getMemberInModuleExports(home, "App");
   const fn = app && checker.getTypeOfPropertyOfType(checker.getDeclaredTypeOfSymbol(app), "fn");
   if (!fn) return {};
-  const wrapper = checker.getTypeOfSymbol(checker.getMemberInModuleExports(home, "task")!);
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node) => {
     const file = node.getSourceFile();
@@ -378,13 +377,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const { strict = true, strictNullChecks = strict } = program.getCompilerOptions();
   const [reads, writes] = ["read", "write"].map(declarator => checker.getTypeOfPropertyOfType(fn, declarator));
   const found: Record<string, Signature> = {};
-  const calls = new Map(callsIn(source));
-  for (const [call, callee] of calls) {
+  for (const [call, callee] of callsIn(source)) {
     if (![reads, writes, fn].includes(callee)) continue;
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     reading = call;
-    const whole = calls.get(call.parent as Ast.CallExpression) === wrapper ? call.parent as Ast.CallExpression : call;
+    const whole = ast.isCallExpression(call.parent) && brandOf(checker.getTypeAtLocation(call.parent), "task") ? call.parent : call;
     const { parent: held } = whole;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
       const signature = signatureOf(held.name.text, effect, call, whole);

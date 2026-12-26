@@ -21,7 +21,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern, task } from "holon-sh/app";
+import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app"; import { task } from "holon-sh/tasks";
 import type { Caller, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/ext/files";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
@@ -391,7 +391,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", han
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import { task, type Context, type Cursor, type TaskState } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, Cursor } from "holon-sh/app"; import { task, type TaskState } from "holon-sh/tasks"; import type { File, MaxSize } from "holon-sh/ext/files";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};

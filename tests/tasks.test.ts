@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, task as asTask, ToolError, type Context, type TaskState } from "holon-sh/app";
-import { bindApps, createApps, TaskCancelled, type AppClient, type Untyped } from "holon-sh/runtime";
+import { App, ToolError, type Context } from "holon-sh/app";
+import { bindApps, createApps, type AppClient, type Untyped } from "holon-sh/runtime";
+import { task as asTask, TaskCancelled, type TaskState } from "holon-sh/tasks";
 import { testApp } from "holon-sh/testing";
 import { connectClient, environment, serve, start } from "./helpers.ts";
 
@@ -229,16 +230,17 @@ test("a task ends as its app says, and one that the app does not know is refused
   jobs.set("sf", { status: "failed", message: "The store closed." });
   await assert.rejects(result(), { name: "ToolCallError", text: "The store closed." });
   const changed = t.mock.method(reports, "changed");
+  const notices = () => changed.mock.calls.filter(call => call.this !== reports).length; // the app itself repeats one after a rest
   await cancel();
-  assert.equal(changed.mock.callCount(), 2); // after drop, and after the cancel
+  assert.equal(notices(), 2); // after drop, and after the cancel
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
   await client.clear.task("clear:1:all").cancel();
 
   const ask = (id: string) => client.report.task(id).status();
   for (const unknown of ["sf", "report:1:la", `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) await assert.rejects(ask(unknown), { code: -32602, message: /Task not found/ });
-  const notices = changed.mock.callCount();
+  const before = notices();
   for (const unknown of ["sf", "report:1:la"]) await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ });
-  assert.equal(changed.mock.callCount(), notices);
+  assert.equal(notices(), before);
   await assert.rejects(ask("report:1:locked"), { code: -32602, message: /Nobody may not see it\./ });
   assert.equal(logged.mock.callCount(), 0);
   jobs.set("sf", { status: "completed", value: { rows: 1.5 } });
