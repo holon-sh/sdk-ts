@@ -38,8 +38,8 @@ test("an event source is a read with now, whose rows clients poll as MCP events"
   const client = await connectClient(t, endpoint);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name, _meta }) => [name, _meta?.["sh.holon/fn"]]), [
-    ["orderPlaced", { effect: "read", output: "object", confirm: false }],
-    ["noted", { effect: "read", output: "object", confirm: false }],
+    ["orderPlaced", { effect: "read", output: "object", confirm: false, now: true }],
+    ["noted", { effect: "read", output: "object", confirm: false, now: true }],
     ["stores", { effect: "read", output: "object", confirm: false, task: true }],
   ]);
   assert.deepEqual(tools[0]!.inputSchema, { type: "object", properties: { store: { type: "string" }, since: { type: "string" } }, required: ["store"], additionalProperties: false });

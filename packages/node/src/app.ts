@@ -493,7 +493,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     },
     _meta: {
       ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { effect, output: outputSchema ? "object" : file ? "file" : text ? "text" : "void", confirm: Boolean(confirm), ...(task && { task }) },
+      "sh.holon/fn": { effect, output: outputSchema ? "object" : file ? "file" : text ? "text" : "void", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) },
     },
   };
   if (!outputSchema) {
@@ -516,11 +516,10 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     return { structuredContent: checked.value, ...(told && { content: told }) };
   };
   if (source) {
-    const asked = structuredClone(inputSchema!);
-    delete asked.properties?.since;
+    const { since: _, ...properties } = inputSchema!.properties ?? {};
     events.registerEvent(name, {
       description,
-      inputSchema: fromJsonSchema<Record<string, unknown>>(asked, explaining),
+      inputSchema: fromJsonSchema<Record<string, unknown>>({ ...inputSchema!, properties }, explaining),
       payloadSchema: fromJsonSchema<Record<string, unknown>>(source.row, explaining),
       delivery: { push: false },
       check: async ({ maxEvents }, args, cursor) => {
