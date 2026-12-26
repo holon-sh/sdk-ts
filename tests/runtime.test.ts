@@ -36,7 +36,7 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
   assert.deepEqual(identities.sort(), ["first", "second"]);
   const error = await first.orders.tools.call({ name: "get_order", arguments: { id: "error" } });
   assert.equal(error.structuredContent, "failure");
-  await assert.rejects(first.orders.get_order({ id: "conflict" }), { name: "ToolCallError", text: '{"status":409}', data: { status: 409 } });
+  await assert.rejects(first.orders.get_order({ id: "conflict" }), { name: "ToolCallError", message: '{"status":409}', text: '{"status":409}', data: { status: 409 } });
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
     await assert.rejects(first.orders.tools.call({ name: "get_order", arguments: { id } }), pattern);
   }
