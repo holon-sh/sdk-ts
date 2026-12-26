@@ -247,7 +247,7 @@ export async function reserveNewOrders(): Promise<void> {
   await saveCursor("orderPlaced", placed.cursor);
   for await (const { data: order } of placed) {
     await reserveStock(order); // safe to repeat: an order comes again if shop stops before the next line
-    await saveCursor("orderPlaced", placed.cursor); // now the place right after this order
+    await saveCursor("orderPlaced", placed.cursor); // the id of this order
   }
 }
 ```

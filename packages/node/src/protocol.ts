@@ -135,13 +135,13 @@ export interface EventType {
   _meta?: Record<string, unknown>;
 }
 /** One occurrence of an event. `eventId` is stable, so an occurrence delivered twice is yielded once. */
-export interface EventOccurrence<Data = unknown> { eventId: string; name: string; /** When it happened, in ISO 8601. */ timestamp: string; data: Data }
+export interface EventOccurrence<Data = unknown> { eventId: string; name: string; /** When the server saw it, in ISO 8601. */ timestamp: string; data: Data }
 export interface SubscribeOptions {
   /** Ends the subscription. */
   signal?: AbortSignal;
-  /** Where to resume from: a subscription's last cursor. Without one, the subscription starts from now. */
+  /** Where to resume from: a subscription's last cursor, which for a function of an app is the last occurrence's `eventId`. Without one, the subscription starts from now. */
   cursor?: string | null;
-  /** Do not replay events older than this many milliseconds. */
+  /** Do not replay events older than this many milliseconds. A function of an app does not say how old its rows are, so all of them are replayed. */
   maxAgeMs?: number;
   /** The delivery mode to use, which the server refuses when it does not offer it. Without one, push where the server offers it, and poll otherwise, or an error named NoCompatibleDeliveryMode. */
   delivery?: "push" | "poll";

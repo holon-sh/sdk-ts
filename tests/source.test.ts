@@ -49,6 +49,8 @@ test("an event source is a read with now, which a call can ask for its position 
     return _meta?.[NOW];
   };
   assert.deepEqual(await position(), { position: null });
+  newest = undefined;
+  assert.deepEqual(await position(), { position: null });
   rows.push({ id: 8, store: "sf" }, { id: 9, store: "la" }, { id: 10, store: "sf" }, { id: 11, store: "sf" });
   newest = 8;
   assert.deepEqual(await position(), { position: "8" });
@@ -61,7 +63,7 @@ test("an event source is a read with now, which a call can ask for its position 
 
   const refused = await ask("orderPlaced", { store: "closed" }, { [NOW]: true });
   assert.deepEqual([refused.isError, refused.content, refused._meta?.["sh.holon/failed"]], [true, [{ type: "text", text: "The store is closed." }], undefined]);
-  for (newest of [undefined, "", 1.5, {}]) {
+  for (newest of ["", 1.5, {}]) {
     const failed = await ask("orderPlaced", { store: "sf" }, { [NOW]: true });
     assert.deepEqual([failed.isError, failed._meta?.["sh.holon/failed"]], [true, true]);
   }
