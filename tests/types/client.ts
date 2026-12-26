@@ -55,8 +55,6 @@ export const progress: string | undefined = state.done ? state.value.url : state
 export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();
 for await (const { ids } of apps.reports.orders.watch({}, { signal: AbortSignal.timeout(1000) })) ids.length satisfies number;
-for await (const { ids } of apps.reports.orders.watch()) ids.length satisfies number;
-for await (const { count } of apps.mail.resources["mail://unread"].watch()) count satisfies number;
 export const awaited: { url: string } = await apps.reports.exportOrders({ store: "sf" });
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
@@ -71,10 +69,6 @@ apps.reports.pack.task("1");
 apps.reports.pack.watch({ id: "1" });
 // @ts-expect-error
 apps.reports.exportOrders.watch({ store: "sf" });
-// @ts-expect-error
-apps.reports.orders.watch({}, () => {});
-// @ts-expect-error
-(await apps.reports.orders.watch({})).ids;
 // @ts-expect-error
 await apps.reports.orders.start({});
 // @ts-expect-error

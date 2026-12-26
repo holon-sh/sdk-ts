@@ -198,17 +198,4 @@ export function isPassing(error: unknown): boolean {
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
-/** Attempts something until it works, and throws only a refusal. The first of the failures in a row that it waits out goes to the console, since nothing else tells of them. `waking` gives a signal that ends a wait early. */
-export async function untilAnswered<T>(label: string, attempt: () => Promise<T>, signal: AbortSignal | undefined, waking: () => AbortSignal | undefined = () => signal): Promise<T> {
-  for (let failures = 1; ; failures++) {
-    try {
-      return await attempt();
-    } catch (error) {
-      if (signal?.aborted || !isPassing(error)) throw error;
-      if (failures === 1) console.warn(`${label} failed and is tried again until it works.`, error);
-    }
-    await sleep(retryDelay(failures), waking());
-  }
-}
-
 export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;

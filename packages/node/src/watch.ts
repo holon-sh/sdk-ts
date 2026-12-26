@@ -1,4 +1,4 @@
-import { retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, untilAnswered, type EndpointLink } from "./link.js";
+import { isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "./link.js";
 
 // A notice can get lost, for example when a deploy runs two of the app's processes for a while.
 const LONGEST_MS = 60_000;
@@ -49,46 +49,45 @@ export function watching(link: EndpointLink, uri: string) {
     return { watchers, tried, end: () => ended.abort() };
   };
 
-  /** Each loop over what this returns is a watch of its own, which runs only while the loop does. */
-  return <T>(label: string, read: (options: { signal?: AbortSignal }) => Promise<T>, { signal }: { signal?: AbortSignal } = {}): AsyncIterable<T> => ({
-    async *[Symbol.asyncIterator]() {
-      if (signal?.aborted) return;
-      const resolved = link.endpoint();
-      const { scopeSignal, callSignal } = resolved;
-      throwIfScopeEnded(scopeSignal);
-      const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
-      let notice = new AbortController();
-      const wake = () => notice.abort();
-      stopSignal?.addEventListener("abort", wake, { once: true });
-      const notices = listening.get(resolved) ?? listen(resolved);
-      listening.set(resolved, notices);
-      notices.watchers.add(wake);
-      const attempt = () => {
+  return async function* <T>(read: (options: { signal?: AbortSignal }) => Promise<T>, { signal }: { signal?: AbortSignal } = {}): AsyncGenerator<T> {
+    const resolved = link.endpoint();
+    const { scopeSignal, callSignal } = resolved;
+    throwIfScopeEnded(scopeSignal, signal);
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
+    if (stopSignal?.aborted) return;
+    let notice = new AbortController();
+    const wake = () => notice.abort();
+    stopSignal?.addEventListener("abort", wake, { once: true });
+    const notices = listening.get(resolved) ?? listen(resolved);
+    listening.set(resolved, notices);
+    notices.watchers.add(wake);
+    try {
+      await untilAborted(notices.tried, stopSignal);
+      let last: string | undefined;
+      for (let failures = 0; ; stopSignal?.throwIfAborted()) {
         notice = new AbortController();
-        return read({ signal: stopSignal });
-      };
-      try {
-        await untilAborted(notices.tried, stopSignal);
-        for (let last: string | undefined; ; await sleep(LONGEST_MS, notice.signal)) {
-          const answer = await untilAnswered(label, attempt, stopSignal, () => notice.signal);
-          stopSignal?.throwIfAborted();
-          const now = JSON.stringify([answer]);
-          if (now === last) continue;
+        const answer = await read({ signal: stopSignal }).then(value => [value] as const, (error: unknown) => {
+          if (!isPassing(error)) throw error;
+        });
+        failures = answer ? 0 : failures + 1;
+        const now = JSON.stringify(answer);
+        if (answer && now !== last) {
           last = now;
-          yield answer;
+          yield answer[0];
         }
-      } catch (error) {
-        if (signal?.aborted) return;
-        throwIfScopeEnded(scopeSignal);
-        throw error;
-      } finally {
-        stopSignal?.removeEventListener("abort", wake);
-        notices.watchers.delete(wake);
-        if (!notices.watchers.size) {
-          listening.delete(resolved);
-          notices.end();
-        }
+        await sleep(failures ? retryDelay(failures) : LONGEST_MS, notice.signal);
       }
-    },
-  });
+    } catch (error) {
+      if (signal?.aborted) return;
+      throwIfScopeEnded(scopeSignal, signal);
+      throw error;
+    } finally {
+      stopSignal?.removeEventListener("abort", wake);
+      notices.watchers.delete(wake);
+      if (!notices.watchers.size) {
+        listening.delete(resolved);
+        notices.end();
+      }
+    }
+  };
 }

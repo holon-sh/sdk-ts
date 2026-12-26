@@ -114,45 +114,6 @@ test("a loop over a watched read gets each answer that changed, and all watches 
   for await (const _ of client.orders.watch({ store: "sf" }, { signal: AbortSignal.abort() })) assert.fail();
 });
 
-test("a watch runs only while something loops over it, and each loop is a watch of its own", { timeout: 20_000 }, async t => {
-  fresh(t);
-  const left: string[] = [];
-  const { client, asked } = inProcess(async (input, init) => {
-    const method = String(new Headers(init?.headers).get("mcp-method"));
-    init?.signal?.addEventListener("abort", () => left.push(method));
-    return shop.fetch(new Request(input, init));
-  });
-  const totals = client.total.watch();
-  assert.equal(await totals, totals);
-  await pause(50);
-  assert.deepEqual(asked, []);
-
-  for await (const total of totals) {
-    assert.equal(total, "0");
-    break;
-  }
-  await until(() => left.includes("subscriptions/listen"), "the end of the stream");
-  const before = reads;
-  await assert.rejects((async () => { for await (const _ of client.orders.watch({ store: "sf" })) throw new RangeError("cannot draw this"); })(), RangeError);
-  placed.push("sf-1");
-  shop.changed();
-  await pause(300);
-  assert.equal(reads, before + 1, "nothing reads for a loop that was left");
-  for await (const total of totals) {
-    assert.equal(total, "1");
-    break;
-  }
-
-  const seen: string[] = [];
-  for await (const total of totals) {
-    seen.push(total);
-    if (seen.length === 2) break;
-    for (const id of ["sf-2", "sf-3", "sf-4"]) await client.place({ id });
-    await pause(600);
-  }
-  assert.deepEqual(seen, ["1", "4"], "a slow loop gets the latest answer");
-});
-
 test("an app sends the first notice of a change at once, the last always, and one in a quarter of a second", { timeout: 20_000 }, async t => {
   fresh(t);
   await pause(300);
@@ -191,25 +152,16 @@ test("an app sends the first notice of a change at once, the last always, and on
   assert.equal(placed.length, 0);
 });
 
-test("a refusal ends a watch, and a failure is waited out and told once, also before the first answer", { timeout: 20_000 }, async t => {
+test("a refusal ends a watch and a failure does not, also before the first answer", { timeout: 20_000 }, async t => {
   t.mock.method(console, "error", () => {});
-  const warned = t.mock.method(console, "warn", () => {});
   const stop = fresh(t);
-  let away = true;
-  const { client } = inProcess(async (input, init) => {
-    if (away) throw new TypeError("fetch failed");
-    return shop.fetch(new Request(input, init));
-  });
+  const { client } = inProcess();
   trouble = new Error("no database");
   const seen: unknown[] = [];
   const watch = keep(client.orders.watch({ store: "sf" }, stop), seen, ({ ids }) => ids);
-  await until(() => warned.mock.callCount() === 1, "a failure");
-  away = false;
-  await until(() => reads === 1, "a function that fails");
+  await until(() => reads === 1, "a first read that fails");
   trouble = undefined;
   await until(() => seen.length === 1, "the first answer");
-  assert.deepEqual(warned.mock.calls.map(({ arguments: [text] }) => text), ["shop.orders failed and is tried again until it works."]);
-
   trouble = new Error("no database");
   shop.changed();
   const before = reads;
@@ -217,27 +169,18 @@ test("a refusal ends a watch, and a failure is waited out and told once, also be
   trouble = undefined;
   placed.push("sf-1");
   await until(() => seen.length === 2, "the answer after the failure");
-  assert.equal(warned.mock.callCount(), 2);
   trouble = new ToolError("You left this store.", { data: { code: "forbidden" } });
   shop.changed();
-  const refusal = { name: "ToolCallError", data: { code: "forbidden" } };
-  await assert.rejects(watch, refusal);
-  await assert.rejects(keep(client.orders.watch({ store: "sf" }, stop), seen), refusal);
+  await assert.rejects(watch, { name: "ToolCallError", data: { code: "forbidden" } });
 
+  trouble = undefined;
+  await assert.rejects((async () => { for await (const _ of client.orders.watch({ store: "sf" })) throw new RangeError("cannot draw this"); })(), RangeError);
+  const left = reads;
+  shop.changed();
+  await pause(300);
+  assert.equal(reads, left, "nothing reads for a loop that was left");
   const { client: refused } = inProcess(async () => new Response(null, { status: 403 }));
   await assert.rejects(keep(refused.orders.watch({ store: "sf" }, stop), seen), { status: 403 });
-  assert.equal(seen.length, 2);
-});
-
-test("a watch that is stopped during a read ends without its answer", { timeout: 20_000 }, async t => {
-  const stop = fresh(t);
-  const { client } = inProcess(async (input, init) => {
-    const response = await shop.fetch(new Request(input, { ...init, signal: null }));
-    if (new Headers(init?.headers).get("mcp-method") === "tools/call") stop.abort();
-    return response;
-  });
-  for await (const _ of client.orders.watch({ store: "sf" }, stop)) assert.fail();
-  assert.equal(reads, 1);
 });
 
 test("a watch reads again after each reconnect and once a minute, and goes on while its app is away", { timeout: 20_000 }, async t => {

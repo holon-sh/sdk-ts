@@ -223,7 +223,7 @@ function tools(link: Link, contract: Contract | null, expect: Expect) {
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {
-        watch: (input?: Record<string, unknown>, options?: { signal?: AbortSignal }) => watch(label, options => run(input, options), options),
+        watch: (input?: Record<string, unknown>, options?: { signal?: AbortSignal }) => watch(options => run(input, options), options),
       }),
     });
   }
@@ -244,7 +244,7 @@ function resources(link: Link, contract: Contract | null, expect: Expect): Sessi
     };
     const read = async (options?: CacheableRequestOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
     const watch = link.hosted ? undefined : watching(link, uri);
-    resources[uri] = Object.freeze({ read, ...(watch && { watch: (options?: { signal?: AbortSignal }) => watch(`${name} ${uri}`, options => read({ ...options, cacheMode: "bypass" }), options) }) });
+    resources[uri] = Object.freeze({ read, ...(watch && { watch: (options?: { signal?: AbortSignal }) => watch(options => read({ ...options, cacheMode: "bypass" }), options) }) });
   }
   return Object.freeze(resources);
 }
