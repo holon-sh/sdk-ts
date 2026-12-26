@@ -101,7 +101,7 @@ test("a loop over a watched read gets each answer that changed, and all watches 
   await until(() => Object.values(seen).every(({ length }) => length === 1), "first answers");
   await client.place({ id: "sf-1" });
   await until(() => seen.total!.length === 2 && seen.sf!.length === 2, "a write");
-  await assert.rejects(client.place({ id: "sf-lost" }), { name: "ToolCallError" });
+  await assert.rejects(client.place({ id: "sf-lost" }), { code: -32603 });
   await until(() => seen.total!.length === 3 && seen.sf!.length === 3, "a write that failed after it changed something");
   await pause(300);
   placed.push("la-1");

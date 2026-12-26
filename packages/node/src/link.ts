@@ -6,7 +6,7 @@ import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
-import { FAILED, ToolCallError, type CallOptions } from "./protocol.js";
+import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 
 export interface Connection {
@@ -189,7 +189,6 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
 
 /** Whether an error came from a function, a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
 export function isPassing(error: unknown): boolean {
-  if (error instanceof ToolCallError) return error.result._meta?.[FAILED] === true;
   if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
   if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
   return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));

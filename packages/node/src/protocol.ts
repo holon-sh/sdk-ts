@@ -17,8 +17,6 @@ export const TASK = "sh.holon/task";
 export const RUN = "sh.holon/run";
 /** The `data.reason` of the refusal to start as a task what is not one. */
 export const NOT_A_TASK = "not_a_task";
-/** In the `_meta` of an error result, `true` says that the function crashed, so that the same call may work later. Without it the function refused. */
-export const FAILED = "sh.holon/failed";
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;

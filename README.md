@@ -91,7 +91,7 @@ await apps.video.tasks.start({ name: "render", arguments: { scene: "intro" } });
 await apps.chat.resources["chat://messages"].read();
 ```
 
-`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
+`tools.call` is MCP's `tools/call`: it returns the whole result, with a refusal as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
 
 ## Tasks
 
@@ -160,7 +160,7 @@ export const stopExport = app.fn.write(
 
 The id works for the same person through the same app, in any process.
 
-`result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
+`result` and `status` throw a `ToolCallError` when the function refused, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
 
 | Error | What happened |
 | --- | --- |

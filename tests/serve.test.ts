@@ -474,7 +474,7 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
     assert.deepEqual([signal.aborted, exited.callCount()], [false, 0]);
     if (cut) {
       t.mock.timers.tick(1);
-      await assert.rejects(working);
+      await assert.rejects(working, { status: 500 });
       assert.equal(signal.aborted, true);
     } else {
       answer.resolve();
