@@ -152,7 +152,7 @@ interface Tasks<T> {
 interface Options<T> {
   title?: string;
   page?: boolean | { visibility: ("model" | "app")[] };
-  content?: (output: Sent<T>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
+  content?: (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
 }
 
 type Positioned<In, Whole = Exclude<In, undefined>> = "since" extends keyof Whole ? (input: Omit<Whole, "since">, ctx: Context) => Awaitable<string | number | null> : never;
@@ -668,6 +668,7 @@ export class App implements McpHttpHandler {
         return result;
       });
       server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
+      server.server.use("tasks/cancel", (cancel, ctx, next) => next(cancel, ctx).finally(this.changed));
       return server;
     };
     const first = serve();

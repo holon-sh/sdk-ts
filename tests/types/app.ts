@@ -57,7 +57,7 @@ app.changed();
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
 const removing = app.fn(remove, { confirm: ({ id }, { principal }) => (principal ? ask(`Remove ${id} of ${principal.subject}?`, { typed: id }) : null) });
 const purging = app.fn.write(purge, { title: "Purge", confirm: ({ principal }) => `Purge everything of ${principal?.subject}?` });
-export const renaming = app.fn.write(remove, { title: "Rename", confirm: ({ id }) => `Rename ${id}?`, content: ({ removed }) => removed });
+const renaming = app.fn.write(remove, { title: "Rename", confirm: ({ id }) => `Rename ${id}?`, content: ({ removed }: { removed: string }) => removed });
 export const clearing: { "~holon.fn": { effect: "destructive" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
 // @ts-expect-error
 export const destroying: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
@@ -73,5 +73,6 @@ await client.call(greeting, {});
 await client.call(mining, { limit: 5 });
 export const { orders }: { orders: { id: string; placedAt: string; totalCents: number }[] } = await client.call(mining);
 export const { ok }: { ok: true } = await client.call(removing, { id: "1" }, { confirm: "Remove 1?", typed: "1" });
+export const renamed: { ok: true } = await client.call(renaming, { id: "1" }, { confirm: "Rename 1?" });
 export const nothing: void = await client.call(purging, {}, { confirm: "Purge everything of ada?" });
 export const json: Json = [1, "x", null, { a: true }] as Sent<Json>;

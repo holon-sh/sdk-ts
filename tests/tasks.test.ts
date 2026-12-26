@@ -227,7 +227,9 @@ test("a task ends as its app says, and one that the app does not know is refused
   const { id, result, cancel } = await client.report.start({ store: "sf" });
   jobs.set("sf", { status: "failed", message: "The store closed." });
   await assert.rejects(result(), { name: "ToolCallError", text: "The store closed." });
+  const changed = t.mock.method(reports, "changed");
   await cancel();
+  assert.equal(changed.mock.callCount(), 1);
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
   await client.clear.task("clear:1:all").cancel();
 
