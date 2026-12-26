@@ -133,7 +133,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const refuse = (where: string, why: string): JsonSchemaType => (refused.add(`${lineOf(reading)}: ${where}: ${why}`), {});
   const declarationOf = (symbol: Api.Symbol | undefined): Ast.Node | undefined => (symbol?.valueDeclaration ?? symbol?.declarations[0])?.resolve(project);
   const partsOf = (type: Api.Type): readonly Api.Type[] => (type.isUnionType() ? type.getTypes() : [type]);
-  const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & TypeFlags.Undefined));
+  const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & (TypeFlags.Undefined | TypeFlags.Void)));
   const isSchema = (node: Ast.Node | undefined): boolean =>
     Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
@@ -205,7 +205,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const isHidden = (node: Ast.Node | undefined) =>
     Boolean(node && (ast.isPropertyDeclaration(node) || ast.isParameterDeclaration(node)) && ast.getCombinedModifierFlags(node) & (ast.ModifierFlags.Private | ast.ModifierFlags.Protected));
 
-  function objectOf(root: Api.Type, place: string, sending: boolean): [schema: JsonSchemaType, files: number] {
+  function objectOf(root: Api.Type, place: string, sending: boolean): [schema: JsonSchemaType, files: number, value: boolean] {
     const defs = new Map<Api.Type, { name?: string; schema?: JsonSchemaType }>();
     let unnamed = 0;
     const free = (type: Api.Type) => {
@@ -221,9 +221,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
       if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
       if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
-      if (flags & TypeFlags.TemplateLiteral) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
+      if (!sending && flags & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
       if (type.isStringLiteralType() || type.isNumberLiteralType() || type.isBooleanLiteralType()) return { const: type.value };
-      if (flags & TypeFlags.String) return { type: "string" };
+      if (flags & TypeFlags.StringLike) return { type: "string" };
       if (flags & TypeFlags.Number) return { type: "number" };
       if (flags & TypeFlags.Boolean) return { type: "boolean" };
       if (flags & TypeFlags.Null) return { type: "null" };
@@ -305,9 +305,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
     const before = refused.size;
     const schema = schemaOf(root, place, 0, true);
-    if (refused.size === before && !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object"))) {
-      refuse(place, `must be an object (or union of objects)${sending ? ", string, or void; return a list in an object, such as { items: Item[] }" : " of named arguments"}`);
-    }
+    const always = present(root).length === partsOf(root).length;
+    const value = !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object")) || (sending && !always);
+    if (refused.size === before && value && !sending) refuse(place, "must be an object (or union of objects) of named arguments");
     const resolve = (each: JsonSchemaType) => [...defs.values()].find(({ name }) => name && each.$ref === `#/$defs/${name}`)?.schema ?? each;
     const totals = new Map<JsonSchemaType, number | undefined>();
     const nested = new Set<JsonSchemaType>();
@@ -333,7 +333,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     }
 
     const files = refused.size === before ? bytesOf(schema, place) : 0;
-    return [{ type: "object", ...schema, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files];
+    const whole: JsonSchemaType = value ? { properties: { result: schema }, ...(always && { required: ["result"] }) } : schema;
+    return [{ type: "object", ...whole, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files, value];
   }
 
   const brandOf = (type: Api.Type, member: string): Api.Type | undefined => {
@@ -398,18 +399,14 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
     const returned = checker.getReturnTypeOfSignature(callable);
     const result = checker.getAwaitedType(returned) ?? returned;
-    const results = partsOf(result);
-    const given = results.filter(({ flags }) => !(flags & (TypeFlags.Void | TypeFlags.Undefined)));
-    if (results.length === 1 && result === file) {
+    const given = present(result);
+    if (result === file) {
       signature.file = true;
-    } else if (given.every(isText)) {
-      if (given.length) signature.text = true;
-    } else if (given.length < results.length) {
-      refuse(`${name} result`, "cannot be undefined; return an object or throw ToolError");
-    } else if (!ast.isFunctionLike(declared) || !declared.type) {
+    } else if (!given.every(isText) && (!ast.isFunctionLike(declared) || !declared.type)) {
       refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
-    } else {
-      [signature.outputSchema] = objectOf(result, `${name} result`, true);
+    } else if (given.length) {
+      const [outputSchema, , value] = objectOf(result, `${name} result`, true);
+      Object.assign(signature, { outputSchema, ...(value && { value }) });
     }
     return signature;
   }
