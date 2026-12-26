@@ -84,6 +84,8 @@ await apps.mail.search({ query: 1 });
 // @ts-expect-error
 await apps.mail.serach({ query: "invoices" });
 // @ts-expect-error
+await apps.mail.tasks({ list: "inbox" });
+// @ts-expect-error
 await apps.mail.tools.call({ name: "send", arguments: {} });
 // @ts-expect-error
 open.resultType === "task";
