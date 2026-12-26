@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type * as undici from "undici";
 import { holder, isServingOnPlatform, type Answering } from "../holder.js";
+import { ToolError } from "../protocol.js";
 import type { File } from "./files.js";
 
 export { checkCall } from "../holder.js";
@@ -43,7 +44,7 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
     return {};
   }
   if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
-    throw new Error("The active request's caller context has expired; long-running work must call dependencies with actAs(...) or asApp().");
+    throw new ToolError("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with actAs(...) or asApp().");
   }
   return { "x-holon-context": request.token };
 }

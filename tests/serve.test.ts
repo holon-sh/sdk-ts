@@ -2,10 +2,11 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { appendFileSync, fstatSync, mkdirSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
-import { Agent, request, type IncomingMessage } from "node:http";
+import { Agent, createServer, request, type IncomingMessage } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import { setImmediate as turn, setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
@@ -13,7 +14,7 @@ import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, createApps, type AppClient, type CompleteResult, type Untyped } from "holon-sh/runtime";
 import { load } from "holon-sh/serve";
-import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
+import { connectClient, environment, listen, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
 const identity = { name: "app", version: "1.0.0" };
 
@@ -278,7 +279,7 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
     request.signal.addEventListener("abort", () => resolve(assert.rejects(ping(), /after its request has ended/)));
     controller.abort();
   }), { signal: controller.signal });
-  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), /caller context has expired/));
+  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /^The caller's identity has expired/ }));
   await assert.rejects(ping(), /outside an active request/);
   assert.deepEqual(received(), []);
 });
@@ -351,6 +352,26 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
     await Promise.all(waits);
   }, { signal: caller.signal });
   assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
+});
+
+test("a subscription made for a caller ends with an error when it has to connect again after their identity has expired", { timeout: 10000 }, async t => {
+  // This server ends a stream as soon as it has confirmed the subscription.
+  environment(t, { PEER_MCP_URL: await listen(t, createServer(async (req, res) => {
+    const { id, method } = await json(req) as { id: number; method: string };
+    const active = { method: "notifications/events/active", params: { cursor: "1", heartbeatMs: 1000, _meta: { "io.modelcontextprotocol/subscriptionId": id } } };
+    const listed = { id, result: { resultType: "complete", events: [{ name: "room.said", delivery: ["push"], inputSchema: { type: "object" }, payloadSchema: {} }] } };
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(`data: ${JSON.stringify({ jsonrpc: "2.0", ...(method === "events/list" ? listed : active) })}\n\n`);
+  })) });
+  const { peer } = createApps(identity, { peer: null });
+  const { now } = Date;
+  const expired = { name: "ToolError", message: /^The caller's identity has expired/ };
+  await during(t, signedIn("alice"), async () => {
+    const subscription = await peer.events.subscribe("room.said", {});
+    t.mock.method(Date, "now", () => now() + 3_600_000);
+    await assert.rejects(subscription[Symbol.asyncIterator]().next(), expired);
+    assert.equal(subscription.cursor, "1");
+    await assert.rejects(peer.events.subscribe("room.said", {}), expired);
+  });
 });
 
 test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {

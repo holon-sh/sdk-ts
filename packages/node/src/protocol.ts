@@ -87,24 +87,28 @@ export class ToolCallError extends Error {
   }
 }
 
-/** Thrown for a task that somebody cancelled, once its function has returned. */
-export class TaskCancelled extends Error { override name: string = "TaskCancelled"; }
-/** Thrown for a task that was cut before its function returned: the app crashed, a deploy went on without it, or Holon restarted. Nobody runs it again, and what it did before is unknown. */
-export class TaskInterrupted extends Error { override name: string = "TaskInterrupted"; }
-/** Thrown for a task that ran for longer than Holon lets one run, and was cut. */
-export class TaskTimedOut extends TaskInterrupted { override name: string = "TaskTimedOut"; }
-/** Thrown for the id of a task that Holon does not have: it never existed, its result was kept long enough, or someone else started it. */
-export class TaskGone extends Error { override name: string = "TaskGone"; }
-/** Thrown by `start` when too many tasks are running, and for a task whose result is too large to keep. */
-export class TaskLimitError extends Error {
-  override name: string = "TaskLimitError";
-  /** What there was too much of. */
-  readonly limit: "tasks" | "result";
-  constructor(message: string, limit: TaskLimitError["limit"], options?: ErrorOptions) {
-    super(message, options);
-    this.limit = limit;
+/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
+export class ToolError extends Error {
+  override name: string = "ToolError";
+  readonly data?: Record<string, unknown>;
+  constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
+    super(message, { cause });
+    this.data = data;
   }
 }
+
+/** Thrown for a task that has no answer and never will have one, so its id can be forgotten. The message says why: somebody cancelled it, a crash or a deploy cut it, it ran for too long, its result was too large to keep, or Holon has no such task of this caller. As a `ToolError` it reaches the caller of a function that does not catch it. */
+export class TaskEnded extends ToolError {
+  override name: string = "TaskEnded";
+  /** Whether somebody cancelled it. How much the function did before it ended is unknown either way. */
+  readonly cancelled: boolean;
+  constructor(message: string, { cancelled = false, cause }: { cancelled?: boolean; cause?: unknown } = {}) {
+    super(message, { cause });
+    this.cancelled = cancelled;
+  }
+}
+/** Thrown by `start` when too many tasks are running, before the function runs. As a `ToolError` it reaches the caller of a function that does not catch it. */
+export class TaskLimitError extends ToolError { override name: string = "TaskLimitError"; }
 /** Thrown by `start` when the function is not a task, before it runs: its app no longer marks it, or nothing in front of the app keeps tasks. */
 export class NotATask extends Error { override name: string = "NotATask"; }
 
@@ -114,7 +118,7 @@ export type TaskStatus<Out> = { done: true; value: Out } | { done: false; messag
 export interface Task<Out> {
   /** The task's id, to keep and give to the function's `task` later. */
   readonly id: string;
-  /** Waits for the function and resolves to what it returned, as a plain call of it does. It throws as that call does, and a `TaskCancelled`, `TaskInterrupted` or `TaskGone` for a task that did not get to return. `signal` ends the wait, not the work. */
+  /** Waits for the function and resolves to what it returned, as a plain call of it does. It throws as that call does, and a `TaskEnded` for a task without an answer. `signal` ends the wait, not the work. */
   readonly result: (options?: { signal?: AbortSignal }) => Promise<Out>;
   /** Asks once, without waiting. It throws what `result` throws. */
   readonly status: (options?: CallOptions) => Promise<TaskStatus<Out>>;

@@ -1,12 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { InsufficientScopeError, ProtocolError, SdkHttpError } from "@modelcontextprotocol/client";
+import { ProtocolError } from "@modelcontextprotocol/client";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, ToolError, type Context } from "holon-sh/app";
-import { bindApps, createApps, NotATask, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, type AppClient, type Untyped } from "holon-sh/runtime";
+import { bindApps, createApps, NotATask, TaskEnded, TaskLimitError, type AppClient, type Untyped } from "holon-sh/runtime";
 import { environment, holon, scripted, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
@@ -226,7 +226,7 @@ test("a cancelled task ends when its function has returned, and as completed whe
   const { client, direct } = await running(t);
   const cut = await client.report.start({ store: "sf" });
   await cut.cancel();
-  await assert.rejects(cut.result(), { name: "TaskCancelled", message: "reports.report: the task was cancelled" });
+  await assert.rejects(cut.result(), { name: "TaskEnded", cancelled: true, message: "reports.report: the task was cancelled" });
   assert.deepEqual(steps, ["began sf"]);
 
   const stubborn = await client.report.start({ store: "stubborn" });
@@ -237,14 +237,13 @@ test("a cancelled task ends when its function has returned, and as completed whe
   const storing = await client.store.start();
   assert.equal(steps.at(-1), "began store");
   await storing.cancel();
-  await assert.rejects(storing.result(), { name: "TaskCancelled" });
-
+  await assert.rejects(storing.result(), { name: "TaskEnded", cancelled: true });
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
   await assert.rejects(alone.tasks.cancel(cut.id), { code: -32602 });
 });
 
-test("each way a task ends without a result has its own error", { timeout: 20_000 }, async t => {
+test("a task without an answer throws a TaskEnded, and one that failed throws what a plain call does", { timeout: 20_000 }, async t => {
   const { client, kept } = await running(t);
   const late = await client.report.start({ store: "late" });
   release.resolve();
@@ -253,23 +252,48 @@ test("each way a task ends without a result has its own error", { timeout: 20_00
     kept.set("task-x", { status: "failed", error: { code, message: "It ended.", ...(data && { data }) } });
     return client.report.task("task-x").result().then(() => assert.fail(), (error: unknown) => error);
   };
-  const interrupted = await failed(-32603, { reason: "interrupted" });
-  assert.ok(interrupted instanceof TaskInterrupted && !(interrupted instanceof TaskTimedOut));
-  assert.equal(interrupted.message, "reports.report: It ended.");
-  const timedOut = await failed(-32603, { reason: "timed_out" });
-  assert.ok(timedOut instanceof TaskTimedOut && timedOut instanceof TaskInterrupted);
-  const large = await failed(-32025, { limit: "result" });
-  assert.ok(large instanceof TaskLimitError && large.limit === "result");
-  const refused = await failed(-32603, { reason: "refused", status: 403 });
-  assert.ok(SdkHttpError.isInstance(refused) && refused.status === 403);
-  const scoped = await failed(-32603, { reason: "refused", status: 403, challenge: 'Bearer error="insufficient_scope", scope="orders.export"' });
-  assert.ok(scoped instanceof InsufficientScopeError && scoped.requiredScope === "orders.export");
-  const own = await failed(-32001, { status: 403 });
-  assert.ok(ProtocolError.isInstance(own) && own.code === -32001);
-  assert.deepEqual(own.data, { status: 403 });
-  for (const ask of [() => client.report.task("task-0").status(), () => client.report.task("task-0").result(), () => client.report.task("task-0").cancel()]) {
-    await assert.rejects(ask(), (error: unknown) => error instanceof TaskGone && /Task not found/.test(error.message));
+  for (const reason of ["interrupted", "timed_out", "too_large", "one of a later Holon"]) {
+    const ended = await failed(-32603, { reason });
+    assert.ok(ended instanceof TaskEnded && !ended.cancelled);
+    assert.equal(ended.message, "reports.report: It ended.");
   }
+  for (const [code, data] of [[-32001, { status: 403 }], [-32603, undefined]] as const) {
+    const own = await failed(code, data);
+    assert.ok(ProtocolError.isInstance(own) && own.code === code);
+    assert.deepEqual(own.data, data);
+  }
+  for (const [id, message] of [["task-0", /Task not found/], ["", /no task has an empty id/]] as const) {
+    const unknown = client.report.task(id);
+    for (const ask of [unknown.status, unknown.result, unknown.cancel]) {
+      await assert.rejects(ask(), (error: unknown) => error instanceof TaskEnded && !error.cancelled && message.test(error.message));
+    }
+  }
+});
+
+const shop = new App({ name: "com.example/shop", version: "1.0.0", description: "Shop" });
+const required = createApps({ name: "shop", version: "1" }, { reports: contract });
+/** The rows of a report, or null while it still runs. */
+const getReport = shop.fn.read(async ({ id }: { id: string }): Promise<{ rows: number | null }> => {
+  const state = await required.reports.report.task(id).status();
+  return { rows: state.done ? (state.value as { rows: number }).rows : null };
+});
+
+test("why a task has no answer reaches the caller of a function that collects it for them", { timeout: 20_000 }, async t => {
+  t.mock.method(console, "error", () => {});
+  const { client, direct, kept, url } = await running(t);
+  environment(t, { REPORTS_MCP_URL: direct, HOLON_APPS_URL: url });
+  const { shop: person } = bindApps({ name: "person", version: "1" }, { shop: null }, { shop: { endpoint: `${await start(t, { default: shop })}/mcp` } });
+  const collect = (id: string) => person.tools.call({ name: "getReport", arguments: { id } }).then(({ content }) => content);
+  const said = (text: string) => [{ type: "text", text }];
+  const run = await client.report.start({ store: "sf" });
+  assert.deepEqual(await collect(run.id), said('{"rows":null}'));
+  await run.cancel();
+  await run.result().catch(() => {});
+  assert.deepEqual(await collect(run.id), said("reports.report: the task was cancelled"));
+  assert.deepEqual(await collect("task-0"), said("reports.report: Task not found"));
+  // What the other app says of itself is still for the log.
+  kept.set("task-x", { status: "failed", error: { code: -32001, message: "The password of the store is wrong." } });
+  assert.match(JSON.stringify(await collect("task-x")), /getReport failed/);
 });
 
 test("a wait for a task outlasts a server that is away for a while, and a start tells its limit", { timeout: 20_000 }, async t => {
@@ -291,7 +315,7 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   const { packer: { pack } } = bindApps({ name: "shop", version: "1" }, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
-  await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.limit === "tasks" && error.message === "packer.pack: Too many tasks");
+  await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.message === "packer.pack: Too many tasks");
   await assert.rejects(pack.start({}), (error: unknown) => !(error instanceof NotATask) && /^Error: packer\.pack ran, but not as a task/.test(String(error)));
 });
 

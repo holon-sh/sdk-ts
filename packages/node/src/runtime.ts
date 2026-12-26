@@ -9,7 +9,7 @@ import { TAKEN, TASK, ToolCallError } from "./protocol.js";
 import { watching } from "./watch.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
-export { NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "./protocol.js";
+export { NotATask, TaskEnded, TaskLimitError, ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, SubscribeOptions, Subscription, Task, TaskStatus, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
