@@ -382,7 +382,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     reading = call;
-    const whole = ast.isCallExpression(call.parent) && brandOf(checker.getTypeAtLocation(call.parent), "task") ? call.parent : call;
+    const whole = ast.isCallExpression(call.parent) && call.parent.arguments[1] && brandOf(checker.getTypeAtLocation(call.parent), "task") ? call.parent : call;
     const { parent: held } = whole;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
       const signature = signatureOf(held.name.text, effect, call, whole);

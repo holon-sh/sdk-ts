@@ -241,8 +241,8 @@ export const peek = app.fn.read((): void => {
 /** Add a row. */
 export const add = app.fn.write((): void => change(), { destructive: false });
 `,
-    "misplaced.ts": `import { app } from "./app.ts";
-const run = (): void => {};
+    "misplaced.ts": `import { app } from "./app.ts"; import type { task } from "holon-sh/tasks";
+const run = (): void => {}; declare const starts: (declared: object) => ReturnType<typeof task>;
 function declare() { return app.fn.read(run); }
 if (run) { const inside = app.fn.read(run); }
 for (const each of [run]) app.fn.read(each);
@@ -255,6 +255,7 @@ const { length } = app.fn.read(run);
 app.fn.read(run);
 namespace Inner { export const inner = app.fn.read(run); }
 export default app.fn.read(run);
+const started = starts(app.fn.read(run));
 `,
     "endless.ts": `import { app } from "./app.ts";
 interface Nest<T> { next?: Nest<T[]> }
@@ -294,7 +295,7 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `${join(root, "tools.ts")}:9: peek is declared read and called change, which may be destructive`,
       `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
     ]],
-    ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
+    ["misplaced.ts", Array.from({ length: 13 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
       "17: second: second parameter must be Context",
       `19: third: app.fn.read ${notOne}`,

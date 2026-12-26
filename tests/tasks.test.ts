@@ -234,7 +234,8 @@ test("a task ends as its app says, and one that the app does not know is refused
   await cancel();
   assert.equal(notices(), 2); // after drop, and after the cancel
   await assert.rejects(result(), (error: unknown) => error instanceof TaskCancelled && error.message === "reports.report: the task was cancelled");
-  await client.clear.task("clear:1:all").cancel();
+  await client.clear.task("clear:1:all").cancel(); // its app has no cancel
+  assert.equal(notices(), 2);
 
   const ask = (id: string) => client.report.task(id).status();
   for (const unknown of ["sf", "report:1:la", `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) await assert.rejects(ask(unknown), { code: -32602, message: /Task not found/ });
