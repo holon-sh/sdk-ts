@@ -33,7 +33,7 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
 export interface TestApp extends Pick<AppClient<Untyped>, "tools">, Pick<Client, "readResource" | "getPrompt">, AsyncDisposable {
-  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
+  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it refused. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Stops serving the app. */
   close(): Promise<void>;

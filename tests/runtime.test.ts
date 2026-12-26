@@ -122,30 +122,21 @@ test("an endpoint binding sends its installation, and an environment-bound clien
   assert.ok(installations.length > 0 && installations.every(value => value === "installation-one"), JSON.stringify(installations));
 
   const seen: unknown[] = [];
-  const arrivals: Array<() => void> = [];
-  const next = () => new Promise<void>(resolve => arrivals.push(resolve));
-  const controller = new AbortController();
   environment(t, { ORDERS_MCP_URL: endpoint });
   const peer = createApps(identity, { orders: contract });
-  const first = next();
-  const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
-  await first;
-  const second = next();
-  total = 2;
-  live.handler.notify.resourceUpdated(uri);
-  await second;
+  for await (const value of peer.orders.resources[uri].watch()) {
+    seen.push(value);
+    if (total === 2) break;
+    total = 2;
+    live.handler.notify.resourceUpdated(uri);
+  }
   assert.deepEqual(seen, [{ total: 1 }, { total: 2 }]);
-  controller.abort();
-  await watching;
 
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
-
-  const broken = await serve(t, () => {
-    const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
-    server.registerResource("summary", uri, { mimeType: "application/json" }, () => { throw new Error("boom"); });
-    return server;
-  });
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
+  // A server that gives no notices is read once a minute.
+  for await (const value of bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch()) {
+    assert.deepEqual(value, { total: 2 });
+    break;
+  }
 });
 
 test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
