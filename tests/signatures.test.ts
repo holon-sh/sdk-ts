@@ -365,12 +365,11 @@ test("a function that its app cannot run is refused at its line", async t => {
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
     ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
     ["it = app.fn.read((_: Context & { principal: object }): void => {})", /it: context parameter must be Context, not a narrower type/],
-    ["it = app.fn.read((_: { since?: string }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it has now, so it takes the place to go on from as since\?: Cursor/],
-    ...["{ since: Cursor }", '{ kind: "a"; since: Cursor } | { kind: "b"; since?: Cursor }'].map((input): [string, RegExp] =>
+    ...["{ since?: string }", "{ since: Cursor }", "{ since?: Cursor | number }", "{ since?: Cursor | null }", '{ kind: "a"; since: Cursor } | { kind: "b"; since?: Cursor }'].map((input): [string, RegExp] =>
       [`it = app.fn.read((_: ${input}): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })`, /it has now, so it takes the place to go on from as since\?: Cursor/]),
     ...["{ rows: { id: string }[]; more: string[] }", "{ rows: { id: string }[]; total: number }", "{ count?: number }", "{ rows?: { id: string }[] }", "string"].map((returned): [string, RegExp] =>
       [`it = app.fn.read((_: { since?: Cursor }): ${returned} => (0 as any), { now: () => null })`, /it has now, so it always returns one list and requires nothing beside it/]),
-    ...["{ id?: string }", "{ id: boolean }", '{ id: true | "a" }', "{ id: string | null }", "string", "{ id: string } | { name: string }"].map((row): [string, RegExp] =>
+    ...["{ id?: string }", "{ id: boolean }", '{ id: true | "a" }', "{ id: string | null }", "string", "{ id: string } | { name: string }", "{ id: string } | { id?: number }"].map((row): [string, RegExp] =>
       [`it = app.fn.read((_: { since?: Cursor }): { rows: (${row})[] } => ({ rows: [] }), { now: () => null })`, /it has now, so each row of rows has an id, which is a string or a whole number/]),
     ["it = app.fn.write((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it: app\.fn\.write has no option now, because only a read can be an event source/],
     ["it = app.fn.read((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null, task: true })", /it has now and task/],

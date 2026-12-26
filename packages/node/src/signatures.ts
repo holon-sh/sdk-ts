@@ -392,7 +392,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
       const cursor = present(input).every(part => {
         const since = checker.getPropertyOfType(part, "since");
-        return since && since.flags & SymbolFlags.Optional && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
+        const parts = since && since.flags & SymbolFlags.Optional ? present(checker.getTypeOfSymbol(since)) : [];
+        return parts.length > 0 && parts.every(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
       });
       Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
     }

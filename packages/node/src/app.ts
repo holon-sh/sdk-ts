@@ -418,9 +418,16 @@ const START = "start";
 /** Whether a schema allows only strings and numbers. */
 function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   if (typeof schema !== "object") return false;
-  if (schema.anyOf) return schema.anyOf.every(isTextOrNumber);
+  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(isTextOrNumber);
   if (schema.type) return ["string", "number", "integer"].includes(String(schema.type));
   return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
+}
+
+function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
+  if (typeof schema !== "object" || seen.has(schema)) return false;
+  if (schema.$ref) return hasRowId(defs?.[schema.$ref.slice("#/$defs/".length)], defs, new Set(seen).add(schema));
+  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, seen));
+  return Boolean(schema.required?.includes("id") && isTextOrNumber(schema.properties?.id));
 }
 
 function sourceOf(name: string, now: Source["now"], { cursor, outputSchema }: Signature): Source {
@@ -428,11 +435,10 @@ function sourceOf(name: string, now: Source["now"], { cursor, outputSchema }: Si
   const members = Object.entries(outputSchema?.properties ?? {});
   const lists = members.filter(([, held]) => typeof held === "object" && held.type === "array");
   const [[list, { items }] = ["", {}]] = lists as [string, JsonSchemaType][];
-  const row = typeof items === "object" && items.$ref ? outputSchema?.$defs?.[items.$ref.slice("#/$defs/".length)] : items;
-  const id = typeof row === "object" && row.required?.includes("id") && row.properties?.id;
   const [always, ...others] = outputSchema?.required ?? [];
   if (lists.length !== 1 || always !== list || others.length) throw new TypeError(`${name} has now, so it always returns one list and requires nothing beside it, such as { orders: Order[] }`);
-  if (!isTextOrNumber(id)) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
+  const row = typeof items === "object" && items.$ref ? outputSchema?.$defs?.[items.$ref.slice("#/$defs/".length)] : items;
+  if (!hasRowId(items, outputSchema?.$defs)) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
   return { list, row: { ...(row as JsonSchemaType), $defs: outputSchema?.$defs }, now };
 }
 
