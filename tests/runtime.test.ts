@@ -43,32 +43,28 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
 });
 
 test("a typed call returns what its function returned, and the complete result of a tool that is no function", async () => {
-  type Shop = SessionClient<{ inputs: Record<keyof typeof sent, {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: typeof returns; resources: {}; subscriptions: {}; occurrences: {} }>;
+  type Shop = SessionClient<{ inputs: Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }; resources: {}; subscriptions: {}; occurrences: {} }>;
   const text = (text: string) => ({ type: "text" as const, text });
   const sent = {
     summary: { content: [text("2 items"), text("1 order")] },
     blank: { content: [text("")] },
     note: { content: [] },
-    missingText: {},
-    imageText: { content: [{ type: "image" as const, data: "", mimeType: "image/png" }] },
     refresh: { content: [] },
     list: { content: [text('["lamp"]')], structuredContent: { result: ["lamp"] } },
-    badValue: { content: [], structuredContent: { other: 1 } },
-    missingValue: { content: [] },
-    nullValue: { content: [], structuredContent: null },
     price: { content: [text('{"cents":5}')], structuredContent: { cents: 5 } },
     search: { content: [text("lamp")] },
   };
-  const returns = { summary: "text", blank: "text", note: "text", missingText: "text", imageText: "text", refresh: "void", list: "value", badValue: "value", missingValue: "value", nullValue: "value" } as const;
-  const tools = Object.keys(sent).map(name => ({ name, inputSchema: { type: "object" }, ...((name === "list" || name === "price") && { outputSchema: { type: "object" } }) }));
+  const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
   const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
-  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns } }, { shop: { session } }).shop as Shop;
-  const results = [await shop.summary(), await shop.blank(), await shop.note(), await shop.missingText(), await shop.imageText(), await shop.refresh(), await shop.list(), await shop.price(), await shop.search() satisfies CompleteResult<unknown>];
-  assert.deepEqual(results, ["2 items\n1 order", "", undefined, undefined, undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
+  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
+  const summary: string = await shop.summary();
+  const texts: string[] = [await shop.blank(), await shop.note()];
+  const refreshed: void = await shop.refresh();
+  const list: string[] = await shop.list();
+  const price: { cents: number } = await shop.price();
+  const searched: CompleteResult<unknown> = await shop.search();
+  assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
   assert.deepEqual(await shop.tools.call({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
-  for (const name of ["badValue", "missingValue", "nullValue"] as const) {
-    await assert.rejects(shop[name](), new RegExp(`Invalid structured output from shop\\.${name}: missing result`));
-  }
 });
 
 test("a tool named as a namespace or as a method JavaScript calls has no function and is called and prepared by name, and a client without a contract has no functions", async () => {

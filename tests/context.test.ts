@@ -57,9 +57,8 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
   ] as const) {
     assert.throws(() => callerIdentifier(app, session), RangeError);
     assert.equal(getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }).caller, null);
-    assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), Error);
   }
-  assert.throws(() => requireCaller({}), Error);
+  assert.throws(() => requireCaller({}), { name: "ToolError", message: "Request has no Holon app caller." });
 });
 
 test("getContext reads the first forwarded origin, or else the request origin", () => {

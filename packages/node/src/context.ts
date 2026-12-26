@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
+import { ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
 export interface AddressClaims {
@@ -85,7 +86,7 @@ export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "sc
 /** Return the calling app from an MCP request context, or throw when the request was not made by a Holon app. */
 export function requireCaller(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request } | undefined): Caller {
   const caller = context ? getContext(context).caller : null;
-  if (!caller) throw new Error("Request has no Holon app caller.");
+  if (!caller) throw new ToolError("Request has no Holon app caller.");
   return caller;
 }
 

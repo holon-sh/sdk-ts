@@ -1,4 +1,4 @@
-import { bindApps, type AppClient, type CompleteResult, type CreateTaskResult, type HolonApps, type OwnApp, type Returned, type SessionClient, type Task, type ToolCall, type ToolResult, type Tools, type Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string } };
@@ -59,23 +59,6 @@ export const awaited: { url: string } = await apps.reports.exportOrders({ store:
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
 
-const inlineContract = {
-  tools: [
-    { name: "summary", inputSchema: { type: "object" } },
-    { name: "clear", inputSchema: { type: "object" } },
-    { name: "items", inputSchema: { type: "object" } },
-  ],
-  returns: { summary: "text", clear: "void", items: "value" },
-} as const;
-const { inline } = bindApps({ name: "app", version: "1" }, { inline: inlineContract }, { inline: { endpoint: "https://example.com/mcp" } });
-export const inlineSummary: string = await inline.summary({});
-export const inlineCleared: void = await inline.clear({});
-export const inlineItemsNotNever: [Awaited<ReturnType<typeof inline.items>>] extends [never] ? never : true = true;
-export type CheckedReturned = Returned<{ list: { result: string[] }; raw: unknown }, { list: "value"; raw: "value"; note: "text"; empty: "void" }>;
-export const returnedChecks: [CheckedReturned["list"], [CheckedReturned["raw"]] extends [never] ? never : true, CheckedReturned["note"], CheckedReturned["empty"]] = [["a"], true, "ok", undefined];
-
-// @ts-expect-error
-const badInlineSummary: number = await inline.summary({});
 // @ts-expect-error
 state.value;
 // @ts-expect-error

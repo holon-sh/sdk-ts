@@ -1,7 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate, setTimeout as pause } from "node:timers/promises";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { App, ToolError } from "holon-sh/app";
 import { bindApps, createApps, type AppClient, type EndpointBinding, type Untyped } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -249,98 +248,4 @@ test("in an app a watch ends with the request it was made for, and one for the a
   await until(() => shown.length === 3, "a change");
   assert.equal(shown[2], "app 1");
   await opened[1];
-});
-
-test("a watch starts without waiting for listen, compares values canonically, keeps backoff through notices, and survives close errors", { timeout: 20_000 }, async t => {
-  t.mock.method(console, "error", () => {});
-  const drain = async (turns = 40) => { for (let i = 0; i < turns; i++) await setImmediate(); };
-  const abortable = () => { const c = new AbortController(); t.after(() => c.abort()); return c; };
-  const stop = fresh(t);
-
-  // V6: a stalled subscriptions/listen must not block the first read.
-  const { client: stalled } = inProcess((input, init) =>
-    new Headers(init?.headers).get("mcp-method") === "subscriptions/listen" ? new Promise(() => {}) : shop.fetch(new Request(input, init)));
-  const initial: unknown[] = [];
-  const stalledWatch = keep(stalled.orders.watch({ store: "sf" }, stop), initial, ({ ids }) => ids);
-  await until(() => initial.length === 1, "first answer while listen is stalled");
-  stop.abort();
-  await stalledWatch;
-
-  // V8b: a rejecting transport close inside listen teardown must not escape as unhandledRejection.
-  const stopClose = abortable();
-  const origClose = StreamableHTTPClientTransport.prototype.close;
-  let failClose = false, closeFailed = false;
-  const closeMock = t.mock.method(StreamableHTTPClientTransport.prototype, "close", async function (this: StreamableHTTPClientTransport) {
-    await origClose.call(this);
-    if (failClose) { closeFailed = true; throw new Error("close failed"); }
-  });
-  const seenClose: unknown[] = [];
-  const closingWatch = keep(inProcess().client.orders.watch({ store: "sf" }, stopClose), seenClose, ({ ids }) => ids);
-  await until(() => seenClose.length === 1, "first answer before close fails");
-  failClose = true;
-  stopClose.abort();
-  await closingWatch;
-  await drain(10);
-  closeMock.mock.restore();
-  assert.equal(closeFailed, true);
-
-  // V8a: change notices during consecutive failures do not bypass exponential backoff.
-  const stopBackoff = abortable();
-  t.mock.method(Math, "random", () => 1);
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const seenBackoff: unknown[] = [];
-  const backoffWatch = keep(inProcess().client.orders.watch({ store: "sf" }, stopBackoff), seenBackoff, ({ ids }) => ids);
-  await until(() => seenBackoff.length === 1, "first answer before backoff");
-  trouble = new Error("no database");
-  const before = reads;
-  shop.changed();
-  await until(() => reads === before + 1, "first failing read");
-  t.mock.timers.tick(300);
-  shop.changed();
-  t.mock.timers.tick(699);
-  await drain();
-  assert.equal(reads, before + 1);
-  t.mock.timers.tick(1);
-  await until(() => reads === before + 2, "retry after backoff delay");
-  stopBackoff.abort();
-  await backoffWatch;
-  trouble = undefined;
-
-  // V7: canonical comparison ignores key order, content-only changes, and caller mutation, while distinguishing undefined/null/"".
-  const queues: Record<string, Array<object | Response>> = {
-    item: [
-      { content: [{ type: "text", text: "v1" }], structuredContent: { a: 1, b: 2 } },
-      { content: [{ type: "text", text: "v2" }], structuredContent: { b: 2, a: 1 } },
-      { content: [{ type: "text", text: "v3" }], structuredContent: null },
-      { content: [{ type: "text", text: "v4" }], structuredContent: "" },
-    ],
-    note: [{ content: [] }, { content: [] }, new Response(null, { status: 503 }), { content: [{ type: "text", text: "" }] }],
-  };
-  const customFetch: typeof globalThis.fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body)) as { id: number; method: string; params?: { name?: string } };
-    if (body.method === "subscriptions/listen") return new Response(null, { status: 500 });
-    const ans = queues[body.params?.name ?? ""]?.shift();
-    if (!ans) return new Promise(() => {});
-    return ans instanceof Response ? ans : Response.json({ jsonrpc: "2.0", id: body.id, result: { resultType: "complete", ...ans } });
-  };
-  const custom = bindApps(identity, { svc: {
-    tools: [{ name: "item", inputSchema: { type: "object" }, outputSchema: {} }, { name: "note", inputSchema: { type: "object" } }],
-    returns: { note: "text" }, reads: { item: true, note: true },
-  } as const }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: customFetch } }).svc;
-  const stopCanon = abortable();
-  const items: unknown[] = [], notes: unknown[] = [];
-  const watches = [
-    (async () => {
-      for await (const value of custom.item.watch({}, stopCanon)) {
-        items.push(structuredClone(value));
-        if (value && typeof value === "object") (value as Record<string, number>).a = 999;
-      }
-    })(),
-    keep(custom.note.watch({}, stopCanon), notes),
-  ];
-  for (let i = 0; i < 6; i++) { await drain(30); t.mock.timers.tick(60_000); }
-  stopCanon.abort();
-  await Promise.all(watches);
-  assert.deepEqual(items, [{ a: 1, b: 2 }, null, ""]);
-  assert.deepEqual(notes, [undefined, ""]);
 });

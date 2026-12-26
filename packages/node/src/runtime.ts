@@ -45,7 +45,7 @@ type Names<L> = L extends ReadonlyArray<{ readonly name: infer N extends string 
 type Named<C extends Contract | null> = C extends Contract ? {
   inputs: Record<Names<C["tools"]>, Record<string, unknown>>;
   outputs: Record<Names<C["tools"]>, unknown>;
-  returns: C["returns"] extends object ? C["returns"] : {};
+  returns: {};
   resources: Record<Names<C["resources"]>, unknown>;
   subscriptions: Record<Names<C["events"]>, Record<string, unknown>>;
   occurrences: Record<Names<C["events"]>, unknown>;
@@ -106,9 +106,9 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
     } satisfies Protocol<Untyped>));
 }
 
-function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>, cleanup = false): Promise<T> {
+function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
   const tasks = new TasksClientExtension();
-  return link.connected(options, (_connection, options) => run(tasks, options), tasks, { cleanup });
+  return link.connected(options, (_connection, options) => run(tasks, options), tasks);
 }
 
 const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
@@ -178,7 +178,7 @@ function tools(link: Link, contract: Contract | null) {
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.get(taskId, patient(options)) as Promise<DetailedTask>),
     update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.update(taskId, inputResponses, patient(options))),
-    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options)), true),
+    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options))),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
@@ -187,17 +187,9 @@ function tools(link: Link, contract: Contract | null) {
     const returned = (result: ToolResult<unknown>): unknown => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
-        case "text": {
-          const texts = (result.content ?? []).flatMap(part => part.type === "text" ? part.text : []);
-          return texts.length ? texts.join("\n") : undefined;
-        }
+        case "text": return result.content.length ? result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n") : undefined;
         case "void": return undefined;
-        case "value": {
-          if (typeof result.structuredContent !== "object" || result.structuredContent === null || !("result" in result.structuredContent)) {
-            throw new Error(`Invalid structured output from ${label}: missing result`);
-          }
-          return result.structuredContent.result;
-        }
+        case "value": return (result.structuredContent as { result: unknown }).result;
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };

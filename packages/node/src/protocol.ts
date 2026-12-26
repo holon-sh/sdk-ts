@@ -40,7 +40,7 @@ export type Returns = "text" | "void" | "value";
 /** What typed calls return, by tool name: the outputs O, with what the functions F names return in place of what they send. */
 export type Returned<O, F> = {
   [K in keyof O | keyof F]:
-    K extends keyof F ? F[K] extends "text" ? string : F[K] extends "void" ? void : O extends { [P in K]: { result: infer V } } ? V : unknown :
+    K extends keyof F ? F[K] extends "text" ? string : F[K] extends "void" ? void : O extends { [P in K]: { result: infer V } } ? V : never :
     K extends keyof O ? O[K] : never;
 };
 
@@ -68,7 +68,7 @@ export class ToolCallError extends Error {
   readonly data?: unknown;
   constructor(app: string, tool: string, result: ToolCallError["result"]) {
     const asking = result.resultType === "input_required";
-    const text = (asking ? undefined : (result.content ?? []).filter(part => part.type === "text").map(part => part.text).join("\n")) || undefined;
+    const text = (asking ? undefined : result.content.filter(part => part.type === "text").map(part => part.text).join("\n")) || undefined;
     const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
       ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
       : []).filter(Boolean).join(" ");
