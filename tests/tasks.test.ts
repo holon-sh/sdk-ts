@@ -18,68 +18,21 @@ const created = { resultType: "task", status: "working", ...task };
 const served = { _meta: { "io.modelcontextprotocol/serverInfo": { name: "packer", version: "1" } } };
 const answer = { size: { action: "accept", content: { size: "small" } } } as const;
 const label = "label\n";
-const file = { type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } };
 const bare = { ...task, status: "completed", result: {} };
-const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [file] } };
+const labelled = { ...task, taskId: "9b2f4c1d", status: "completed", result: { content: [{ type: "resource", resource: { uri: "file:///label.txt", mimeType: "text/plain", blob: btoa(label) } }] } };
 
-interface Row {
-  name: string;
-  act: (app: AppClient<Untyped>) => Promise<unknown>;
-  request: string;
-  returns: unknown;
-}
-
-const rows: Row[] = [
-  {
-    name: "tasks.start returns the task as the server sent it",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "task" } }),
-    request: "tools/call pack declared",
-    returns: { ...created, content: [], ...served },
-  },
-  {
-    name: "tasks.start returns the tool result when the server answers directly",
-    act: app => app.tasks.start({ name: "pack", arguments: { answer: "direct" } }),
-    request: "tools/call pack declared",
-    returns: { resultType: "complete", ...packed, ...served },
-  },
-  {
-    name: "tasks.get gives a completed task's files as downloads",
-    act: async app => {
-      const got = await app.tasks.get(labelled.taskId);
-      return got.status === "completed" && new Response(downloads(got.result)[0]?.stream()).text();
-    },
-    request: `tasks/get ${labelled.taskId} declared`,
-    returns: label,
-  },
-  {
-    name: "tasks.get returns a completed task whose result has no content as the server sent it",
-    act: app => app.tasks.get(task.taskId),
-    request: `tasks/get ${task.taskId} declared`,
-    returns: { ...bare, ...served },
-  },
-  {
-    name: "tools.call rejects a task it did not ask for",
-    act: app => app.tools.call({ name: "pack", arguments: { answer: "task" } }).then(() => "resolved", () => "rejected"),
-    request: "tools/call pack undeclared",
-    returns: "rejected",
-  },
-  {
-    name: "tasks.update sends the answers",
-    act: app => app.tasks.update(task.taskId, answer),
-    request: `tasks/update ${task.taskId} declared ${JSON.stringify(answer)}`,
-    returns: undefined,
-  },
-  {
-    name: "tasks.cancel asks the server to cancel",
-    act: app => app.tasks.cancel(task.taskId),
-    request: `tasks/cancel ${task.taskId} declared`,
-    returns: undefined,
-  },
+const rows: Array<[string, (app: AppClient<Untyped>) => Promise<unknown>, string, unknown]> = [
+  ["tasks.start returns the task as the server sent it", app => app.tasks.start({ name: "pack", arguments: { answer: "task" } }), "tools/call pack declared", { ...created, content: [], ...served }],
+  ["tasks.start returns the tool result when the server answers directly", app => app.tasks.start({ name: "pack", arguments: { answer: "direct" } }), "tools/call pack declared", { resultType: "complete", ...packed, ...served }],
+  ["tasks.get gives a completed task's files as downloads", async app => { const got = await app.tasks.get(labelled.taskId); return got.status === "completed" && new Response(downloads(got.result)[0]?.stream()).text(); }, `tasks/get ${labelled.taskId} declared`, label],
+  ["tasks.get returns a completed task whose result has no content as the server sent it", app => app.tasks.get(task.taskId), `tasks/get ${task.taskId} declared`, { ...bare, ...served }],
+  ["tools.call rejects a task it did not ask for", app => app.tools.call({ name: "pack", arguments: { answer: "task" } }).then(() => "resolved", () => "rejected"), "tools/call pack undeclared", "rejected"],
+  ["tasks.update sends the answers", app => app.tasks.update(task.taskId, answer), `tasks/update ${task.taskId} declared ${JSON.stringify(answer)}`, undefined],
+  ["tasks.cancel asks the server to cancel", app => app.tasks.cancel(task.taskId), `tasks/cancel ${task.taskId} declared`, undefined],
 ];
 
 function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer"] = null) {
-  const received: string[] = [];
-  const tenantHeaders: Array<string | null> = [];
+  const received: string[] = [], tenantHeaders: Array<string | null> = [];
   const params = z.object({ taskId: z.string() });
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "packer", version: "1" });
@@ -108,11 +61,11 @@ function packer(t: TestContext, contract: Parameters<typeof bindApps>[1]["packer
   return { app, received, tenantHeaders };
 }
 
-for (const row of rows) {
-  test(`tasks: ${row.name}`, async t => {
+for (const [name, act, request, returns] of rows) {
+  test(`tasks: ${name}`, async t => {
     const { app, received } = packer(t);
-    assert.deepEqual(await row.act(app), row.returns);
-    assert.deepEqual(received, [row.request]);
+    assert.deepEqual(await act(app), returns);
+    assert.deepEqual(received, [request]);
   });
 }
 
@@ -141,10 +94,7 @@ let release = Promise.withResolvers<void>();
 const report = reports.fn.write(async ({ store }: { store: string }, { signal }: Context): Promise<{ rows: number }> => {
   if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
   steps.push(`began ${store}`);
-  if (store === "late") {
-    await release.promise;
-    throw new ToolError("The store closed.");
-  }
+  if (store === "late") { await release.promise; throw new ToolError("The store closed."); }
   if (store !== "stubborn") await Promise.race([release.promise, once(signal, "abort").then(() => { throw signal.reason; })]);
   else await once(signal, "abort");
   steps.push(`ended ${store}`);
@@ -161,7 +111,6 @@ const store = reports.fn.write(async (): Promise<void> => {
 
 /** Clear every report. */
 const clear = reports.fn.write((): string => "cleared", { task: true, confirm: () => "Clear every report?" });
-
 /** Count the reports. */
 const count = reports.fn.read((): { count: number } => ({ count: 1 }));
 
@@ -217,8 +166,7 @@ test("a start is refused, or asks its question, before there is a task", { timeo
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
   const refused = await alone.report.start({ store: "sf" }).catch((error: unknown) => error);
-  assert.ok(refused instanceof NotATask);
-  assert.match(refused.message, /^reports\.report: report cannot be started as a task here/);
+  assert.ok(refused instanceof NotATask && /^reports\.report: report cannot be started as a task here/.test(refused.message));
   await assert.rejects(alone.count.start(), { name: "NotATask" });
   assert.deepEqual(steps, []);
 });
@@ -245,7 +193,6 @@ test("a cancelled task ends when its function has returned, and as completed whe
   assert.equal(steps.at(-1), "cancelled child");
   await assert.rejects(client.tasks.cancel(cut.id, { signal: AbortSignal.abort() }), { name: "AbortError" });
 
-
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
   await assert.rejects(alone.tasks.cancel(cut.id), { code: -32602 });
 });
@@ -259,30 +206,23 @@ test("each way a task ends without a result has its own error", { timeout: 20_00
     kept.set("task-x", { status: "failed", error: { code, message: "It ended.", ...(data && { data }) } });
     return client.report.task("task-x").result().then(() => assert.fail(), (error: unknown) => error);
   };
-  const interrupted = await failed(-32603, { reason: "interrupted" });
-  assert.ok(interrupted instanceof TaskInterrupted && !(interrupted instanceof TaskTimedOut));
-  assert.equal(interrupted.message, "reports.report: It ended.");
-  const timedOut = await failed(-32603, { reason: "timed_out" });
-  assert.ok(timedOut instanceof TaskTimedOut && timedOut instanceof TaskInterrupted);
-  const large = await failed(-32025, { limit: "result" });
-  assert.ok(large instanceof TaskLimitError && large.limit === "result");
-  const refused = await failed(-32603, { reason: "refused", status: 403 });
-  assert.ok(SdkHttpError.isInstance(refused) && refused.status === 403);
-  const scoped = await failed(-32603, { reason: "refused", status: 403, challenge: 'Bearer error="insufficient_scope", scope="orders.export"' });
-  assert.ok(scoped instanceof InsufficientScopeError && scoped.requiredScope === "orders.export");
-  const badChallenge = await failed(-32603, { reason: "refused", status: 403, challenge: "Bearer \u0100" });
-  assert.ok(SdkHttpError.isInstance(badChallenge) && badChallenge.status === 403);
-  const badStatus = await failed(-32603, { reason: "refused", status: 999 });
-  assert.ok(SdkHttpError.isInstance(badStatus) && badStatus.status === 999);
-  const own = await failed(-32001, { status: 403 });
-  assert.ok(ProtocolError.isInstance(own) && own.code === -32001);
-  assert.deepEqual(own.data, { status: 403 });
+  const cases: Array<[number, object | undefined, (error: unknown) => boolean]> = [
+    [-32603, { reason: "interrupted" }, e => e instanceof TaskInterrupted && !(e instanceof TaskTimedOut) && e.message === "reports.report: It ended."],
+    [-32603, { reason: "timed_out" }, e => e instanceof TaskTimedOut && e instanceof TaskInterrupted],
+    [-32025, { limit: "result" }, e => e instanceof TaskLimitError && e.limit === "result"],
+    [-32603, { reason: "refused", status: 403 }, e => SdkHttpError.isInstance(e) && e.status === 403],
+    [-32603, { reason: "refused", status: 403, challenge: 'Bearer error="insufficient_scope", scope="orders.export"' }, e => e instanceof InsufficientScopeError && e.requiredScope === "orders.export"],
+    [-32603, { reason: "refused", status: 403, challenge: "Bearer \u0100" }, e => SdkHttpError.isInstance(e) && e.status === 403],
+    [-32603, { reason: "refused", status: 999 }, e => SdkHttpError.isInstance(e) && e.status === 999],
+    [-32001, { status: 403 }, e => ProtocolError.isInstance(e) && e.code === -32001 && (e.data as { status: number }).status === 403],
+  ];
+  for (const [code, data, check] of cases) assert.ok(check(await failed(code, data)), JSON.stringify({ code, data }));
   for (const ask of [() => client.report.task("task-0").status(), () => client.report.task("task-0").result(), () => client.report.task("task-0").cancel()]) {
     await assert.rejects(ask(), (error: unknown) => error instanceof TaskGone && /Task not found/.test(error.message));
   }
 });
 
-test("a wait for a task outlasts a server that is away for a while, and a start tells its limit", { timeout: 20_000 }, async t => {
+test("a wait for a task outlasts a server that is away for a while, bounds poll intervals, and a start tells its limit", { timeout: 20_000 }, async t => {
   const answers = [
     () => new Response(null, { status: 503 }),
     () => { throw new TypeError("fetch failed"); },
@@ -292,13 +232,14 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
     () => ({ error: { code: -32025, message: "Too many tasks", data: { limit: "tasks" } } }),
     () => ({ result: { resultType: "complete", ...packed } }),
   ];
-  const fetch: typeof globalThis.fetch = async (_, init) => {
+  const makePack = (fetch: typeof globalThis.fetch) =>
+    bindApps({ name: "shop", version: "1" }, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } }).packer.pack;
+  const pack = makePack(async (_, init) => {
     const { id } = JSON.parse(String(init?.body)) as { id: number };
     const answered = answers.shift()!();
     return answered instanceof Response ? answered : Response.json({ jsonrpc: "2.0", id, ...answered });
-  };
+  });
   t.mock.method(Math, "random", () => 0);
-  const { packer: { pack } } = bindApps({ name: "shop", version: "1" }, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
   await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.limit === "tasks" && error.message === "packer.pack: Too many tasks");
@@ -307,15 +248,14 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   // V11b: non-positive or sub-floor pollIntervalMs values are clamped instead of busy-spinning.
   let polls = 0;
   const bounds: Array<[number, number]> = [[0, 1000], [-5, 1000], [5, 20]];
-  const polling: typeof globalThis.fetch = async (_, init) => {
+  const clamped = makePack(async (_, init) => {
     const { id } = JSON.parse(String(init?.body)) as { id: number };
     const next = bounds[polls++]?.[0];
     const result = next === undefined ? { resultType: "complete", ...task, status: "completed", result: packed } : { resultType: "complete", ...task, status: "working", pollIntervalMs: next };
     return Response.json({ jsonrpc: "2.0", id, result });
-  };
+  });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { packer: clamped } = bindApps({ name: "shop", version: "1" }, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch: polling } });
-  const waiting = clamped.pack.task("786512e2").result();
+  const waiting = clamped.task("786512e2").result();
   const settle = async () => { for (let i = 0; i < 20; i++) await setImmediate(); };
   await settle();
   for (const [i, [, expectedMs]] of bounds.entries()) {

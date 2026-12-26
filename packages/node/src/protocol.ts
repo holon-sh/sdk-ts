@@ -19,17 +19,14 @@ export const NOT_A_TASK = "not_a_task";
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
 /** Answers a server's question so the call that asked can complete. `params.mode` tells a form from a URL to open. Returning nothing leaves the question unanswered. */
 export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | undefined | Promise<ElicitResult | undefined>;
-
 /** MCP request options, including AbortSignal and timeout in milliseconds. A request without a timeout waits for its answer; progress from the server restarts a timeout. Input-required responses are enabled by the runtime. */
 export type CallOptions = Omit<RequestOptions, "allowInputRequired">;
 /** Call options for a tool. `elicit` answers its questions in place, so the call returns the completed result. */
 export type ToolCallOptions = CallOptions & { elicit?: ElicitHandler };
 /** MCP request metadata and input continuation fields. Pass inputResponses and requestState when continuing an input-required result. */
 export type CallMetadata = Omit<CallToolRequest["params"], "name" | "arguments"> & { inputResponses?: InputResponses; requestState?: string };
-type Fields<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] };
-type Completed = Omit<Fields<CallToolResult>, "structuredContent" | "isError"> & {
-  resultType: "complete";
-};
+
+type Completed = { [K in keyof CallToolResult as string extends K ? never : number extends K ? never : Exclude<K, "structuredContent" | "isError">]: CallToolResult[K] } & { resultType: "complete" };
 /** Successful tool result with contract-typed structured content. */
 export type CompleteResult<Output> = Completed & { isError?: false; structuredContent: Output };
 /** Full tool result: successful typed output, an application error, or an input-required continuation. */
@@ -39,9 +36,9 @@ export type ToolResult<Output> = CompleteResult<Output> | (Completed & { isError
 export type Returns = "text" | "void" | "value";
 /** What typed calls return, by tool name: the outputs O, with what the functions F names return in place of what they send. */
 export type Returned<O, F> = {
-  [K in keyof O | keyof F]:
-    K extends keyof F ? F[K] extends "text" ? string : F[K] extends "void" ? void : O extends { [P in K]: { result: infer V } } ? V : unknown :
-    K extends keyof O ? O[K] : never;
+  [K in keyof O | keyof F]: K extends keyof F
+    ? F[K] extends "text" ? string : F[K] extends "void" ? void : O extends { [P in K]: { result: infer V } } ? V : unknown
+    : K extends keyof O ? O[K] : never;
 };
 
 /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#tasks-1 */
@@ -55,12 +52,11 @@ export type DetailedTask = TaskFields & (
 /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
 export type CreateTaskResult = TaskFields & { resultType: "task"; status: DetailedTask["status"] };
 
-function json(text: string | undefined): unknown {
-  try { return text === undefined ? undefined : JSON.parse(text); } catch { return undefined; }
-}
+const parseJson = (text: string): unknown => { try { return JSON.parse(text); } catch { return undefined; } };
 
 /** Error thrown by a tool's function for error or input_required results. A failure's message is its text, when it has some; `data` is what the server said in a form to branch on. Pass elicit to answer questions in place, or continue later through `tools.call`. */
 export class ToolCallError extends Error {
+  override name: string = "ToolCallError";
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
   /** The failure's text content, its text blocks joined by newlines. Undefined for questions left unanswered. */
   readonly text?: string;
@@ -68,15 +64,13 @@ export class ToolCallError extends Error {
   readonly data?: unknown;
   constructor(app: string, tool: string, result: ToolCallError["result"]) {
     const asking = result.resultType === "input_required";
-    const text = (asking ? undefined : (result.content ?? []).filter(part => part.type === "text").map(part => part.text).join("\n")) || undefined;
-    const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
-      ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
-      : []).filter(Boolean).join(" ");
+    const text = (asking ? undefined : (result.content ?? []).flatMap(p => p.type === "text" ? p.text : []).join("\n")) || undefined;
+    const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(q => q.method === "elicitation/create"
+      ? [q.params.message, q.params.mode === "url" ? q.params.url : undefined] : []).filter(Boolean).join(" ");
     super(text?.trim() ? text : `${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${asked ? `: ${asked}` : ""}`);
-    this.name = "ToolCallError";
     this.result = result;
     this.text = text;
-    this.data = result.structuredContent ?? json(text);
+    this.data = result.structuredContent ?? (text !== undefined ? parseJson(text) : undefined);
   }
 }
 
@@ -163,7 +157,6 @@ export interface Subscription<Data = unknown> extends AsyncIterable<EventOccurre
 /** A tool call as data, to hand to another app that makes it later. */
 export type ToolCall = { readonly app: string; readonly name: string; readonly arguments: Record<string, unknown> };
 type Input<P> = {} extends P ? [input?: P] : [input: P];
-
 /** Arguments as data: at each file argument, the record that a call sends for the file in place of the `File`. */
 export type AsData<T> = T extends File ? FileInput : T extends (infer E)[] ? E[] extends T ? AsData<E>[] : MembersAsData<T> : T extends object ? MembersAsData<T> : T;
 type MembersAsData<T> = { [K in keyof T]: AsData<T[K]> };
@@ -187,7 +180,6 @@ export interface Server {
   /** The functions declared with `app.fn.read`, by name. */
   reads?: object | undefined;
 }
-
 /** A server without a generated contract. Its client has no tool functions: call its tools by name with `tools.call`. */
 export interface Untyped extends Server {
   inputs: Record<string, Record<string, unknown>>;
@@ -208,7 +200,6 @@ export interface Preparable<I> {
 }
 /** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
-
 /** What a function marked `task: true` has beside its call. */
 export interface Startable<I, O> {
   /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
@@ -222,70 +213,61 @@ export interface Watchable<I, O> {
   readonly watch: (...input: [...Input<I>, options?: { signal?: AbortSignal }]) => AsyncIterable<O>;
 }
 
-interface ToolMethods<S extends Server> {
-  /** The tools the server lists now. */
-  readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
-  /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
-  readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
-  /** Builds a call to a tool by name as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
-  readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: AsData<S["inputs"][K]> }) => ToolCall;
-}
-interface TaskMethods<S extends Server> {
-  /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
-  readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
-  /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
-  readonly get: (taskId: string, options?: CallOptions) => Promise<DetailedTask>;
-  /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */
-  readonly update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => Promise<void>;
-  /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-cancellation */
-  readonly cancel: (taskId: string, options?: CallOptions) => Promise<void>;
-}
-type ResourceMethods<S extends Server> = { readonly [U in keyof S["resources"]]: {
-  /** Reads the resource's first text content as JSON, checked against the contract. */
-  readonly read: (options?: CallOptions) => Promise<S["resources"][U]>;
-  /** The resource's contents, to loop over as a function's `watch`. It reads again whenever the server says that the resource changed, and at least once a minute. */
-  readonly watch: (options?: { signal?: AbortSignal }) => AsyncIterable<S["resources"][U]>;
-} };
-interface EventMethods<S extends Server> {
-  /** The event types the server offers. */
-  readonly list: (options?: CallOptions) => Promise<EventType[]>;
-  /** Resolves once the server has confirmed the subscription, which then reconnects and resumes from its cursor by itself, and rejects when the server offers no such event. It waits for a server that is away. A server that refuses or ends the subscription rejects it, or iterating it, with a ProtocolError carrying the server's code and data. An occurrence's data is checked against the contract. */
-  readonly subscribe: <K extends keyof S["subscriptions"] & string>(name: K, args: S["subscriptions"][K], options?: SubscribeOptions) => Promise<Subscription<Of<S["occurrences"], K>>>;
-}
 /** MCP's own namespaces. These are all the names Holon puts on a client, and they win over a tool of the same name. */
 export interface Protocol<S extends Server> {
   /** MCP's `tools/call` and `tools/list`, and a call to a tool as data. */
-  readonly tools: ToolMethods<S>;
+  readonly tools: {
+    /** The tools the server lists now. */
+    readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
+    /** MCP's `tools/call`. Resolves to the full result, with an error result or a question left unanswered as a value. Successful output is contract-validated; the server validates arguments. Reaches every tool of the contract, or any tool when there is no contract. */
+    readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
+    /** Builds a call to a tool by name as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
+    readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: AsData<S["inputs"][K]> }) => ToolCall;
+  };
   /** MCP's tasks extension. */
-  readonly tasks: TaskMethods<S>;
+  readonly tasks: {
+    /** `tools.call` for a server that may answer with a task instead of the result: `resultType` tells the two apart. https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-creation */
+    readonly start: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>> | CreateTaskResult>;
+    /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-polling */
+    readonly get: (taskId: string, options?: CallOptions) => Promise<DetailedTask>;
+    /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-update-requests */
+    readonly update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => Promise<void>;
+    /** https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-cancellation */
+    readonly cancel: (taskId: string, options?: CallOptions) => Promise<void>;
+  };
   /** The contracted JSON resources, by URI. */
-  readonly resources: ResourceMethods<S>;
+  readonly resources: { readonly [U in keyof S["resources"]]: {
+    /** Reads the resource's first text content as JSON, checked against the contract. */
+    readonly read: (options?: CallOptions) => Promise<S["resources"][U]>;
+    /** The resource's contents, to loop over as a function's `watch`. It reads again whenever the server says that the resource changed, and at least once a minute. */
+    readonly watch: (options?: { signal?: AbortSignal }) => AsyncIterable<S["resources"][U]>;
+  } };
   /** MCP Events (SEP-3415, protocol revision 2026-07-28 and later), a draft that may still change. */
-  readonly events: EventMethods<S>;
+  readonly events: {
+    /** The event types the server offers. */
+    readonly list: (options?: CallOptions) => Promise<EventType[]>;
+    /** Resolves once the server has confirmed the subscription, which then reconnects and resumes from its cursor by itself, and rejects when the server offers no such event. It waits for a server that is away. A server that refuses or ends the subscription rejects it, or iterating it, with a ProtocolError carrying the server's code and data. An occurrence's data is checked against the contract. */
+    readonly subscribe: <K extends keyof S["subscriptions"] & string>(name: K, args: S["subscriptions"][K], options?: SubscribeOptions) => Promise<Subscription<Of<S["occurrences"], K>>>;
+  };
 }
 
 type Taken = keyof Protocol<Server> | "then" | "toJSON" | "toString" | "valueOf" | "toLocaleString";
 export const TAKEN: Readonly<Record<Taken, true>> = { tools: true, tasks: true, resources: true, events: true, then: true, toJSON: true, toString: true, valueOf: true, toLocaleString: true };
-type Literal<K> = string extends K ? never : K;
+type ToolName<K> = Exclude<string extends K ? never : K, Taken>;
 type Result<S extends Server, K> = K extends keyof Returned<S["outputs"], S["returns"]> ? Returned<S["outputs"], S["returns"]>[K] : CompleteResult<unknown>;
-/** A server's tools as the functions of its client, by name: what to hand to code that only calls them. */
-export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>> };
-
 type Marked<S, Mark extends "tasks" | "reads"> = S extends { [M in Mark]: infer Names } ? keyof Names : never;
-/** The functions of a full client: a server's tools, with `start` and `task` on each function that is a task and `watch` on each that reads. */
-type Functions<S extends Server> = {
-  readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Tool<S["inputs"][K], Result<S, K>>
+/** A server's tools as the functions of its client, by name: what to hand to code that only calls them. */
+export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as ToolName<K>]: Tool<S["inputs"][K], Result<S, K>> };
+/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises. */
+export type AppClient<S extends Server> = {
+  readonly [K in keyof S["inputs"] as ToolName<K>]: Tool<S["inputs"][K], Result<S, K>>
     & (K extends Marked<S, "tasks"> ? Startable<S["inputs"][K], Result<S, K>> : unknown)
     & (K extends Marked<S, "reads"> ? Watchable<S["inputs"][K], Result<S, K>> : unknown);
-};
-
-/** The client of one server: each tool of its contract as a function, and MCP's namespaces. A tool named `tools`, `tasks`, `resources`, `events`, `then`, `toJSON`, `toString`, `valueOf` or `toLocaleString` has no function: `tools.call` calls it and `tools.prepare` prepares it. Transport, validation, and protocol errors reject the returned promises. */
-export type AppClient<S extends Server> = Functions<S> & Protocol<S>;
+} & Protocol<S>;
 /** This app's own functions, as calls to hand to another app. `tools.prepare` builds the call to one by name. */
-export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Exclude<Literal<K>, Taken>]: Preparable<S["inputs"][K]> } & { readonly tools: Pick<ToolMethods<S>, "prepare"> };
+export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as ToolName<K>]: Preparable<S["inputs"][K]> } & { readonly tools: Pick<Protocol<S>["tools"], "prepare"> };
 /** What a client can do through a session something else owns, such as an MCP Apps host relaying for a view: call the server's tools and read its resources. */
-export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<ToolMethods<S>, "call" | "prepare">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<ResourceMethods<S>[U], "read"> } };
-
+export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<Protocol<S>["tools"], "call" | "prepare">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<Protocol<S>["resources"][U], "read"> } };
 /** An app's clients, which act for the caller of the current request. `actAs` and `asApp` return the same clients acting for someone else. */
 export type HolonApps<Apps> = Apps & {
   /** The same clients, calling on behalf of `subject` (RFC 8693). Pass `actor` only when acting for another app whose `mayAct` lists this app. */

@@ -19,22 +19,16 @@ const orders = shop.fn.read(({ store }: { store: string }): { ids: string[] } =>
   if (trouble) throw trouble;
   return { ids: placed.filter(id => id.startsWith(store)) };
 });
-
 /** Count the orders. */
 const total = shop.fn.read((): string => String(placed.length));
-
 /** Place an order. */
 const place = shop.fn.write(async ({ id }: { id: string }): Promise<void> => {
   placed.push(id);
   if (id === "sf-lost") throw new Error("no database");
 });
-
 /** Clear the orders with a query, which runs when it is awaited, as those of some database clients do. */
 const clear = shop.fn.write((): PromiseLike<void> => ({
-  then: (done, failed) => {
-    clearing = true;
-    return pause(20).then(() => { placed.length = 0; }).then(done, failed);
-  },
+  then: (done, failed) => { clearing = true; return pause(20).then(() => { placed.length = 0; }).then(done, failed); },
 }));
 
 const contract = {
@@ -54,16 +48,10 @@ interface Shop extends Omit<Untyped, "inputs" | "outputs"> {
 }
 const identity = { name: "page", version: "1" };
 
-function fresh(t: TestContext) {
-  placed.length = 0;
-  trouble = undefined;
-  reads = 0;
-  const stop = new AbortController();
-  t.after(() => stop.abort());
-  return stop;
-}
-
-const bound = (shop: EndpointBinding) => bindApps(identity, { shop: contract }, { shop }).shop as unknown as AppClient<Shop>;
+const abortable = (t: TestContext) => { const c = new AbortController(); t.after(() => c.abort()); return c; };
+const fresh = (t: TestContext) => { placed.length = 0; trouble = undefined; reads = 0; return abortable(t); };
+const bound = (binding: EndpointBinding) => bindApps(identity, { shop: contract }, { shop: binding }).shop as unknown as AppClient<Shop>;
+const drain = async (turns = 40) => { for (let i = 0; i < turns; i++) await setImmediate(); };
 
 /** A client in the same process as the app, and what it asked for. */
 function inProcess(fetch: typeof globalThis.fetch = (input, init) => shop.fetch(new Request(input, init))) {
@@ -124,15 +112,10 @@ test("an app sends the first notice of a change at once, the last always, and on
   await client.listen({ resourceSubscriptions: ["holon://changes"] });
   assert.deepEqual((await client.listResources()).resources, []);
   const began = performance.now();
-  while (performance.now() - began < 600) {
-    place({ id: "sf-1" });
-    await pause(5);
-  }
+  while (performance.now() - began < 600) { place({ id: "sf-1" }); await pause(5); }
   const last = performance.now();
   await pause(400);
-  assert.ok(notices[0]! - began < 100, "the first at once");
-  assert.ok(notices.at(-1)! > last - 5, "the last always");
-  assert.ok(notices.length >= 3 && notices.length <= 5, `${notices.length} notices`);
+  assert.ok(notices[0]! - began < 100 && notices.at(-1)! > last - 5 && notices.length >= 3 && notices.length <= 5, `${notices.length} notices`);
   await client.callTool({ name: "orders", arguments: { store: "sf" } });
   await pause(300);
   assert.ok(notices.length <= 5, "a read tells nobody");
@@ -200,23 +183,20 @@ test("a watch reads again after each reconnect and once a minute, and goes on wh
   placed.push("sf-1");
   await setImmediate();
   t.mock.timers.tick(59_999);
-  for (let turn = 0; turn < 50; turn++) await setImmediate();
+  await drain();
   assert.equal(seen.length, 1);
   t.mock.timers.tick(1);
   await until(() => seen.length === 2, "the answer after a minute");
 
   away = true;
   leaving.abort();
-  for (let turn = 0; turn < 50; turn++) await setImmediate();
+  await drain();
   placed.push("sf-2");
   t.mock.timers.tick(500);
-  for (let turn = 0; turn < 50; turn++) await setImmediate();
+  await drain();
   away = false;
   const listens = asked.filter(method => method === "subscriptions/listen").length;
-  for (let waited = 0; seen.length < 3 && waited < 10; waited++) {
-    t.mock.timers.tick(500);
-    for (let turn = 0; turn < 50; turn++) await setImmediate();
-  }
+  for (let waited = 0; seen.length < 3 && waited < 10; waited++) { t.mock.timers.tick(500); await drain(); }
   assert.deepEqual(seen, [[], ["sf-1"], ["sf-1", "sf-2"]]);
   assert.equal(asked.filter(method => method === "subscriptions/listen").length, listens + 1);
 });
@@ -253,8 +233,6 @@ test("in an app a watch ends with the request it was made for, and one for the a
 
 test("a watch starts without waiting for listen, compares values canonically, keeps backoff through notices, and survives close errors", { timeout: 20_000 }, async t => {
   t.mock.method(console, "error", () => {});
-  const drain = async (turns = 40) => { for (let i = 0; i < turns; i++) await setImmediate(); };
-  const abortable = () => { const c = new AbortController(); t.after(() => c.abort()); return c; };
   const stop = fresh(t);
 
   // V6: a stalled subscriptions/listen must not block the first read.
@@ -267,7 +245,7 @@ test("a watch starts without waiting for listen, compares values canonically, ke
   await stalledWatch;
 
   // V8b: a rejecting transport close inside listen teardown must not escape as unhandledRejection.
-  const stopClose = abortable();
+  const stopClose = abortable(t);
   const origClose = StreamableHTTPClientTransport.prototype.close;
   let failClose = false, closeFailed = false;
   const closeMock = t.mock.method(StreamableHTTPClientTransport.prototype, "close", async function (this: StreamableHTTPClientTransport) {
@@ -285,7 +263,7 @@ test("a watch starts without waiting for listen, compares values canonically, ke
   assert.equal(closeFailed, true);
 
   // V8a: change notices during consecutive failures do not bypass exponential backoff.
-  const stopBackoff = abortable();
+  const stopBackoff = abortable(t);
   t.mock.method(Math, "random", () => 1);
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const seenBackoff: unknown[] = [];
@@ -327,7 +305,7 @@ test("a watch starts without waiting for listen, compares values canonically, ke
     tools: [{ name: "item", inputSchema: { type: "object" }, outputSchema: {} }, { name: "note", inputSchema: { type: "object" } }],
     returns: { note: "text" }, reads: { item: true, note: true },
   } as const }, { svc: { endpoint: "http://svc.localhost/mcp", fetch: customFetch } }).svc;
-  const stopCanon = abortable();
+  const stopCanon = abortable(t);
   const items: unknown[] = [], notes: unknown[] = [];
   const watches = [
     (async () => {

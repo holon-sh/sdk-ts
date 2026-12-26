@@ -11,11 +11,7 @@ import { environment, scripted, serve } from "./helpers.ts";
 
 async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
-  const said = events.registerEvent("room.said", {
-    emitOnly: true,
-    inputSchema: z.object({ room: z.string() }),
-    payloadSchema: z.object({ text: z.string() }),
-  });
+  const said = events.registerEvent("room.said", { emitOnly: true, inputSchema: z.object({ room: z.string() }), payloadSchema: z.object({ text: z.string() }) });
   const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
   const client = (contract: Contract | null = null, binding?: Partial<EndpointBinding>) =>
     bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.events;
@@ -24,10 +20,7 @@ async function rooms(t: TestContext) {
 
 async function take(subscription: Subscription, count: number) {
   const ids: string[] = [];
-  for await (const event of subscription) {
-    ids.push(event.eventId);
-    if (ids.length === count) break;
-  }
+  for await (const event of subscription) { ids.push(event.eventId); if (ids.length === count) break; }
   return ids;
 }
 
@@ -52,7 +45,7 @@ test("a client lists event types, and gets an event's occurrences by push and by
   await assert.rejects(take(ended, 1), error => ProtocolError.isInstance(error));
 });
 
-test("an early break leaves a cursor that resumes the subscription without skipping an event", { timeout: 15_000 }, async t => {
+test("an early break leaves a cursor that resumes the subscription without skipping an event, and cancel drops buffered events", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
   const { subscribe } = client();
   const pushed = await subscribe("room.said", { room: "a" }, { delivery: "push" });
@@ -73,20 +66,12 @@ test("an early break leaves a cursor that resumes the subscription without skipp
   const resumedPoll = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: batch.cursor });
   await say("q3");
   assert.deepEqual(await take(resumedPoll, 1), ["q3"]);
-});
 
-test("cancelling a subscription ends it, though its next occurrence has already arrived", { timeout: 10_000 }, async t => {
-  const { client, say } = await rooms(t);
-  const { subscribe } = client();
-  const start = await subscribe("room.said", { room: "a" }, { delivery: "poll" });
-  await say("one");
-  await say("two");
-  start.cancel();
-  // Resuming from before both puts them in one poll's batch, so the second has arrived when the first is read.
-  const subscription = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: start.cursor });
-  const occurrences = subscription[Symbol.asyncIterator]();
-  assert.equal((await occurrences.next()).value.eventId, "one");
-  subscription.cancel();
+  // Cancelling mid-batch drops the already-buffered second event.
+  const cancelled = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: polled.cursor });
+  const occurrences = cancelled[Symbol.asyncIterator]();
+  assert.equal((await occurrences.next()).value.eventId, "q1");
+  cancelled.cancel();
   assert.equal((await occurrences.next()).done, true);
 });
 
@@ -99,7 +84,7 @@ const checkScope = callerApp.fn.read((): void => { afterEnd = ended.promise.then
 /** Check caller hangup. */
 const checkHangup = callerApp.fn.read(async (): Promise<void> => { insideAbort = dep.events.list(); await reached.promise; await insideAbort; });
 
-test("listing event types honors timeout, caller signal, request scope, and caller cancellation", { timeout: 10_000 }, async t => {
+test("listing event types honors timeout, caller signal, request scope, and caller cancellation, and refusals reach the caller", { timeout: 10_000 }, async t => {
   const { client } = await rooms(t);
   const stalled = client(null, { fetch: (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init) });
   await assert.rejects(stalled.list({ timeout: 50 }), { name: "TimeoutError" });
@@ -123,9 +108,7 @@ test("listing event types honors timeout, caller signal, request scope, and call
   stop.abort();
   await assert.rejects(pending);
   await assert.rejects(insideAbort);
-});
 
-test("a server's refusal of an events request reaches the caller", { timeout: 10_000 }, async t => {
   const refusal = { code: 1001, message: "Connect your account to continue." };
   const endpoint = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
   const { events } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app;
@@ -133,15 +116,13 @@ test("a server's refusal of an events request reaches the caller", { timeout: 10
   await assert.rejects(events.subscribe("room.said", {}), refusal);
 });
 
-test("a subscription falls back to a poll that has no cursor", { timeout: 10_000 }, async t => {
+test("a subscription falls back to a cursorless poll and retries while a server is away", { timeout: 10_000 }, async t => {
   const results: Record<string, object> = { "events/list": { events: [{ name: "room.said", delivery: ["push", "poll"], inputSchema: { type: "object" }, payloadSchema: { type: "object" } }] }, "events/poll": { events: [], cursor: null, nextPollMs: 1000 } };
   const endpoint = await scripted(t, ({ method }) => results[method] ? { result: { resultType: "complete", ...results[method] } } : { error: { code: -32603, message: "no streams here" } });
-  const subscription = await bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app.events.subscribe("room.said", {});
-  assert.deepEqual([subscription.delivery, subscription.cursor], ["poll", null]);
-  subscription.cancel();
-});
+  const fallback = await bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app.events.subscribe("room.said", {});
+  assert.deepEqual([fallback.delivery, fallback.cursor], ["poll", null]);
+  fallback.cancel();
 
-test("a subscription waits for a server that is away, until it has said where the subscription starts", { timeout: 10_000 }, async t => {
   const { client, say } = await rooms(t);
   let asked = 0;
   const { subscribe } = client(null, { fetch: async (input, init) => {

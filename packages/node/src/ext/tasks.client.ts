@@ -1,17 +1,16 @@
 import { extractWWWAuthenticateParams, InsufficientScopeError, ProtocolError, ProtocolErrorCode, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
 import { isPassing, retryDelay, scopedSignal, sleep, type EndpointLink } from "../link.js";
-import { NOT_A_TASK, NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "../protocol.js";
-import type { CallOptions, DetailedTask, Protocol, Task, TaskStatus, ToolResult, Untyped } from "../protocol.js";
+import { NOT_A_TASK, NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError, type CallOptions, type DetailedTask, type Protocol, type Task, type TaskStatus, type ToolResult, type Untyped } from "../protocol.js";
 
 // SEP-3415's resource_exhausted, which Holon answers with when a limit on tasks is reached.
 const RESOURCE_EXHAUSTED = -32025;
-
 // Growing waits of one and a half to three minutes in all, which outlast a restart of Holon.
 const MOST_FAILURES = 10;
 
 interface Told { reason?: string; limit?: "tasks" | "result"; status?: number; challenge?: string }
-
 const told = (data: unknown): Told => (typeof data === "object" && data ? data : {});
+const limitError = (label: string, error: ProtocolError, limit?: Told["limit"]) =>
+  error.code === RESOURCE_EXHAUSTED && limit ? new TaskLimitError(`${label}: ${error.message}`, limit, { cause: error }) : error;
 
 /** The error that a plain call throws when the app's server refuses it over HTTP. */
 function refusedOverHttp(message: string, { status, challenge }: Told): Error {
@@ -27,32 +26,25 @@ function refusedOverHttp(message: string, { status, challenge }: Told): Error {
 export function refusedStart(label: string, error: unknown): unknown {
   if (!ProtocolError.isInstance(error)) return error;
   const { reason, limit } = told(error.data);
-  if (reason === NOT_A_TASK) return new NotATask(`${label}: ${error.message}`, { cause: error });
-  if (error.code === RESOURCE_EXHAUSTED && limit) return new TaskLimitError(`${label}: ${error.message}`, limit, { cause: error });
-  return error;
+  return reason === NOT_A_TASK ? new NotATask(`${label}: ${error.message}`, { cause: error }) : limitError(label, error, limit);
 }
 
 function failure(label: string, { code, message, data }: Extract<DetailedTask, { status: "failed" }>["error"]): Error {
   const cause = new ProtocolError(code, message, data);
-  const { reason, limit } = told(data);
-  if (reason === "refused") return refusedOverHttp(`${label}: ${message}`, told(data));
-  if (reason === "timed_out") return new TaskTimedOut(`${label}: ${message}`, { cause });
-  if (reason === "interrupted") return new TaskInterrupted(`${label}: ${message}`, { cause });
-  if (code === RESOURCE_EXHAUSTED && limit) return new TaskLimitError(`${label}: ${message}`, limit, { cause });
-  return cause;
+  const info = told(data);
+  if (info.reason === "refused") return refusedOverHttp(`${label}: ${message}`, info);
+  if (info.reason === "timed_out") return new TaskTimedOut(`${label}: ${message}`, { cause });
+  if (info.reason === "interrupted") return new TaskInterrupted(`${label}: ${message}`, { cause });
+  return limitError(label, cause, info.limit);
 }
 
 /** The handle of a task of `tool`. `finished` turns the tool's result into what a plain call of it resolves to, or throws. */
 export function taskHandle(link: EndpointLink, { get, cancel }: Pick<Protocol<Untyped>["tasks"], "get" | "cancel">, tool: string, id: string, finished: (result: ToolResult<unknown>) => unknown): Task<unknown> {
   const label = `${link.name}.${tool}`;
-  const asking = async <T>(ask: Promise<T>): Promise<T> => {
-    try {
-      return await ask;
-    } catch (error) {
-      if (ProtocolError.isInstance(error) && error.code === ProtocolErrorCode.InvalidParams) throw new TaskGone(`${label}: ${error.message}`, { cause: error });
-      throw error;
-    }
-  };
+  const asking = <T>(ask: Promise<T>): Promise<T> => ask.catch((error: unknown) => {
+    if (ProtocolError.isInstance(error) && error.code === ProtocolErrorCode.InvalidParams) throw new TaskGone(`${label}: ${error.message}`, { cause: error });
+    throw error;
+  });
   const now = (options?: CallOptions) => asking(get(id, options));
   const read = (task: DetailedTask): TaskStatus<unknown> => {
     switch (task.status) {
@@ -68,9 +60,7 @@ export function taskHandle(link: EndpointLink, { get, cancel }: Pick<Protocol<Un
     result: async ({ signal }: { signal?: AbortSignal } = {}) => {
       const stopSignal = scopedSignal(signal, link.endpoint(true).callSignal);
       for (let failures = 0; ; stopSignal?.throwIfAborted()) {
-        const asked = await now({ signal: stopSignal }).catch((error: unknown) => {
-          if (failures === MOST_FAILURES || !isPassing(error)) throw error;
-        });
+        const asked = await now({ signal: stopSignal }).catch((error: unknown) => { if (failures === MOST_FAILURES || !isPassing(error)) throw error; });
         failures = asked ? 0 : failures + 1;
         const state = asked && read(asked);
         if (state?.done) return state.value;
