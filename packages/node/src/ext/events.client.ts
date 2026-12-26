@@ -1,5 +1,5 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { expect, scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
+import { expect, isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
@@ -24,8 +24,10 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
   const subscribe = async (
     event: string,
     args: Record<string, unknown> = {},
-    { signal, onGap, maxAgeMs, cursor, delivery }: SubscribeOptions = {},
+    options: SubscribeOptions = {},
+    failures = 1,
   ): Promise<Subscription> => {
+    const { signal, onGap, maxAgeMs, cursor, delivery } = options;
     signal?.throwIfAborted();
     const resolved = link.endpoint(true);
     const { scopeSignal, callSignal } = resolved;
@@ -37,11 +39,17 @@ export function events(link: EndpointLink, contract: Contract | null): Protocol<
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
       await untilAborted(connection.ready, stopSignal);
+      let failed: unknown;
+      connection.client.onerror = error => { if (error.message.includes("is retried")) failed = error.cause; };
       sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
+      // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
+      if (failed && sub.cursor === null) throw failed;
     } catch (error) {
       await connection.close();
       throwIfScopeEnded(scopeSignal, signal);
-      throw error;
+      if (stopSignal?.aborted || !isPassing(error)) throw error;
+      await sleep(retryDelay(failures), stopSignal);
+      return subscribe(event, args, options, failures + 1);
     }
 
     let closed: Promise<void> | undefined;

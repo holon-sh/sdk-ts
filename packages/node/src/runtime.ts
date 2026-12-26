@@ -4,9 +4,9 @@ import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
-import { endpointLink, environment, expect, hostedLink, patient, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
 import { refusedStart, taskHandle } from "./ext/tasks.client.js";
-import { TAKEN, TASK, ToolCallError } from "./protocol.js";
+import { CHANGES, TAKEN, TASK, ToolCallError } from "./protocol.js";
 import { watching } from "./watch.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
@@ -180,7 +180,7 @@ function tools(link: Link, contract: Contract | null) {
     update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.update(taskId, inputResponses, patient(options))),
     cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options))),
   });
-  const watch = link.hosted ? undefined : watching(link);
+  const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
   for (const [toolName, { definition, expectOutput }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
     const label = `${name}.${toolName}`;
@@ -210,8 +210,7 @@ function tools(link: Link, contract: Contract | null) {
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {
-        watch: (input: Record<string, unknown>, onChange: (value: unknown) => void | Promise<void>, options?: { signal?: AbortSignal }) =>
-          watch(options => call({ name: toolName, arguments: input }, options), returned, onChange, options),
+        watch: (input?: Record<string, unknown>, options?: { signal?: AbortSignal }) => watch(options => run(input, options), options),
       }),
     });
   }
@@ -230,42 +229,9 @@ function resources(link: Link, contract: Contract | null): SessionClient<Named<C
       check(value);
       return value;
     };
-    const read = async (options?: CallOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
-    if (link.hosted) { resources[uri] = Object.freeze({ read }); continue; }
-    const watch = async (onChange: (value: unknown) => void | Promise<void>, { signal }: { signal?: AbortSignal } = {}) => {
-      const resolved = link.endpoint();
-      const { scopeSignal, callSignal } = resolved;
-      throwIfScopeEnded(scopeSignal, signal);
-      const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
-      for (let established = false; !stopSignal?.aborted; await sleep(1000, stopSignal)) {
-        const current = link.connect(resolved);
-        let failure: unknown;
-        try {
-          await untilAborted(current.ready, stopSignal);
-          const { client } = current;
-          if (!(await client.discover({ signal: stopSignal })).capabilities.resources?.subscribe) throw new Error(`${name} does not advertise resource subscriptions.`);
-          let reads = Promise.resolve();
-          const refresh = () => (reads = reads.then(async () => onChange(parse(await client.readResource({ uri }, patient({ signal: stopSignal, cacheMode: "bypass" })))))
-            .catch(error => { failure ??= error; return current.close(); }));
-          client.setNotificationHandler("notifications/resources/updated", ({ params }) => { if (params.uri === uri) void refresh(); });
-          const subscription = await client.listen({ resourceSubscriptions: [uri] }, { signal: stopSignal });
-          if (!subscription.honoredFilter.resourceSubscriptions?.includes(uri)) throw new Error(`${name} did not accept a subscription to ${uri}.`);
-          await refresh();
-          if (failure) throw failure;
-          established = true;
-          await subscription.closed;
-        } catch (error) {
-          failure ??= error;
-        } finally {
-          await current.close();
-        }
-        if (signal?.aborted) return;
-        throwIfScopeEnded(scopeSignal, signal);
-        callSignal?.throwIfAborted();
-        if (failure && !established) throw failure;
-      }
-    };
-    resources[uri] = Object.freeze({ read, watch });
+    const read = async (options?: CacheableRequestOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
+    const watch = link.hosted ? undefined : watching(link, uri);
+    resources[uri] = Object.freeze({ read, ...(watch && { watch: (options?: { signal?: AbortSignal }) => watch(options => read({ ...options, cacheMode: "bypass" }), options) }) });
   }
   return Object.freeze(resources);
 }

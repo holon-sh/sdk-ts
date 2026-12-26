@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
-import { environment, scripted, serve } from "./helpers.ts";
+import { environment, serve } from "./helpers.ts";
 
 const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {
   const { id, params } = JSON.parse(String(init?.body));
@@ -120,33 +120,21 @@ test("an endpoint binding reads a resource, and an environment-bound client watc
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
 
   const seen: unknown[] = [];
-  const arrivals: Array<() => void> = [];
-  const next = () => new Promise<void>(resolve => arrivals.push(resolve));
-  const controller = new AbortController();
   environment(t, { ORDERS_MCP_URL: endpoint });
   const peer = createApps(identity, { orders: contract });
-  const first = next();
-  const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
-  await first;
-  const second = next();
-  total = 2;
-  live.handler.notify.resourceUpdated(uri);
-  await second;
+  for await (const value of peer.orders.resources[uri].watch()) {
+    seen.push(value);
+    if (total === 2) break;
+    total = 2;
+    live.handler.notify.resourceUpdated(uri);
+  }
   assert.deepEqual(seen, [{ total: 1 }, { total: 2 }]);
-  controller.abort();
-  await watching;
 
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
-
-  const broken = await serve(t, () => {
-    const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
-    server.registerResource("summary", uri, { mimeType: "application/json" }, () => { throw new Error("boom"); });
-    return server;
-  });
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
-
-  const refusing = await scripted(t, ({ method }) => ({ error: method === "server/discover" ? { code: 1001, message: "Connect your account to continue." } : { code: -32601, message: "Method not found" } }));
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: refusing } }).orders.resources[uri].watch(() => {}), { code: 1001 });
+  // A server that gives no notices is read once a minute.
+  for await (const value of bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch()) {
+    assert.deepEqual(value, { total: 2 });
+    break;
+  }
 });
 
 test("a session binding passes a call and its signal to the session, and a read rejects contents outside the contract", async () => {

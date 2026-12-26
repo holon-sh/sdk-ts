@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -69,7 +69,9 @@ export async function serve(app: App): Promise<Server> {
     const closing = new Promise(resolve => server.close(resolve));
     stopping.abort();
     const cut = sleep(DRAIN_MS, undefined, { ref: false });
-    for (const res of calls) await Promise.race([new Promise(resolve => res.once("close", resolve)), cut]);
+    // A call queued behind another on its connection is not answered once the connection closes, and is not told.
+    const closed = (ending: ServerResponse | Socket) => new Promise(resolve => ending.once("close", resolve));
+    for (const res of calls) if (!res.req.socket.destroyed) await Promise.race([closed(res), closed(res.req.socket), cut]);
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
     await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
@@ -151,7 +153,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
       );
       res.setHeaders(response.headers);
       closeUnread(req, res);
-      res.writeHead(response.status);
+      res.writeHead(response.status === 499 ? 500 : response.status); // the MCP SDK answers 499 to a call that stopping cut, as if its caller had left
       if (!response.body) {
         res.end();
         return;
