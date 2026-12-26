@@ -24,6 +24,7 @@ import { getContext, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
+import { keepIdentity } from "./ext/platform.node.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
@@ -602,7 +603,9 @@ export class App implements McpHttpHandler {
         const run = tasks && ctx.mcpReq._meta?.[RUN];
         const answer = (signal: AbortSignal) => next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal }, asking.has(name) && { [confirming]: true }) });
         if (typeof run !== "string") return answer(ctx.mcpReq.signal);
-        const caller = holder.getStore()?.abandoned ?? new AbortController();
+        const request = holder.getStore();
+        const caller = request?.abandoned ?? new AbortController();
+        if (request?.signal) void keepIdentity(request, request.signal);
         runs.set(run, caller);
         return answer(AbortSignal.any([ctx.mcpReq.signal, caller.signal])).finally(() => runs.delete(run));
       });

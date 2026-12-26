@@ -189,7 +189,7 @@ export const restartExport = app.fn.write(
 
 `start` throws a `TaskLimitError` when too many tasks are running, and a `NotATask` when the function is not a task. Nothing ran then.
 
-Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task can call other apps as the person who started it for 5 minutes. One that runs for longer calls them with [`actAs(...)` or `asApp()`](#acting-on-behalf-of-a-user-or-the-app).
+Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task can call other apps as the person who started it until it ends or is cancelled.
 
 ## Watching a read
 
@@ -293,7 +293,7 @@ await said.emit({ data: { text: "hello" }, _meta: { room: "lobby" } });
 
 ## Acting on behalf of a user or the app
 
-Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (the forwarded caller context expires after 5 minutes, and a call after that throws a `ToolError` that says so). For background work outside a request, work that outlives the request, or long-running calls beyond that 5-minute window, say who the calls are for with `actAs(...)` or `asApp()`, which return the same clients:
+Environment-bound clients (`apps.<name>`) inherit the caller of the active MCP request automatically while the request is live (for up to 5 minutes, or in a task until it ends; a call after that throws a `ToolError` that says so). For background work outside a request, or work that outlives the request, say who the calls are for with `actAs(...)` or `asApp()`, which return the same clients:
 
 ```ts
 await apps.actAs(subject).agent.run({ prompt });

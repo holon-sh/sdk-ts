@@ -1,13 +1,16 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import { setTimeout as pause } from "node:timers/promises";
 import { ProtocolError } from "@modelcontextprotocol/client";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, ToolError, type Context } from "holon-sh/app";
 import { bindApps, createApps, NotATask, TaskEnded, TaskLimitError, type AppClient, type Untyped } from "holon-sh/runtime";
-import { environment, holon, scripted, start } from "./helpers.ts";
+import { connectClient, environment, holon, listen, scripted, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -294,6 +297,45 @@ test("why a task has no answer reaches the caller of a function that collects it
   // What the other app says of itself is still for the log.
   kept.set("task-x", { status: "failed", error: { code: -32001, message: "The password of the store is wrong." } });
   assert.match(JSON.stringify(await collect("task-x")), /getReport failed/);
+});
+
+/** Calls another app until that fails. */
+const callUntilRefused = shop.fn.read(async (): Promise<{ never: string }> => {
+  for (;;) {
+    await pause(200);
+    await required.reports.count();
+  }
+}, { task: true });
+
+test("a task goes on as its caller while Holon renews their identity, and a plain call does not", { timeout: 20_000 }, async t => {
+  const signedIn = (seconds: number) => `e30.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds, principal: { iss: "https://issuer.example", sub: "ana" } })).toString("base64url")}.signature`;
+  const renewed = signedIn(60);
+  const asked: string[] = [];
+  let seen: string | undefined;
+  const platform = await listen(t, createServer(async (req, res) => {
+    const body = await text(req);
+    const answer = (status: number, json: object) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
+    if (req.url !== "/auth/token") {
+      seen = String(req.headers["x-holon-context"]);
+      return void answer(200, { jsonrpc: "2.0", id: JSON.parse(body).id, result: { resultType: "complete", content: [], structuredContent: { count: 1 } } });
+    }
+    const { subject_token, ...form } = Object.fromEntries(new URLSearchParams(body));
+    asked.push(subject_token!);
+    if (JSON.stringify(form) !== JSON.stringify({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token_type: "urn:ietf:params:oauth:token-type:jwt" })) return void answer(400, { error: "invalid_request" });
+    // The second time, the task has been cancelled.
+    if (subject_token === renewed) return void answer(400, { error: "invalid_request" });
+    answer(200, { access_token: renewed, issued_token_type: "urn:ietf:params:oauth:token-type:jwt", token_type: "N_A", expires_in: 2 });
+  }));
+  environment(t, { REPORTS_MCP_URL: platform, HOLON_APPS_URL: new URL(platform).origin });
+  const endpoint = `${await start(t, { default: shop }, { HOLON_PLATFORM: "1" })}/mcp`;
+  for (const [_meta, last] of [[undefined, undefined], [{ "sh.holon/run": "run-1" }, renewed]] as const) {
+    const first = signedIn(3);
+    const client = await connectClient(t, endpoint, { headers: { "x-holon-context": first } });
+    const { content } = await client.callTool({ name: "callUntilRefused", arguments: {}, _meta });
+    assert.match(JSON.stringify(content), /The caller's identity has expired/);
+    assert.equal(seen, last ?? first);
+    assert.deepEqual(asked.slice(0, 2), last ? [first, renewed] : []);
+  }
 });
 
 test("a wait for a task outlasts a server that is away for a while, and a start tells its limit", { timeout: 20_000 }, async t => {
