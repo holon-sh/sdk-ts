@@ -40,7 +40,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     try {
       await untilAborted(connection.ready, stopSignal);
       let failed: unknown;
-      connection.client.onerror = error => { failed ??= error.cause; };
+      connection.client.onerror = error => { if (error.message.includes("is retried")) failed = error.cause; };
       sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, maxAgeMs, onGap: () => onGap?.() }), stopSignal);
       // The MCP SDK gives a subscription also when its first request failed. That one has no place to start from yet, and would miss what happens until it does.
       if (failed && sub.cursor === null) throw failed;

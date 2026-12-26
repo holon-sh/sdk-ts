@@ -102,6 +102,14 @@ test("a server's refusal of an events request reaches the caller", { timeout: 10
   await assert.rejects(events.subscribe("room.said", {}), refusal);
 });
 
+test("a subscription falls back to a poll that has no cursor", { timeout: 10_000 }, async t => {
+  const results: Record<string, object> = { "events/list": { events: [{ name: "room.said", delivery: ["push", "poll"], inputSchema: { type: "object" }, payloadSchema: { type: "object" } }] }, "events/poll": { events: [], cursor: null, nextPollMs: 1000 } };
+  const endpoint = await scripted(t, ({ method }) => results[method] ? { result: { resultType: "complete", ...results[method] } } : { error: { code: -32603, message: "no streams here" } });
+  const subscription = await bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app.events.subscribe("room.said", {});
+  assert.deepEqual([subscription.delivery, subscription.cursor], ["poll", null]);
+  subscription.cancel();
+});
+
 test("a subscription waits for a server that is away, until it has said where the subscription starts", { timeout: 10_000 }, async t => {
   const { client, say } = await rooms(t);
   let asked = 0;
