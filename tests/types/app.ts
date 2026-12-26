@@ -1,4 +1,4 @@
-import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent, type TaskState } from "holon-sh/app";
+import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent, task, type TaskState } from "holon-sh/app";
 import type { File } from "holon-sh/ext/files";
 import { testApp } from "holon-sh/testing";
 
@@ -41,18 +41,21 @@ app.fn.write(since, { now: () => null });
 // @ts-expect-error
 app.fn(remove, { confirm: () => {} });
 // @ts-expect-error
-app.fn.read(begin, { task: { get } });
+task(begin, { get });
 // @ts-expect-error
-app.fn.write(begin, { task: { get: () => ({ status: "done" }) } });
+task(app.fn.write(count), { get });
 // @ts-expect-error
-app.fn.write(begin, { task: { cancel: () => {} } });
+task(app.fn.write(begin), { get: () => ({ status: "done" }) });
+// @ts-expect-error
+task(app.fn.write(begin), { cancel: () => {} });
 // @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
 const greeting = app.fn.read(greet);
 export const placing = app.fn.read(since, { now: async ({ store }, { principal }) => (principal ? store : null) });
-export const exporting = app.fn.write(begin, { task: { get }, destructive: false, content: ({ placedAt }) => placedAt.slice(0, 10) });
-export const asking = app.fn.write(begin, { task: { get: (): TaskState<void> => ({ status: "cancelled" }), cancel: async (id, { principal }) => void [id.trim(), principal] }, confirm: ({ id }) => `Export ${id}?` });
+export const exporting = task(app.fn.write(begin, { destructive: false }), { get, content: ({ placedAt }) => placedAt.slice(0, 10) });
+export const asking = task(app.fn.read(begin), { get: (): TaskState<void> => ({ status: "cancelled" }), cancel: async (id, { principal }) => void [id.trim(), principal] });
+export const confirming = task(app.fn.write(begin, { confirm: ({ id }) => `Export ${id}?` }), { get });
 app.changed();
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
 const removing = app.fn(remove, { confirm: ({ id }, { principal }) => (principal ? ask(`Remove ${id} of ${principal.subject}?`, { typed: id }) : null) });

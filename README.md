@@ -95,31 +95,31 @@ await apps.chat.resources["chat://messages"].read();
 
 ## Tasks
 
-A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and say with `task` how to look it up:
+A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and put `task` around it to say how to look it up:
 
 ```ts
 // reports/server.ts
-import { App, type Context, type TaskState } from "holon-sh/app";
+import { App, task, type Context, type TaskState } from "holon-sh/app";
 import { addExport, findExport, stopExport } from "./exports.ts"; // reports' own table of exports, and the worker that does them
 
 const app = new App();
 export default app;
 
 /** Export a store's orders to a file. */
-export const exportOrders = app.fn.write(
-  async ({ store }: { store: string }, { principal }: Context): Promise<string> =>
-    addExport(store, principal?.subject), // adds a row for the worker, and returns its random id
+export const exportOrders = task(
+  app.fn.write(
+    async ({ store }: { store: string }, { principal }: Context): Promise<string> =>
+      addExport(store, principal?.subject), // adds a row for the worker, and returns its random id
+    { destructive: false },
+  ),
   {
-    destructive: false,
-    task: {
-      get: async (id, { principal }): Promise<TaskState<{ url: string }> | null> => {
-        const row = await findExport(id, principal?.subject);
-        if (!row) return null; // this caller has no such export
-        if (row.error) return { status: "failed", message: row.error };
-        return row.url ? { status: "completed", value: { url: row.url } } : { status: "working", message: `${row.done} orders` };
-      },
-      cancel: (id, { principal }) => stopExport(id, principal?.subject), // optional
+    get: async (id, { principal }): Promise<TaskState<{ url: string }> | null> => {
+      const row = await findExport(id, principal?.subject);
+      if (!row) return null; // this caller has no such export
+      if (row.error) return { status: "failed", message: row.error };
+      return row.url ? { status: "completed", value: { url: row.url } } : { status: "working", message: `${row.done} orders` };
     },
+    cancel: (id, { principal }) => stopExport(id, principal?.subject), // optional
   },
 );
 ```
@@ -169,7 +169,7 @@ A call, `result` and `status` throw a `ToolCallError` for a task that failed, as
 
 ## Watching a read
 
-Every function declared with `app.fn.read` can be watched, with nothing added to it. This one is in `reports` too:
+Every function declared with `app.fn.read` can be watched, with nothing added to it, unless it starts a task. This one is in `reports` too:
 
 ```ts
 // reports/server.ts, continued

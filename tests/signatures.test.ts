@@ -21,7 +21,7 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern } from "holon-sh/app";
+import { App, type Context, type Cursor, type ExclusiveMaximum, type ExclusiveMinimum, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type Minimum, type MinItems, type MinLength, type Pattern, task } from "holon-sh/app";
 import type { Caller, Principal } from "holon-sh/context"; import type { Accept, File as Attachment, MaxSize } from "holon-sh/ext/files";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
@@ -282,7 +282,7 @@ const undocumented = app.fn.read((): void => {});
 /** Have a name that no tool can have. */
 const $price = app.fn.read((): void => {});
 /** Return whatever its task holds. */
-const loose = app.fn.write((): number => 1, { task: { get: () => ({ status: "completed", value: limits }) } });
+const loose = task(app.fn.write((): string => "1"), { get: () => ({ status: "completed", value: limits }) });
 ${reserved.map(name => `/** Have a name that a client gives another meaning. */\nconst ${name} = app.fn.read((): void => {});`).join("\n")}
 ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn.read(${declared});`).join("\n")}
 `,
@@ -300,7 +300,6 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `19: third: app.fn.read ${notOne}`,
       "21: undocumented: needs a doc comment",
       "23: $price: is not a name a function can have",
-      "25: loose result: a function with task returns the id of the task that it starts, which is text",
       "25: loose result: write an explicit return type on get",
       ...reserved.map((name, index) => `${27 + 2 * index}: ${name}: is not a name a function can have`),
       ...refusals.flatMap(([, ...why], index) => why.map(line => `${27 + 2 * (reserved.length + index)}: r${index} ${line}`)),
@@ -377,7 +376,9 @@ test("a function that its app cannot run is refused at its line", async t => {
     ...["{ id?: string }", "{ id: boolean }", '{ id: true | "a" }', "{ id: string | null }", "string", "{ id: string } | { name: string }"].map((row): [string, RegExp] =>
       [`it = app.fn.read((_: { since?: Cursor }): { rows: (${row})[] } => ({ rows: [] }), { now: () => null })`, /it has now, so each row of rows has an id, which is a string or a whole number/]),
     ["it = app.fn.write((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it: app\.fn\.write has no option now, because only a read can be an event source/],
-    ['it = app.fn.read((): string => "1", { task: { get: (): null => null } })', /it: app\.fn\.read has no option task, because a function that starts a task changes something/],
+    ['it = task(app.fn.read((_: { since?: Cursor }): string => "", { now: () => null }), { get: (): TaskState<{ rows: { id: string }[] }> => ({ status: "working" }) })', /it has now, so it returns rows at once and not the id of a task/],
+    ["it = task((() => {}) as never, { get: (): null => null })", /task takes a function that app\.fn has declared/],
+    [`it = app.fn.read((): string => ""), later = task(it, { get: (): null => null })`, /task goes around the call that declares its function/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
@@ -390,7 +391,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", han
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, Cursor } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import { task, type Context, type Cursor, type TaskState } from "holon-sh/app"; import type { File, MaxSize } from "holon-sh/ext/files";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};

@@ -144,41 +144,59 @@ export type TaskState<T> =
   | { status: "failed"; message: string }
   | { status: "cancelled" };
 
+type Content<T> = (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
+
 interface Tasks<T> {
   get: (id: string, ctx: Context) => Awaitable<TaskState<T> | null>;
   cancel?: (id: string, ctx: Context) => Awaitable<void>;
+  content?: Content<T>;
 }
 
-interface Options<T> {
+interface Options<F extends AppFunction> {
   title?: string;
   page?: boolean | { visibility: ("model" | "app")[] };
-  content?: (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
+  content?: Content<FunctionOutput<F>>;
 }
 
 type Positioned<In, Whole = Exclude<In, undefined>> = "since" extends keyof Whole ? (input: Omit<Whole, "since">, ctx: Context) => Awaitable<string | number | null> : never;
 
-interface ReadOptions<F extends AppFunction> extends Options<FunctionOutput<F>> {
+interface ReadOptions<F extends AppFunction> extends Options<F> {
   now?: Positioned<FunctionInput<F>>;
 }
 
-interface WriteOptions<T, D extends boolean = boolean> extends Options<T> {
+interface WriteOptions<F extends AppFunction, D extends boolean = boolean> extends Options<F> {
   destructive?: D;
   idempotent?: boolean;
-  task?: Tasks<T>;
 }
 
 type Writes<D extends boolean> = [D] extends [false] ? "write" : "destructive";
 
-type Declared<F, E extends Effect, T = FunctionOutput<F>> = HolonFn<FunctionInput<F>, T, E, F>;
+type Declared<F, E extends Effect> = HolonFn<FunctionInput<F>, FunctionOutput<F>, E, F>;
 
 interface Write {
-  <F extends AppFunction, D extends boolean = true, T = FunctionOutput<F>>(run: F, options: WriteOptions<T, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>, T>;
-  <F extends AppFunction, D extends boolean = true, T = FunctionOutput<F>>(run: F, options?: WriteOptions<T, D>): F & Declared<F, Writes<D>, T>;
+  <F extends AppFunction, D extends boolean = true>(run: F, options: WriteOptions<F, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
+  <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<F, D>): F & Declared<F, Writes<D>>;
 }
 
 interface Fn extends Write {
   read<F extends AppFunction>(run: F, options?: ReadOptions<F>): F & Declared<F, "read">;
   write: Write;
+}
+
+const starting = new WeakMap<object, (tasks: Tasks<unknown>) => void>();
+
+/**
+ * Says that a function declared with `app.fn` starts work and returns an id for it that nobody can guess. The app does that
+ * work and keeps its state itself: `get` returns the state, or `null` when this caller has no such task, and `cancel` stops
+ * the work. What callers get of the function is the `value` of the completed task, sent as any other return value.
+ */
+export function task<In, E extends Effect, F, T>(declared: F & HolonFn<In, string, E, F>, tasks: Tasks<T>): F & HolonFn<In, T, E, F>;
+export function task<In, E extends Effect, F, T>(declared: HolonFn<In, string, E, F>, tasks: Tasks<T>): HolonFn<In, T, E, F>;
+export function task(declared: object, tasks: Tasks<unknown>): object {
+  const start = starting.get(declared);
+  if (!start) throw new TypeError("task takes a function that app.fn has declared; write task(app.fn.write(...), { get })");
+  start(tasks);
+  return declared;
 }
 
 /** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
@@ -213,7 +231,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 
 type Run = (...args: unknown[]) => unknown;
 
-interface Declaration extends WriteOptions<unknown> {
+interface Declaration extends WriteOptions<() => unknown> {
   confirm?: (...args: unknown[]) => Asked;
   now?: (...args: unknown[]) => unknown;
 }
@@ -452,9 +470,8 @@ const contextOf = (raw: ServerContext): Context => ({ ...getContext(raw.http ?? 
 
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
-function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm, events: EventsExtension, tasks: Map<string, TaskSource>): (server: McpServer) => void {
-  const { title, content, destructive, idempotent, confirm, now, task, page: shown, ...unknown } = options;
-  if (task && effect === "read") throw new TypeError(`${name}: app.fn.read has no option task, because a function that starts a task changes something`);
+function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm, events: EventsExtension, tasks: Map<string, TaskSource>): { register: (server: McpServer) => void; start: (tasks: Tasks<unknown>) => void } {
+  const { title, content, destructive, idempotent, confirm, now, page: shown, ...unknown } = options;
   if (now && effect !== "read") throw new TypeError(`${name}: app.fn.write has no option now, because only a read can be an event source`);
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
   const { description, inputSchema, outputSchema, maxInlineBytes, value, file } = signature;
@@ -498,11 +515,11 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       ...(effect !== "read" && { destructiveHint: effect === "destructive" }),
       ...(idempotent !== undefined && { idempotentHint: idempotent }),
     },
-    _meta: {
-      ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(task && { task: true }), ...(source && { now: true }) },
-    },
   };
+  const meta = () => ({
+    ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
+    "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(tasks.has(name) && { task: true }), ...(source && { now: true }) },
+  });
   const output = outputSchema && fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   const checked = async (returned: unknown) => {
     const wired = await output!["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema!) ?? null));
@@ -536,7 +553,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       },
     });
   }
-  const render = async (returned: unknown): Promise<CallToolResult> => {
+  const render = async (returned: unknown, content?: Content<unknown>): Promise<CallToolResult> => {
     if (!output) return file ? embedded(returned as File) : { content: [] };
     const structuredContent = await checked(returned);
     const sent = value ? structuredContent.result : structuredContent;
@@ -544,7 +561,8 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     if (!isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
     return { structuredContent, content: told };
   };
-  if (task) {
+  const start = (task: Tasks<unknown>): void => {
+    if (now) throw new TypeError(`${name} has now, so it returns rows at once and not the id of a task`);
     const asking = async <T>(what: string, effect: Effect, ask: () => Awaitable<T>): Promise<T> => {
       try {
         return await runAs(`${name}'s ${what}`, effect, ask);
@@ -555,15 +573,15 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     tasks.set(name, {
       get: (id, raw) => asking("get", "read", async () => {
         const state = await task.get(id, contextOf(raw));
-        if (state?.status === "completed") return { status: state.status, result: await render(state.value) };
+        if (state?.status === "completed") return { status: state.status, result: await render(state.value, task.content) };
         if (state?.status === "failed") return { status: "completed", result: failure(state.message) };
         return state && { status: state.status, ...("message" in state && { statusMessage: state.message }) };
       }),
       cancel: (id, raw) => asking("cancel", effect, async () => task.cancel?.(id, contextOf(raw))),
     });
-  }
-  const answer = answering(task ? id => created(name, id) : render);
-  return server => void server.registerTool(name, { ...config, ...(output && { outputSchema: output }) }, answer(server));
+  };
+  const answer = answering(returned => (tasks.has(name) ? created(name, returned) : render(returned, content)));
+  return { start, register: server => void server.registerTool(name, { ...config, _meta: meta(), ...(output && { outputSchema: output }) }, answer(server)) };
 }
 
 function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: URL } {
@@ -593,10 +611,6 @@ export class App implements McpHttpHandler {
    *
    * `content` replaces the JSON text that a caller reads beside the result, `page` shows the app's page with it, and
    * `idempotent` says that repeating a call changes nothing more.
-   *
-   * `task` says that the function starts work and returns an id for it that nobody can guess. The app does that work and
-   * keeps its state itself: `get` returns the state, or `null` when this caller has no such task, and `cancel` stops the
-   * work. What callers get of the function is the `value` of the completed task, sent as any other return value.
    *
    * `now` makes a read an event source, whose new rows callers subscribe to under the function's name. The read takes
    * `since?: Cursor` and returns the rows after it, oldest first, in its one list, each with an `id` that rises in the order
@@ -703,7 +717,7 @@ export class App implements McpHttpHandler {
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       // The query of some database clients is no Promise and runs when it is awaited, which a tool call always does and an app that calls the function may not.
-      const register = tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, events, tasks);
+      const { register, start } = tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, events, tasks);
       if (signature.maxInlineBytes) {
         taking.set(name, signature.maxInlineBytes);
         const encoded = 4 * Math.ceil(Math.max(...taking.values()) / 3);
@@ -721,6 +735,7 @@ export class App implements McpHttpHandler {
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
+      starting.set(declared, start);
       return Object.defineProperties(declared, { name: { value: name }, "~holon.value": { value: signature.value } });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;

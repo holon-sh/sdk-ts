@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, ToolError, type Context, type TaskState } from "holon-sh/app";
+import { App, task as asTask, ToolError, type Context, type TaskState } from "holon-sh/app";
 import { bindApps, createApps, TaskCancelled, type AppClient, type Untyped } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { connectClient, environment, serve, start } from "./helpers.ts";
@@ -135,30 +135,27 @@ const reports = new App({ name: "com.example/reports", version: "1.0.0", descrip
 const jobs = new Map<string, TaskState<{ rows: number }>>();
 
 /** Write a report on a store. */
-const report = reports.fn.write(async ({ store }: { store: string }): Promise<string> => {
+const report = asTask(reports.fn.write(async ({ store }: { store: string }): Promise<string> => {
   if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
   jobs.set(store, store === "quick" ? { status: "completed", value: { rows: 1 } } : { status: "working" });
   return store;
-}, {
-  task: {
-    get: async (id, { principal }): Promise<TaskState<{ rows: number }> | null> => {
-      if (id === "locked") throw new ToolError(`${principal?.subject ?? "Nobody"} may not see it.`);
-      if (id === "broken") throw new Error("secret");
-      return jobs.get(id) ?? null;
-    },
-    cancel: id => void jobs.set(id, { status: "cancelled" }),
+}), {
+  get: async (id, { principal }): Promise<TaskState<{ rows: number }> | null> => {
+    if (id === "locked") throw new ToolError(`${principal?.subject ?? "Nobody"} may not see it.`);
+    if (id === "broken") throw new Error("secret");
+    return jobs.get(id) ?? null;
   },
+  cancel: id => void jobs.set(id, { status: "cancelled" }),
   content: ({ rows }) => `${rows} rows`,
 });
 
 /** Clear every report. */
-const clear = reports.fn.write((): string => (jobs.clear(), "cleared"), {
-  task: { get: (): TaskState<void> => ({ status: "completed", value: undefined }) },
-  confirm: () => "Clear every report?",
+const clear = asTask(reports.fn.write((): string => (jobs.clear(), "cleared"), { confirm: () => "Clear every report?" }), {
+  get: (): TaskState<void> => ({ status: "completed", value: undefined }),
 });
 
 /** Forget to say which task it is. */
-export const forget = reports.fn.write((): string => "", { task: { get: (): TaskState<string> => ({ status: "completed", value: "" }) } });
+export const forget = asTask(reports.fn.read((): string => ""), { get: (): TaskState<string> => ({ status: "completed", value: "" }) });
 
 const contract = {
   tools: [
@@ -202,7 +199,7 @@ test("a function with task starts work that its caller follows by its id, and a 
   assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema, _meta }) => [name, outputSchema?.required, _meta]), [
     ["report", ["rows"], { "sh.holon/fn": { effect: "destructive", output: "object", confirm: false, task: true } }],
     ["clear", undefined, { "sh.holon/fn": { effect: "destructive", output: "void", confirm: true, task: true } }],
-    ["forget", ["result"], { "sh.holon/fn": { effect: "destructive", output: "value", confirm: false, task: true } }],
+    ["forget", ["result"], { "sh.holon/fn": { effect: "read", output: "value", confirm: false, task: true } }],
   ]);
 });
 
