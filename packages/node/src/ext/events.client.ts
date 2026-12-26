@@ -7,7 +7,7 @@ import type { Contract } from "../runtime.js";
 export function events(link: EndpointLink, contract: Contract | null): Protocol<Untyped>["events"] {
   const { name } = link;
 
-  const list = (options?: CallOptions): Promise<EventType[]> => {
+  const list = async (options?: CallOptions): Promise<EventType[]> => {
     const timeout = options?.timeout === undefined ? undefined : AbortSignal.timeout(Math.max(0, options.timeout));
     const signal = scopedSignal(options?.signal, timeout);
     const ext = new EventsClientExtension();
