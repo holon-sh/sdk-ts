@@ -1,4 +1,5 @@
 import { App, ask, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
+import type { Binding } from "holon-sh/binding";
 import type { Context } from "holon-sh/context";
 import type { File } from "holon-sh/files";
 import { task, type TaskState } from "holon-sh/tasks";
@@ -56,6 +57,7 @@ export type Misspelled = string & Format<"emial">;
 const greeting = app.fn.read(greet);
 export const placing = app.fn.read(since, { now: async ({ store }, { principal }) => (principal ? store : null) });
 export const exporting = task(app.fn.write(begin, { destructive: false }), { get, content: ({ placedAt }) => placedAt.slice(0, 10) });
+export const binding = app.fn.write((): Binding => ({ env: { DATABASE_URL: "postgres://db" }, egress: [{ host: "db", ports: [5432] }] }));
 export const asking = task(app.fn.read(begin), { get: (): TaskState<void> => ({ status: "cancelled" }), cancel: async (id, { principal }) => void [id.trim(), principal] });
 export const confirming = task(app.fn.write(begin, { confirm: ({ id }) => `Export ${id}?` }), { get });
 app.changed();
