@@ -337,9 +337,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return [{ type: "object", ...whole, ...(defs.size && { $defs: Object.fromEntries([...defs.values()].map(({ name, schema }) => [name, schema])) }) }, files, value];
   }
 
+  const memberTypeOf = (type: Api.Type, member: string) => checker.getTypeOfPropertyOfType(type, member);
   const brandOf = (type: Api.Type, member: string): Api.Type | undefined => {
-    const brand = checker.getTypeOfPropertyOfType(type, "~holon.fn");
-    return brand && checker.getTypeOfPropertyOfType(brand, member);
+    const brand = memberTypeOf(type, "~holon.fn");
+    return brand && memberTypeOf(brand, member);
   };
   const effectOf = (type: Api.Type): Effect | undefined => {
     const effect = brandOf(type, "effect");
@@ -358,7 +359,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
   function signatureOf(name: string, effect: Effect, call: Ast.CallExpression): Signature | undefined {
     const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
-    const run = brandOf(checker.getTypeAtLocation(call), "run");
+    const made = checker.getTypeAtLocation(call);
+    const run = brandOf(made, "run");
     const [callable, ...others] = run && !run.isUnionType() ? checker.getSignaturesOfType(run, SignatureKind.Call) : [];
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
     if (!callable || others.length) return void refuse(name, `${declarator} takes one function of (input: { ... }, ctx: Context), with both types written`);
@@ -397,13 +399,17 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
     }
 
+    const task = call.arguments[1] && memberTypeOf(checker.getTypeAtLocation(call.arguments[1]), "task");
+    const get = task && memberTypeOf(task, "get");
+    const answer = get ? checker.getSignaturesOfType(get, SignatureKind.Call)[0]?.declaration?.resolve(project) : declared;
     const returned = checker.getReturnTypeOfSignature(callable);
-    const result = checker.getAwaitedType(returned) ?? returned;
+    if (get && !partsOf(checker.getAwaitedType(returned) ?? returned).every(isText)) refuse(`${name} result`, "a function with task returns the id of the task that it starts, which is text");
+    const result = brandOf(made, "output")!;
     const given = present(result);
     if (result === file) {
       signature.file = true;
-    } else if (!given.every(isText) && (!ast.isFunctionLike(declared) || !declared.type)) {
-      refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
+    } else if (!given.every(isText) && (!ast.isFunctionLike(answer) || !answer.type)) {
+      refuse(`${name} result`, `write an explicit return type${get ? " on get" : ""} so undeclared fields are never exposed`);
     } else if (given.length) {
       const [outputSchema, , value] = objectOf(result, `${name} result`, true);
       Object.assign(signature, { outputSchema, ...(value && { value }) });

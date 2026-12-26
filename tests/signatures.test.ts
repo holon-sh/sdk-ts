@@ -281,6 +281,8 @@ const third = app.fn.read((input: { a: string }, ctx: Context, more: string): vo
 const undocumented = app.fn.read((): void => {});
 /** Have a name that no tool can have. */
 const $price = app.fn.read((): void => {});
+/** Return whatever its task holds. */
+const loose = app.fn.write((): number => 1, { task: { get: () => ({ status: "completed", value: limits }) } });
 ${reserved.map(name => `/** Have a name that a client gives another meaning. */\nconst ${name} = app.fn.read((): void => {});`).join("\n")}
 ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn.read(${declared});`).join("\n")}
 `,
@@ -298,8 +300,10 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `19: third: app.fn.read ${notOne}`,
       "21: undocumented: needs a doc comment",
       "23: $price: is not a name a function can have",
-      ...reserved.map((name, index) => `${25 + 2 * index}: ${name}: is not a name a function can have`),
-      ...refusals.flatMap(([, ...why], index) => why.map(line => `${25 + 2 * (reserved.length + index)}: r${index} ${line}`)),
+      "25: loose result: a function with task returns the id of the task that it starts, which is text",
+      "25: loose result: write an explicit return type on get",
+      ...reserved.map((name, index) => `${27 + 2 * index}: ${name}: is not a name a function can have`),
+      ...refusals.flatMap(([, ...why], index) => why.map(line => `${27 + 2 * (reserved.length + index)}: r${index} ${line}`)),
     ].map(line => `${join(root, "server.ts")}:${line}`)],
   ] as const) {
     assert.throws(() => derive(join(root, file)), ({ message }: Error) => {
@@ -373,7 +377,7 @@ test("a function that its app cannot run is refused at its line", async t => {
     ...["{ id?: string }", "{ id: boolean }", '{ id: true | "a" }', "{ id: string | null }", "string", "{ id: string } | { name: string }"].map((row): [string, RegExp] =>
       [`it = app.fn.read((_: { since?: Cursor }): { rows: (${row})[] } => ({ rows: [] }), { now: () => null })`, /it has now, so each row of rows has an id, which is a string or a whole number/]),
     ["it = app.fn.write((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null })", /it: app\.fn\.write has no option now, because only a read can be an event source/],
-    ["it = app.fn.read((_: { since?: Cursor }): { rows: { id: string }[] } => ({ rows: [] }), { now: () => null, task: true })", /it has now and task/],
+    ['it = app.fn.read((): string => "1", { task: { get: (): null => null } })', /it: app\.fn\.read has no option task, because a function that starts a task changes something/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares a function that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],

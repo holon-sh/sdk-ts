@@ -3,8 +3,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { HolonFn, Sent } from "./app.js";
 import { downloads } from "./ext/files.js";
+import { taskHandle } from "./ext/tasks.client.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
-import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type Untyped } from "./runtime.js";
+import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type ToolResult, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
 /** Whose calls a test makes. */
@@ -30,10 +31,10 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
   : [input?: Input<In>, options?: TestCallOptions];
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
-export interface TestApp extends Pick<AppClient<Untyped>, "tools">, AsyncDisposable {
+export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, AsyncDisposable {
   /** The app's MCP endpoint, for any MCP client. An app that requires this one as `reports` calls it there once the test sets `process.env.REPORTS_MCP_URL`. */
   readonly url: string;
-  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it refused. */
+  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it refused. For one that starts a task it waits for the task. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Stops serving the app. */
   close(): Promise<void>;
@@ -63,7 +64,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
 
   const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
-    const result = await client.tools.call({ name, arguments: input }, {
+    const started = await client.tasks.start({ name, arguments: input }, {
       ...options,
       ...(confirm !== undefined && {
         elicit: ({ message }) => {
@@ -72,6 +73,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
         },
       }),
     });
+    const result = started.resultType === "task" ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, result => result).result(options) as ToolResult<unknown> : started;
     const unexpected = asked !== confirm && `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`;
     if (result.resultType === "input_required" || result.isError) {
       const failed = new ToolCallError("app", name, result);
@@ -88,6 +90,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     url,
     call: call as TestApp["call"],
     tools: client.tools,
+    tasks: client.tasks,
     close,
     [Symbol.asyncDispose]: close,
   };

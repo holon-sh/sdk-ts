@@ -16,17 +16,17 @@ export interface Connection {
 
 interface Shared {
   readonly name: string;
-  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. With `tasks`, it runs at the endpoint that keeps them. */
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension): Promise<T>;
+  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. */
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, extension?: ClientExtension): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, tasks?: ClientExtension): Promise<T>;
-  /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
-  endpoint(kept?: boolean): Endpoint;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, extension?: ClientExtension): Promise<T>;
+  /** The server's endpoint, or with `events` the one that serves its events. */
+  endpoint(events?: boolean): Endpoint;
   connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
@@ -39,12 +39,12 @@ type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: Abor
 
 const clientCapabilities: ClientCapabilities = { elicitation: { form: {}, url: {} } };
 
-/** Where an app's environment says the server `name` is. On Holon, which keeps its tasks and serves its events, `kept` asks for Holon's own endpoint for that server. */
-export function environment(name: string, identity?: IdentityOverride, kept = false): Endpoint {
+/** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
+export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const direct = process.env[`${prefix}URL`];
   if (!direct) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
-  const holon = kept ? process.env.HOLON_APPS_URL : undefined;
+  const holon = events ? process.env.HOLON_APPS_URL : undefined;
   const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
   const token = holon ? undefined : process.env[`${prefix}TOKEN`];
   const scopeSignal = peerScopeSignal(identity);
@@ -101,13 +101,13 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
-  const connected: EndpointLink["connected"] = async (given, run, tasks) => {
+  const connected: EndpointLink["connected"] = async (given, run, extension) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(tasks !== undefined);
+    const resolved = endpoint();
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();
-    const active = connect(identity, resolved, tasks);
+    const active = connect(identity, resolved, extension);
     try {
       await untilAborted(active.ready, options.signal);
       return await run(active, options);
@@ -118,7 +118,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
   return {
     name,
     hosted: false,
-    session: (options, run, tasks) => connected(options, (connection, options) => run(connection.client, options, connection), tasks),
+    session: (options, run, extension) => connected(options, (connection, options) => run(connection.client, options, connection), extension),
     connected,
     endpoint,
     connect: (resolved, extension) => connect(identity, resolved, extension),

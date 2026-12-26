@@ -5,12 +5,12 @@ import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
-import { refusedStart, taskHandle } from "./ext/tasks.client.js";
-import { CHANGES, TAKEN, TASK, ToolCallError } from "./protocol.js";
+import { taskHandle } from "./ext/tasks.client.js";
+import { CHANGES, TAKEN, ToolCallError } from "./protocol.js";
 import { watching } from "./watch.js";
 import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
-export { NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "./protocol.js";
+export { TaskCancelled, ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, SubscribeOptions, Subscription, Task, TaskStatus, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
 /** Connection settings for an MCP endpoint. */
@@ -32,7 +32,7 @@ export interface Contract {
   readonly annotations?: Readonly<Record<string, ToolAnnotations>>;
   /** What the server's functions return, by tool name, for those that return no object. */
   readonly returns?: Readonly<Record<string, Returns>>;
-  /** The server's functions that are marked `task: true`. */
+  /** The server's functions that start a task. */
   readonly tasks?: Readonly<Record<string, true>>;
   /** The server's functions that only read. */
   readonly reads?: Readonly<Record<string, true>>;
@@ -64,7 +64,7 @@ export interface ToolSession {
 export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
   const clients = (override?: IdentityOverride) => {
     const apps: Record<string, object> = Object.create(null);
-    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, kept => environment(name, override, kept)), contract);
+    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, events => environment(name, override, events)), contract);
     if (own !== undefined) apps[own] = ownApp(own);
     return apps;
   };
@@ -183,7 +183,6 @@ function tools(link: Link, contract: Contract | null) {
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
   for (const [toolName, { definition, expectOutput }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
-    const label = `${name}.${toolName}`;
     const returned = (result: ToolResult<unknown>): unknown => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
@@ -193,20 +192,24 @@ function tools(link: Link, contract: Contract | null) {
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
-    const run = async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => returned(await call({ name: toolName, arguments: input }, options));
     const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(link, tasks, toolName, id, result => {
       if (!result.isError) expectOutput(result.structuredContent);
       return returned(result);
     }));
+    const start = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => invoke({ name: toolName, arguments: input }, options, Boolean(task));
+    const run = async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
+      const result = await start(input, options);
+      return result.resultType === "task" ? task && task(result.taskId).result(options) : returned(result);
+    };
     functions[toolName] = Object.assign(run, {
       prepare: toolCall(name, toolName),
       ...(task && {
         task,
-        start: async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => {
-          const started = await invoke({ name: toolName, arguments: input, _meta: { [TASK]: true } }, options, true).catch((error: unknown) => { throw refusedStart(label, error); });
+        start: async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
+          const started = await start(input, options);
           if (started.resultType === "task") return task(started.taskId);
           returned(started);
-          throw new Error(`${label} ran, but not as a task: its server answered with the result, because it does not know how to start one`);
+          throw new Error(`${name}.${toolName} ran, but not as a task: its server answered with the result`);
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {

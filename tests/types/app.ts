@@ -1,4 +1,4 @@
-import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent } from "holon-sh/app";
+import { App, ask, type Context, type Cursor, type Format, type Integer, type Json, type Maximum, type Minimum, type Sent, type TaskState } from "holon-sh/app";
 import type { File } from "holon-sh/ext/files";
 import { testApp } from "holon-sh/testing";
 
@@ -14,6 +14,8 @@ const mine = (_: { limit?: number & Integer & Maximum<50> } = {}, _ctx: Context)
 const remove = ({ id }: { id: string }, _ctx: Context): { ok: true; removed: string } => ({ ok: true, removed: id });
 const purge = (_ctx: Context): void => {};
 const since = (_: { store: string; since?: Cursor }): { orders: Order[] } => ({ orders: [] });
+const begin = async ({ id }: { id: string }): Promise<string> => id;
+const get = async (_: string, { principal }: Context): Promise<TaskState<Order> | null> => (principal ? { status: "completed", value: order } : null);
 const app = new App({ name: "com.example/orders", version: "0.1.0", description: "Customer orders" });
 
 declare const order: Order;
@@ -39,11 +41,18 @@ app.fn.write(since, { now: () => null });
 // @ts-expect-error
 app.fn(remove, { confirm: () => {} });
 // @ts-expect-error
+app.fn.read(begin, { task: { get } });
+// @ts-expect-error
+app.fn.write(begin, { task: { get: () => ({ status: "done" }) } });
+// @ts-expect-error
+app.fn.write(begin, { task: { cancel: () => {} } });
+// @ts-expect-error
 export type Misspelled = string & Format<"emial">;
 
 const greeting = app.fn.read(greet);
 export const placing = app.fn.read(since, { now: async ({ store }, { principal }) => (principal ? store : null) });
-export const exporting = app.fn.write(remove, { task: true, destructive: false });
+export const exporting = app.fn.write(begin, { task: { get }, destructive: false, content: ({ placedAt }) => placedAt.slice(0, 10) });
+export const asking = app.fn.write(begin, { task: { get: (): TaskState<void> => ({ status: "cancelled" }), cancel: async (id, { principal }) => void [id.trim(), principal] }, confirm: ({ id }) => `Export ${id}?` });
 app.changed();
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
 const removing = app.fn(remove, { confirm: ({ id }, { principal }) => (principal ? ask(`Remove ${id} of ${principal.subject}?`, { typed: id }) : null) });
