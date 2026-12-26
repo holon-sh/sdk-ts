@@ -46,7 +46,7 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
   if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
     refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with actAs(...) or asApp().", ToolError);
   }
-  return { "x-holon-context": request.token };
+  return { "txn-token": request.token };
 }
 
 const REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;

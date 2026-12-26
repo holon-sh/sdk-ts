@@ -145,7 +145,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     });
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
-      if (!name.startsWith("x-holon-") && name !== "authorization") for (const value of values) headers.append(name, value);
+      if (!name.startsWith("x-holon-") && name !== "txn-token" && name !== "authorization") for (const value of values) headers.append(name, value);
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
     try {
       const response = await within(() =>
@@ -249,7 +249,7 @@ function prefersMarkdown(accept = ""): boolean {
   return markdown > 0 && (markdown > html || (markdown === html && named !== undefined));
 }
 
-const contextForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
+const tokenForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
@@ -269,51 +269,38 @@ function callerOf(header: string): Caller | undefined {
 }
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
-  const contexts = req.headersDistinct["x-holon-context"] ?? [];
+  const tokens = req.headersDistinct["txn-token"] ?? [];
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
-  if (contexts.length > 1 || callers.length > 1) return undefined;
-  const token = contexts[0] ?? "";
-  const parsed = contexts.length ? contextOf(token) : { principal: null, expiresAt: undefined };
+  if (tokens.length > 1 || callers.length > 1) return undefined;
+  const [token = ""] = tokens;
+  const read = tokens.length ? readToken(token) : {};
   const caller = callers.length ? callerOf(callers[0]!) : undefined;
-  if (parsed === undefined || (callers.length && !caller)) return undefined;
-  const { principal, expiresAt } = parsed;
-  if (!principal && !caller) return { token, authenticated: false, expiresAt };
-  return {
-    token,
-    authenticated: principal !== null,
-    expiresAt,
-    authInfo: {
-      token: "",
-      clientId: principal ? (principal.client_id ?? "") : `${caller!.session}/${caller!.app}`,
-      scopes: (principal?.scope ?? "").split(" ").filter(Boolean),
-      extra: {
-        ...(caller && { caller }),
-        ...(principal && {
-          iss: principal.iss, sub: principal.sub,
-          ...(principal.claims && { claims: principal.claims }), ...(principal.act && { act: principal.act }),
-        }),
-      },
-    },
-  };
+  if (!read || (callers.length && !caller)) return undefined;
+  const { person, expiresAt } = read;
+  const client = person ?? (caller && { clientId: `${caller.session}/${caller.app}`, scopes: [], extra: {} });
+  const authInfo = client && { token: "", ...client, extra: { ...client.extra, ...(caller && { caller }) } };
+  return { token, authenticated: person !== undefined, authInfo, expiresAt };
 }
 
-function contextOf(token: string) {
-  const payload = contextForm.exec(token)?.[1];
-  let claims: unknown;
+// The mesh has verified the token. Its `sub` names a workload when nobody is signed in, so only `sub_id` tells who is.
+function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt?: number } | undefined {
+  const payload = tokenForm.exec(token)?.[1];
+  let body: unknown;
   try {
-    claims = payload && payload.length % 4 !== 1 && JSON.parse(utf8.decode(Buffer.from(payload, "base64url")));
+    body = payload && payload.length % 4 !== 1 && JSON.parse(utf8.decode(Buffer.from(payload, "base64url")));
   } catch {
     return undefined;
   }
-  if (!isObject(claims)) return undefined;
-  const expiresAt = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : undefined;
-  const principal = claims.principal ?? null;
-  if (principal === null) return { principal: null, expiresAt };
-  if (!isObject(principal) || !isString(principal.iss) || !principal.iss || !isString(principal.sub) || !principal.sub) return undefined;
-  const { iss, sub, client_id, scope, claims: userClaims, act } = principal;
-  if (client_id != null && !isString(client_id) || scope != null && !isString(scope)
-    || userClaims != null && !isObject(userClaims) || act != null && !isObject(act)) return undefined;
-  return { principal: { iss, sub, client_id, scope, claims: userClaims, act }, expiresAt };
+  if (!isObject(body)) return undefined;
+  const { exp, sub_id: id, client_id, scope, act, tctx } = body;
+  const expiresAt = typeof exp === "number" && Number.isFinite(exp) ? exp : undefined;
+  if (id == null) return { expiresAt };
+  const claims = isObject(tctx) ? tctx.claims : undefined;
+  if (!isObject(id) || !isString(id.iss) || !id.iss || !isString(id.sub) || !id.sub
+    || client_id != null && !isString(client_id) || scope != null && !isString(scope)
+    || claims != null && !isObject(claims) || act != null && !isObject(act)) return undefined;
+  const extra = { iss: id.iss, sub: id.sub, ...(claims && { claims }), ...(act && { act }) };
+  return { person: { clientId: client_id ?? "", scopes: (scope ?? "").split(" ").filter(Boolean), extra }, expiresAt };
 }
 
 /**

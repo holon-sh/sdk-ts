@@ -613,18 +613,18 @@ const site = new App({
   extensions: [{ id: "com.example/more", setup() {} }],
   setup(server, { page }) {
     server.registerResource("About", "about://page", {}, (_, { http = {} }) => ({ contents: [{ uri: "about://page", text: `${getContext(http).principal?.subject} is on ${page?.meta.ui.resourceUri}.` }] }));
-    server.registerPrompt("greet", {}, ({ http = {} }) => ({ messages: [{ role: "user", content: { type: "text", text: `Greet ${getContext(http).principal?.subject}.` } }] }));
+    server.registerPrompt("greet", {}, ({ http = {} }) => ({ messages: [{ role: "user", content: { type: "text", text: `Greet ${getContext(http).principal?.claims.name}.` } }] }));
   },
 });
 /** Open the page. */
 const open = site.fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
-  const { url, close } = await testApp(createMcpHandler(site.createServer), { principal: { subject: "ada" } });
+  const { url, close } = await testApp(createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
   t.after(close);
   const ada = await connectClient(t, url);
   assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
-  assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet ada." } }] });
+  assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet Ada." } }] });
   const served = async (app: App) => {
     const origin = await start(t, { default: app });
     const client = await connectClient(t, `${origin}/mcp`);
