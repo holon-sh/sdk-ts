@@ -20,6 +20,10 @@
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.js"
     },
+    "./binding": {
+      "types": "./dist/binding.d.ts",
+      "import": "./dist/binding.js"
+    },
     "./context": {
       "types": "./dist/context.d.ts",
       "import": "./dist/context.js"

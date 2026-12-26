@@ -20,10 +20,6 @@ export interface IdentityClaims {
 export interface Principal { issuer: string; subject: string; clientId: string; scopes: string[]; claims: IdentityClaims; actor?: Record<string, unknown> }
 /** The app that made a request, within its session. */
 export interface Caller { app: string; session: string; identifier: string }
-/** An outbound TCP destination a bound app may reach. */
-export interface EgressDestination { host: string; ports: number[] }
-/** Environment variables and outbound network access returned by a binding provider's bind tool. */
-export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
 /** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
 export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
 /** The caller and request context passed to an app function. */
