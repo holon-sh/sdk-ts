@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, type Contract, type EndpointBinding, type Subscription } from "holon-sh/runtime";
-import { serve } from "./helpers.ts";
+import { scripted, serve } from "./helpers.ts";
 
 async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
@@ -16,7 +16,7 @@ async function rooms(t: TestContext) {
   });
   const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
   const client = (contract: Contract | null = null, binding?: Partial<EndpointBinding>) =>
-    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.ext.events;
+    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.events;
   return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };
 }
 
@@ -92,4 +92,33 @@ test("listing event types from a server that never answers ends at the caller's 
   const { client } = await rooms(t);
   const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
   await assert.rejects(client(null, { fetch: stalled }).list({ timeout: 50 }), { name: "TimeoutError" });
+});
+
+test("a server's refusal of an events request reaches the caller", { timeout: 10_000 }, async t => {
+  const refusal = { code: 1001, message: "Connect your account to continue." };
+  const endpoint = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
+  const { events } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app;
+  await assert.rejects(events.list(), refusal);
+  await assert.rejects(events.subscribe("room.said", {}), refusal);
+});
+
+test("a subscription falls back to a poll that has no cursor", { timeout: 10_000 }, async t => {
+  const results: Record<string, object> = { "events/list": { events: [{ name: "room.said", delivery: ["push", "poll"], inputSchema: { type: "object" }, payloadSchema: { type: "object" } }] }, "events/poll": { events: [], cursor: null, nextPollMs: 1000 } };
+  const endpoint = await scripted(t, ({ method }) => results[method] ? { result: { resultType: "complete", ...results[method] } } : { error: { code: -32603, message: "no streams here" } });
+  const subscription = await bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app.events.subscribe("room.said", {});
+  assert.deepEqual([subscription.delivery, subscription.cursor], ["poll", null]);
+  subscription.cancel();
+});
+
+test("a subscription waits for a server that is away, until it has said where the subscription starts", { timeout: 10_000 }, async t => {
+  const { client, say } = await rooms(t);
+  let asked = 0;
+  const { subscribe } = client(null, { fetch: async (input, init) => {
+    if (++asked === 1) throw new TypeError("fetch failed");
+    return asked === 3 || asked === 4 ? Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, error: { code: -32603, message: "no database" } }) : fetch(input, init);
+  } });
+  const subscription = await subscribe("room.said", { room: "a" });
+  assert.ok(subscription.cursor);
+  await say("one");
+  assert.deepEqual(await take(subscription, 1), ["one"]);
 });
