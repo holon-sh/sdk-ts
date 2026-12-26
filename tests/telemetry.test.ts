@@ -1,36 +1,17 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { SpanKind, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { McpServer } from "@modelcontextprotocol/server";
 import { load } from "holon-sh/serve";
-import { connectClient, environment, listen, readBody, serve as serveMcp, spawnServe, start, temporary } from "./helpers.ts";
+import { connectClient, environment, listen, readBody, serve as serveMcp, spawnServe, start } from "./helpers.ts";
 
 const TRACE = "0af7651916cd43dd8448eb211c80319c";
 const INCOMING = `00-${TRACE}-b7ad6b7169203331-01`;
-
-// The entry of an app whose relay tool calls its peer dependency.
-function relayApp(t: TestContext) {
-  const entry = join(temporary(t), "app.mjs");
-  const imports = ["holon-sh/runtime", "holon-sh/app"].map(name => JSON.stringify(import.meta.resolve(name)));
-  writeFileSync(entry, `
-    import { createApps } from ${imports[0]};
-    import { App } from ${imports[1]};
-    const { peer } = createApps({ name: "relay-app", version: "1.0.0" }, { peer: null });
-    export default new App({
-      name: "relay-app", version: "1.0.0", description: "Relays",
-      setup: server => server.registerTool("relay", {}, async () => {
-        await peer.tools.call({ name: "echo", arguments: {} });
-        return { content: [] };
-      }),
-    });
-  `);
-  return entry;
-}
+const relayApp = join(import.meta.dirname, "fixtures/relay.ts");
 
 async function relay(t: TestContext, origin: string) {
   const client = await connectClient(t, `${origin}/mcp`, { headers: { traceparent: INCOMING } });
@@ -50,7 +31,7 @@ async function peer(t: TestContext) {
 
 test("without an OTLP endpoint, holon-serve still passes the caller's trace to dependencies", { timeout: 15000 }, async t => {
   const { endpoint, metas, headers } = await peer(t);
-  const { origin } = await spawnServe(t, relayApp(t), { PEER_MCP_URL: endpoint, OTEL_EXPORTER_OTLP_ENDPOINT: "" });
+  const { origin } = await spawnServe(t, relayApp, { PEER_MCP_URL: endpoint, OTEL_EXPORTER_OTLP_ENDPOINT: "" });
   await relay(t, origin);
   // No provider records spans, so the dependency continues the caller's own span.
   assert.deepEqual(metas, [INCOMING]);
@@ -64,7 +45,7 @@ test("with an OTLP endpoint, holon-serve exports its spans, named for the app an
     res.writeHead(200, { "content-type": "application/x-protobuf" }).end();
   }));
   const { endpoint } = await peer(t);
-  const { child, origin } = await spawnServe(t, relayApp(t), { PEER_MCP_URL: endpoint, OTEL_EXPORTER_OTLP_ENDPOINT: new URL(otlp).origin, OTEL_SERVICE_NAME: "relay-app", OTEL_RESOURCE_ATTRIBUTES: "holon.session=s1" });
+  const { child, origin } = await spawnServe(t, relayApp, { PEER_MCP_URL: endpoint, OTEL_EXPORTER_OTLP_ENDPOINT: new URL(otlp).origin, OTEL_SERVICE_NAME: "relay-app", OTEL_RESOURCE_ATTRIBUTES: "holon.session=s1" });
   await relay(t, origin);
   child.kill("SIGTERM");
   await once(child, "exit");
@@ -78,7 +59,7 @@ test("an app's own tracer provider is kept, and the dependency continues its cli
   trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }));
   const { endpoint, metas, headers } = await peer(t);
   environment(t, { PEER_MCP_URL: endpoint });
-  await relay(t, await start(t, await load(relayApp(t)), { OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9" }));
+  await relay(t, await start(t, await load(relayApp), { OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9" }));
   const client = exporter.getFinishedSpans().find(({ name, kind }) => name === "tools/call echo" && kind === SpanKind.CLIENT);
   const sent = `00-${TRACE}-${client?.spanContext().spanId}-01`;
   assert.deepEqual(metas, [sent]);
