@@ -1,8 +1,10 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
-import { App, type MaxItems } from "holon-sh/app";
+import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { App, type MaxItems, type MinItems } from "holon-sh/app";
 import { downloads, type Accept, type File, type MaxSize } from "holon-sh/ext/files";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -38,7 +40,6 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
 }
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
-const textOf = (result: CompleteResult<unknown>) => (result.content[0] as { text: string }).text;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
 const read = (file: File | undefined) => new Response(file?.stream()).text();
 
@@ -108,7 +109,7 @@ test("downloads gives the files a result embeds, by the base name in their URI",
 });
 
 const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
-type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
+type Photo = File & Accept<"image/*" | "application/pdf; version=1" | ".heic"> & MaxSize<16>;
 interface Page { scan: Photo }
 let ran = 0;
 
@@ -128,7 +129,15 @@ const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo
 const copy = album.fn.read(({ file }: { file: File & MaxSize<4000000>; more?: (File & MaxSize<1000000>)[] & MaxItems<2>; padding?: string }): File => file);
 
 interface Spot { x: number; within?: Spot }
-interface Report { text: string; at?: Spot; screenshot?: File & MaxSize<4>; cover?: (File & MaxSize<4>) | null; pages?: Page[] & MaxItems<1> }
+interface Report {
+  text: string;
+  at?: Spot;
+  box: { note: string; f?: File & MaxSize<4> };
+  choice: { file: File & MaxSize<4> } | { url: string };
+  cover: (File & MaxSize<4>) | null;
+  screenshot?: File & MaxSize<4>;
+  pages?: Page[] & MaxItems<1>;
+}
 interface Search { text: string; like?: File & MaxSize<4> }
 
 /** Report a problem. */
@@ -137,8 +146,12 @@ const report = album.fn.write((input: Report): void => {});
 /** Find a photo. */
 const find = album.fn.read((input: Search | { like: File & MaxSize<4> }): void => {});
 
+/** Batch upload photos. */
+const batch = album.fn.write((input: { files: (File & MaxSize<4>)[] & MinItems<1> & MaxItems<2> }): void => {});
+
 /** Export a page. */
-const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([new Uint8Array(bytes)]));
+const print = album.fn.read(({ bytes, name }: { bytes: number; name?: string }): File =>
+  name ? new globalThis.File([new Uint8Array(bytes)], name, { type: "text/plain" }) : new Blob([new Uint8Array(bytes)]));
 
 /** Say how many calls ran. */
 const count = album.fn.read((): { ran: number } => ({ ran }));
@@ -191,6 +204,13 @@ test("a returned file is embedded in the result, whatever its size", async t => 
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
   ]);
+  for (const [name, expected] of [["../etc/passwd", "passwd"], ["..\\..\\..", "file"]] as const) {
+    const escaped = await client.tools.call({ name: "print", arguments: { bytes: 2, name } });
+    assert.deepEqual(escaped.content, [
+      { type: "text", text: `${expected} (text/plain, 2 bytes)` },
+      { type: "resource", resource: { uri: `file:///${expected}`, mimeType: "text/plain", blob: btoa("\0\0") } },
+    ]);
+  }
   const { type, size, stream } = await client.call(print, { bytes: 9_000_000 });
   assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
 });
@@ -227,10 +247,12 @@ test("a call whose files are not what the function takes does nothing", async t 
   for (const [photos, why] of [
     [[photo, photo], 'two files have the id "a"'],
     [[{ ...photo, size: 17 }], '"a.jpg" is 17 bytes, over the limit of 16'],
-    [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf or image/*'],
+    [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf; version=1 or image/*'],
     [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline'],
     [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
     [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
+    [[{ ...photo, digest: { algorithm: "sha-256", value: sha256("other") } }], 'the digest of "a.jpg" does not match its data'],
+    [[{ ...photo, size: 0, data: undefined, digest: { algorithm: "sha-256", value: sha256("other") } }], 'the digest of "a.jpg" does not match its data'],
   ] as const) {
     const refused = await client.tools.call({ name: "add", arguments: { photos } });
     assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: `add did nothing: ${why}.` }]]);
@@ -242,19 +264,56 @@ test("a call whose files are not what the function takes does nothing", async t 
 test("a caller that does not declare the files extension is offered each function without the files it can do without", async t => {
   const client = await serving(t);
   const tools = await client.tools.list();
-  assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
-  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "file", "object"]);
-  const [, , report, find, ...rest] = tools;
-  assert.deepEqual(Object.keys(report!.inputSchema.properties!), ["text", "at", "screenshot", "cover", "pages"]);
+  assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "batch", "print", "count"]);
+  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "void", "file", "object"]);
+  const [addTool, , reportTool, findTool, , ...rest] = tools;
+  assert.deepEqual(Object.keys(reportTool!.inputSchema.properties!), ["text", "at", "box", "choice", "cover", "screenshot", "pages"]);
   const at = { $ref: "#/$defs/Spot" };
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
   const $defs = { Spot: { type: "object", properties: { x: { type: "number" }, within: at }, required: ["x"], additionalProperties: false } };
-  const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
-  assert.deepEqual((await undeclared.listTools()).tools, [
-    { ...report, inputSchema: { ...text, properties: { ...text.properties, at }, $defs } },
-    { ...find, inputSchema: { type: "object", anyOf: [text] } },
+  const expected = [
+    {
+      ...addTool,
+      inputSchema: {
+        type: "object",
+        properties: { photos: { type: "array", items: { type: "string" }, maxItems: 3 }, pages: { type: "array", maxItems: 0 }, note: { type: "null" } },
+        required: ["photos"],
+        additionalProperties: false,
+      },
+    },
+    {
+      ...reportTool,
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          at,
+          box: { type: "object", properties: { note: { type: "string" } }, required: ["note"], additionalProperties: false },
+          choice: { type: "object", properties: { url: { type: "string" } }, required: ["url"], additionalProperties: false },
+          cover: { type: "null" },
+          pages: { type: "array", maxItems: 0 },
+        },
+        required: ["text", "box", "choice", "cover"],
+        additionalProperties: false,
+        $defs,
+      },
+    },
+    { ...findTool, inputSchema: text },
     ...rest,
-  ]);
+  ];
+  const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
+  assert.deepEqual((await undeclared.listTools()).tools, expected);
+
+  const legacy = async (capabilities: ClientCapabilities, extra?: object) => {
+    const [near, far] = InMemoryTransport.createLinkedPair();
+    serveStdio(album.createServer, { transport: far });
+    const peer = new Client({ name: "legacy", version: "1.0.0" }, { capabilities, versionNegotiation: { mode: "legacy" } });
+    await peer.connect(near);
+    t.after(() => peer.close());
+    return JSON.parse(JSON.stringify((await peer.listTools(extra as never)).tools));
+  };
+  assert.deepEqual(await legacy({ extensions: { [EXTENSION]: {} } }), tools);
+  assert.deepEqual(await legacy({}, { _meta: { [CLIENT_CAPABILITIES_META_KEY]: { extensions: { [EXTENSION]: {} } } } }), expected);
 });
 
 test("a server that asks for consent at discovery gets a file's bytes only after consent", { timeout: 10000 }, async t => {
