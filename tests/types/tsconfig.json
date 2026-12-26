@@ -4,5 +4,5 @@
     "noEmit": true,
     "exactOptionalPropertyTypes": true
   },
-  "include": ["app.ts"]
+  "include": ["app.ts", "client.ts"]
 }

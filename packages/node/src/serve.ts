@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { context, propagation, trace, type TextMapGetter } from "@opentelemetry/api";
+import { context, propagation, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
@@ -33,17 +33,33 @@ export async function load(entry: string): Promise<App> {
   return { default: app.default, frontend: app.frontend };
 }
 
+// Holon gives a pod 60 seconds to stop, of which it waits 5 before SIGTERM, and the calls this cuts need a moment to clean up.
+const DRAIN_MS = 50_000;
+
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
- * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM.
+ * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM. It then takes no more requests, ends the
+ * streams that clients reopen, and exits once the calls in flight have been answered, or cuts them after 50 seconds.
  */
 export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
   const platform = HOLON_PLATFORM === "1";
   const shutdownTelemetry = await setupTelemetry();
-  const answer = handle(app, { platform });
+  const stopping = new AbortController();
+  const answer = answering(app, platform, stopping.signal);
+  const calls = new Set<ServerResponse>();
   const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
-    res.on("close", () => server.listening || server.closeIdleConnections());
+    // A connection that still carries a call can bring another request, which a process that stops could cut halfway.
+    if (stopping.signal.aborted) {
+      req.resume();
+      res.writeHead(503, { connection: "close" }).end();
+      return;
+    }
+    if (!isStream(req)) calls.add(res);
+    res.on("close", () => {
+      calls.delete(res);
+      if (!server.listening) server.closeIdleConnections();
+    });
     answer(req, res);
   });
   server.listen(Number(PORT), HOST);
@@ -51,9 +67,14 @@ export async function serve(app: App): Promise<Server> {
   const leavePlatform = platform ? enterPlatformServe() : undefined;
   const stop = async () => {
     const closing = new Promise(resolve => server.close(resolve));
+    stopping.abort();
+    const cut = sleep(DRAIN_MS, undefined, { ref: false });
+    for (const res of calls) await Promise.race([new Promise(resolve => res.once("close", resolve)), cut]);
+    const interrupted = calls.size > 0;
     const deadline = sleep(1000, undefined, { ref: false });
     void deadline.then(() => server.closeAllConnections());
     await Promise.race([app.default.close?.().catch((error: unknown) => console.error(error)), deadline]);
+    if (interrupted) await sleep(3000); // their functions clean up
     await closing;
     await shutdownTelemetry();
     await Promise.all([process.stdout, process.stderr].map(out => new Promise(resolve => out.write("", resolve))));
@@ -75,23 +96,19 @@ export async function serve(app: App): Promise<Server> {
  * the page's files everywhere else. With `platform`, the caller is read from the headers Holon sets, so only Holon may
  * sit in front.
  */
-export function handle({ default: handler, frontend = handler.frontend }: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
+export function handle(app: App, { platform }: { platform: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
+  return answering(app, platform);
+}
+
+function answering({ default: handler, frontend = handler.frontend }: App, platform: boolean, stopping?: AbortSignal): ReturnType<typeof handle> {
   const directory = frontend && new URL(frontend.href.replace(/\/?$/, "/"));
   return (req, res) =>
-    void respond(handler, platform, directory, req, res).catch((error: unknown) => {
+    void respond(handler, platform, stopping, directory, req, res).catch((error: unknown) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });
 }
-
-const headerGetter: TextMapGetter<IncomingMessage["headers"]> = {
-  keys: carrier => Object.keys(carrier),
-  get: (carrier, key) => {
-    const value = carrier[key];
-    return Array.isArray(value) ? value[0] : value;
-  },
-};
 
 function closeUnread(req: IncomingMessage, res: ServerResponse) {
   if (!req.complete && (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) > 0)) {
@@ -100,7 +117,11 @@ function closeUnread(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
-async function respond(handler: App["default"], platform: boolean, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
+// The requests whose answer is a stream that ends only when one side leaves, which its client then opens again.
+const isStream = ({ method, headers }: IncomingMessage) =>
+  method === "GET" ? /\btext\/event-stream\b/.test(headers.accept ?? "") : ["subscriptions/listen", "events/stream"].includes(String(headers["mcp-method"]));
+
+async function respond(handler: App["default"], platform: boolean, stopping: AbortSignal | undefined, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
     const admitted = platform ? admit(req) : { token: "", authenticated: false };
@@ -111,13 +132,15 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     }
     const { token, authenticated, authInfo, expiresAt } = admitted;
     const gone = new AbortController();
-    const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal };
-    const active = propagation.extract(context.active(), req.headers, headerGetter);
+    const abandoned = new AbortController();
+    const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
+    const request: Answering = { token, authenticated, ended: false, expiresAt, signal: gone.signal, abandoned };
+    const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.on("close", () => {
       if (!res.writableEnded) {
         request.ended = true;
-        within(() => gone.abort());
+        within(() => { gone.abort(); abandoned.abort(); });
       }
     });
     const headers = new Headers();
@@ -126,11 +149,11 @@ async function respond(handler: App["default"], platform: boolean, directory: UR
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
     try {
       const response = await within(() =>
-        handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal: gone.signal }), { authInfo }),
+        handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal }), { authInfo }),
       );
       res.setHeaders(response.headers);
       closeUnread(req, res);
-      res.writeHead(response.status);
+      res.writeHead(response.status === 499 ? 500 : response.status); // the MCP SDK answers 499 to a call that stopping cut, as if its caller had left
       if (!response.body) {
         res.end();
         return;
