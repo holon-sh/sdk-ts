@@ -160,16 +160,13 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
         return;
       }
       const reader = response.body.getReader();
-      const pull = () => void within(() => reader.read()).then(
-        ({ done, value }) => {
-          if (stream.destroyed) return;
-          if (!done && !value.byteLength) pull();
-          else stream.push(done ? null : value);
-        },
-        error => stream.destroy(error),
-      );
       const stream = new Readable({
-        read: pull,
+        read() {
+          void within(() => reader.read()).then(
+            ({ done, value }) => { if (!stream.destroyed) stream.push(done ? null : value); },
+            error => stream.destroy(error),
+          );
+        },
         destroy(error, done) { void reader.cancel(error).then(() => done(error), () => done(error)); },
       });
       await pipeline(stream, res).catch(() => {});
@@ -358,7 +355,8 @@ async function missing(root: Root | undefined, pathname: string, req: IncomingMe
   closeUnread(req, res);
   if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
   const home = root && (await locate(root, "/index.md"));
+  const readable = home?.index === false && (await open(home.name).then(file => file.close().then(() => true), () => false));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
-  const next = home?.index === false ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
+  const next = readable ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
   res.writeHead(404, markdownHeaders).end(`# Not found\n\nThere is no page at this address.${next}\n`);
 }
