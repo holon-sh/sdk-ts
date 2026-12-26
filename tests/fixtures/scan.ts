@@ -1,4 +1,4 @@
-import type { File, MaxSize } from "holon-sh/ext/files";
+import type { File, MaxSize } from "holon-sh/files";
 import { press } from "./press.ts";
 
 /** Scan a page. */

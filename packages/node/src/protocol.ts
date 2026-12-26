@@ -1,5 +1,5 @@
 import type { AuthProvider as BearerAuthProvider, CallToolRequest, CallToolResult, ElicitRequestParams, ElicitResult, InputRequests, InputRequiredResult, InputResponses, JSONRPCErrorResponse, OAuthClientProvider, RequestOptions, Tool as ListedTool } from "@modelcontextprotocol/client";
-import type { File } from "./ext/files.js";
+import type { File } from "./files.js";
 import type { FileInput } from "./ext/files.shared.js";
 
 export type Constraint<K extends string, V extends string | number = "true"> = {
@@ -203,7 +203,7 @@ export interface Preparable<I> {
   /** Builds the call as data, to hand to another app that makes it later. Throws when an argument holds a `File`, which data cannot carry. */
   readonly prepare: (...input: Input<AsData<I>>) => ToolCall;
 }
-/** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/ext/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
+/** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
 
 /** What a function marked `task: true` has beside its call. */

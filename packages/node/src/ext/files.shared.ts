@@ -1,4 +1,4 @@
-import type { File } from "./files.js";
+import type { File } from "../files.js";
 
 export const EXTENSION = "io.modelcontextprotocol/files";
 

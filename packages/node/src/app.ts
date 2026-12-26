@@ -7,10 +7,10 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec
 import type { ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-import { getContext, type RequestContext } from "./context.js";
+import { getContext, type Context } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
-import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
+import type { File } from "./files.js";
 import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, NOT_A_TASK, RUN, TASK, ToolError, type Constraint } from "./protocol.js";
@@ -48,14 +48,6 @@ export type MinItems<N extends number> = Constraint<"minItems", N>;
 export type MaxItems<N extends number> = Constraint<"maxItems", N>;
 /** Explicit free-form JSON value. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
-
-/** The caller and request context passed to an app function. */
-export interface Context extends Readonly<RequestContext> {
-  /** Aborted when the caller cancels the call or goes away. */
-  readonly signal: AbortSignal;
-  /** The MCP SDK's own context of the request. */
-  readonly mcp: ServerContext;
-}
 
 const questionBrand: unique symbol = Symbol("holon.question");
 
