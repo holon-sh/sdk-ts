@@ -278,7 +278,7 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
     request.signal.addEventListener("abort", () => resolve(assert.rejects(ping(), /after its request has ended/)));
     controller.abort();
   }), { signal: controller.signal });
-  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), /caller context has expired/));
+  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /identity has expired/ }));
   await assert.rejects(ping(), /outside an active request/);
   assert.deepEqual(received(), []);
 });
@@ -420,6 +420,16 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return { settled };
   });
   await assert.rejects(stalled.settled, /after its request has ended/);
+});
+
+test("a subscription ends with an error once its caller's identity has expired", { timeout: 10000 }, async t => {
+  environment(t, { PEER_MCP_URL: await scripted(t, ({ method }) => ({ result: {
+    resultType: "complete", cursor: "1", events: method === "events/list" ? [{ name: "said", delivery: ["poll"], inputSchema: { type: "object" }, payloadSchema: {} }] : [],
+  } })) });
+  await during(t, signedIn("alice", Date.now() / 1000 + 1), async () => {
+    const subscription = await createApps(identity, { peer: null }).peer.events.subscribe("said", {});
+    await assert.rejects(subscription[Symbol.asyncIterator]().next(), { name: "ToolError", message: /identity has expired/ });
+  });
 });
 
 test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {

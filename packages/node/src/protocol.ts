@@ -87,6 +87,16 @@ export class ToolCallError extends Error {
   }
 }
 
+/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
+export class ToolError extends Error {
+  override name: string = "ToolError";
+  readonly data?: Record<string, unknown>;
+  constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
+    super(message, { cause });
+    this.data = data;
+  }
+}
+
 /** Thrown for a task that somebody cancelled, once its function has returned. */
 export class TaskCancelled extends Error { override name: string = "TaskCancelled"; }
 /** Thrown for a task that was cut before its function returned: the app crashed, a deploy went on without it, or Holon restarted. Nobody runs it again, and what it did before is unknown. */

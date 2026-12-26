@@ -1,5 +1,6 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { scopedSignal, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { ToolError } from "../protocol.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
@@ -30,9 +31,12 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const resolved = link.endpoint(true);
     const { scopeSignal, callSignal } = resolved;
     throwIfScopeEnded(scopeSignal, signal);
-    const stopSignal = scopedSignal(signal, scopeSignal, callSignal);
+    const expired = new AbortController();
+    const stopSignal = scopedSignal(signal, scopeSignal, callSignal, expired.signal);
     const ext = new EventsClientExtension();
     const connection = link.connect(resolved, { extensions: [ext] });
+    // The extension would connect again for ever once the caller's identity has expired.
+    connection.client.onerror = error => { if (error instanceof ToolError) expired.abort(error); };
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
@@ -82,6 +86,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
         } finally {
           await stop();
         }
+        expired.signal.throwIfAborted();
       },
     };
   };
