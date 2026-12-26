@@ -531,4 +531,8 @@ test("serve closes a connection whose request body the app left unread, and keep
   };
   assert.deepEqual(await send("/mcp", "x".repeat(4096)), [413, true, "too large"]);
   assert.deepEqual(await send("/missing"), [404, false, ""]);
+  for (const [path, size, expected] of [["/mcp", 5 * 1024 * 1024, [413, "close", "too large"]], ["/missing", 2 * 1024 * 1024, [404, "close", ""]]] as const) {
+    const res = await fetch(`${origin}${path}`, { method: "POST", body: "x".repeat(size) });
+    assert.deepEqual([res.status, res.headers.get("connection"), await res.text()], expected);
+  }
 });

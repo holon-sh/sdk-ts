@@ -110,11 +110,32 @@ function answering({ default: handler, frontend = handler.frontend }: App, platf
     });
 }
 
-function closeUnread(req: IncomingMessage, res: ServerResponse) {
-  if (!req.complete && (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) > 0)) {
-    res.setHeader("connection", "close");
-    req.resume();
-  }
+// RFC 9112 §9.6 (https://www.rfc-editor.org/rfc/rfc9112#section-9.6): closing a socket while request bytes
+// remain unread can send a TCP RST that discards an early response before the client reads it.
+function closeUnread(req: IncomingMessage, res: ServerResponse): (() => Promise<void>) | undefined {
+  if (req.complete || (req.headers["transfer-encoding"] === undefined && !(Number(req.headers["content-length"] ?? 0) > 0))) return;
+  res.setHeader("connection", "close");
+  req.on("error", () => {}).removeAllListeners("data").resume();
+  return async () => {
+    if (!res.destroyed && !res.closed) {
+      res.flushHeaders();
+      if (!req.complete && !req.destroyed) {
+        const done = new AbortController();
+        const opts = { signal: done.signal };
+        await Promise.race([once(req, "end", opts), once(req, "close", opts), once(res, "close", opts), sleep(50, undefined, { ref: false, ...opts })]).catch(() => {});
+        done.abort();
+      }
+    }
+    res.end();
+  };
+}
+
+function reply(req: IncomingMessage, res: ServerResponse, status: number, headers: Record<string, string>, body?: string) {
+  const finish = closeUnread(req, res);
+  res.writeHead(status, headers);
+  if (!finish) return void res.end(body);
+  if (body) res.write(body);
+  return finish();
 }
 
 // The requests whose answer is a stream that ends only when one side leaves, which its client then opens again.
@@ -125,11 +146,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
     const admitted = platform ? admit(req) : { token: "", authenticated: false };
-    if (!admitted) {
-      closeUnread(req, res);
-      res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
-      return;
-    }
+    if (!admitted) return reply(req, res, 400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }, "Malformed Holon context\n");
     const { token, authenticated, authInfo, expiresAt } = admitted;
     const gone = new AbortController();
     const abandoned = new AbortController();
@@ -152,22 +169,22 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
         handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal }), { authInfo }),
       );
       res.setHeaders(response.headers);
-      closeUnread(req, res);
+      const finish = closeUnread(req, res);
       res.writeHead(response.status === 499 ? 500 : response.status); // the MCP SDK answers 499 to a call that stopping cut, as if its caller had left
-      if (!response.body) {
-        res.end();
-        return;
+      if (response.body) {
+        const reader = response.body.getReader();
+        const reentered = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const { done, value } = await within(() => reader.read());
+            if (done) controller.close();
+            else controller.enqueue(value);
+          },
+          cancel: reason => reader.cancel(reason),
+        });
+        await pipeline(Readable.fromWeb(reentered), res, { end: !finish }).catch(() => {});
       }
-      const reader = response.body.getReader();
-      const reentered = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          const { done, value } = await within(() => reader.read());
-          if (done) controller.close();
-          else controller.enqueue(value);
-        },
-        cancel: reason => reader.cancel(reason),
-      });
-      await pipeline(Readable.fromWeb(reentered), res).catch(() => {});
+      if (finish) await finish();
+      else if (!response.body) res.end();
     } finally {
       request.ended = true;
       within(() => gone.abort());
@@ -382,10 +399,9 @@ async function locate(directory: URL, pathname: string): Promise<{ name: string;
 }
 
 async function missing(directory: URL | undefined, pathname: string, req: IncomingMessage, res: ServerResponse) {
-  closeUnread(req, res);
-  if (!prefersMarkdown(req.headers.accept)) return void res.writeHead(404, { vary: "Accept" }).end();
+  if (!prefersMarkdown(req.headers.accept)) return reply(req, res, 404, { vary: "Accept" });
   const home = directory && (await page(directory, "/index.md"));
   const up = "../".repeat(pathname.split("/").length - 2) || "./";
   const next = home ? `\n\nThe home page is at [${up}index.md](${up}index.md).` : "";
-  res.writeHead(404, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" }).end(`# Not found\n\nThere is no page at this address.${next}\n`);
+  return reply(req, res, 404, { "content-type": markdownType, "x-content-type-options": "nosniff", vary: "Accept" }, `# Not found\n\nThere is no page at this address.${next}\n`);
 }
