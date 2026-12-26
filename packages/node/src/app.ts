@@ -199,7 +199,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
    * `server.server.use("tools/call", ...)` sees the calls of functions too.
    */
   setup?: (server: McpServer, extra: { page?: Page; request?: McpRequestContext }) => void;
-  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. Without that one, an app that takes files raises the default to hold them. */
+  /** Options of the MCP SDK's `createMcpHandler`, such as the largest request it takes. Without that one, an app that takes files raises the default to hold them. An app that never streams, with `responseMode: "json"`, cannot say when a task begins, so `start` throws once its function has returned. */
   handler?: CreateMcpHandlerOptions;
 }
 
