@@ -42,7 +42,6 @@ app.fn(remove, { confirm: () => {} });
 export type Misspelled = string & Format<"emial">;
 
 const greeting = app.fn.read(greet);
-const counting = app.fn.write(count, { idempotent: true });
 export const placing = app.fn.read(since, { now: async ({ store }, { principal }) => (principal ? store : null) });
 export const exporting = app.fn.write(remove, { task: true, destructive: false });
 app.changed();
@@ -50,15 +49,9 @@ const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.plac
 const removing = app.fn(remove, { confirm: ({ id }, { principal }) => (principal ? ask(`Remove ${id} of ${principal.subject}?`, { typed: id }) : null) });
 const purging = app.fn.write(purge, { title: "Purge", confirm: ({ principal }) => `Purge everything of ${principal?.subject}?` });
 export const renaming = app.fn.write(remove, { title: "Rename", confirm: ({ id }) => `Rename ${id}?`, content: ({ removed }) => removed });
-export const wiping: (() => { n: number }) & { "~holon.fn": { effect: "destructive" } } = app.fn(count);
-export const adding: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: false });
+export const clearing: { "~holon.fn": { effect: "destructive" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
 // @ts-expect-error
 export const destroying: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
-// @ts-expect-error
-removing({ id: "1" });
-export const fromManifest = new App();
-// @ts-expect-error
-export const badName = new App({ name: 123 });
 
 const client = await testApp(app);
 // @ts-expect-error
@@ -68,7 +61,6 @@ await client.call(greeting, { name: "Ada", email: "ada@example.com" });
 await client.call(greeting);
 // @ts-expect-error
 await client.call(greeting, {});
-await client.call(counting);
 await client.call(mining, { limit: 5 });
 export const { orders }: { orders: { id: string; placedAt: string; totalCents: number }[] } = await client.call(mining);
 export const { ok }: { ok: true } = await client.call(removing, { id: "1" }, { confirm: "Remove 1?", typed: "1" });

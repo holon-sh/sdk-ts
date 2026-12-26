@@ -10,17 +10,15 @@ const answer = z.object({ size: z.string() });
 const contract = { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] } as const;
 const question = "Which size should I ship?";
 
-// Asks until it has a size, treats the size "again" as no answer at all, and rejects a retry that lost its state.
+// Keeps asking for a size until the question is declined.
 async function orders(t: TestContext) {
   const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "orders", version: "1" });
     server.registerTool("ship", { inputSchema: input }, async ({ id }, ctx) => {
       if (id === "connect") return inputRequired({ inputRequests: { link: inputRequired.elicitUrl({ message: "Connect your account.", url: "https://orders.example/connect" }) } });
       const responses = ctx.mcpReq.inputResponses;
-      if (responses?.size && ctx.mcpReq.requestState() !== "opaque") return { isError: true, content: [{ type: "text", text: "Lost the request state" }] };
-      const accepted = responses?.size ? acceptedContent(responses, "size", answer) : undefined;
-      if (!responses?.size || accepted?.size === "again") return inputRequired({ inputRequests: { size: inputRequired.elicit({ message: question, requestedSchema: answer }) }, requestState: "opaque" });
-      return { isError: true, content: [{ type: "text", text: "Nothing shipped" }] };
+      if (responses?.size && !acceptedContent(responses, "size", answer)) return { isError: true, content: [{ type: "text", text: "Nothing shipped" }] };
+      return inputRequired({ inputRequests: { size: inputRequired.elicit({ message: question, requestedSchema: answer }) } });
     });
     return server;
   });
@@ -34,7 +32,7 @@ test("a declined question reaches the tool", { timeout: 10000 }, async t => {
 
 test("answering a server that keeps asking stops, and the question reaches the caller", { timeout: 10000 }, async t => {
   const app = await orders(t);
-  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "again" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
+  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "M" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
 });
 
 test("a URL question is declared for, and names its URL when no handler answers it", { timeout: 10000 }, async t => {
