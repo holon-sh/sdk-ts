@@ -34,7 +34,7 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
     return server;
   });
   const { files: client } = bindApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } }, { files: { endpoint } });
-  return { calls, save: async (input: Record<string, unknown>) => await client.save(input) as CompleteResult<unknown> };
+  return { calls, client, save: async (input: Record<string, unknown>) => await client.save(input) as CompleteResult<unknown> };
 }
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
@@ -77,19 +77,37 @@ void (({ save, attach, open, tools, tasks }: AppClient<{ inputs: { attach: { rec
 });
 
 test("a file is sent wherever the arguments' JSON has one, and one the server cannot take never leaves", { timeout: 10000 }, async t => {
-  const { calls, save } = await files(t, { maxInlineBytes: 8 }, () => text("saved"));
+  const { calls, client, save } = await files(t, { maxInlineBytes: 8 }, () => text("saved"));
   const record = (id: string, body: string) => ({ id, mimeType: "application/octet-stream", size: body.length, digest: { algorithm: "sha-256", value: sha256(body) }, ...(body && { data: btoa(body) }) });
   class Scan { page = new Blob(["ok"]); }
+  let reads = 0;
+  const once: File = { type: "text/plain", size: 2, stream: () => (reads += 1, new Blob(["ok"]).stream()) };
+  const disguised = Object.assign(new Blob(["ok"]), { toJSON: () => ({ id: "fake", mimeType: "text/plain", size: 0 }) });
   await save({ file: new globalThis.File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["c"]) } });
   await save({ bag: new Scan() });
   await save({ file: { toJSON: () => new Blob(["ok"]) } });
+  await save({ file: disguised, extra: { stream: () => new ReadableStream() } });
+  await save({ file: once });
+  assert.equal(reads, 1);
   assert.deepEqual(calls, [
     { file: { ...record("file-1", "hello"), name: "a.txt", mimeType: "text/plain" }, more: ["note", record("file-2", "")], bag: { extra: record("file-3", "c") } },
     { bag: { page: record("file-1", "ok") } },
     { file: record("file-1", "ok") },
+    { file: record("file-1", "ok"), extra: {} },
+    { file: { ...record("file-1", "ok"), mimeType: "text/plain" } },
   ]);
-  await assert.rejects(save({ file: new Blob(["12345678"]), more: [new Blob(["9"])] }), { message: "files.save: its files are 9 bytes, over the 8 that the server takes; the tool was not called." });
-  assert.equal(calls.length, 3);
+  assert.throws(() => client.save.prepare({ file: disguised }), /cannot carry a file/);
+  assert.equal(client.save.prepare({ bag: { notFile: { stream: () => {} } } }).name, "save");
+  const badSize = (size: number): File => ({ type: "text/plain", size, stream: () => new Blob([]).stream() });
+  for (const args of [
+    { file: new Blob(["12345678"]), more: [new Blob(["9"])] },
+    { file: badSize(Number.NaN) },
+    { file: badSize(-1) },
+    { file: new Blob(["123456789"]), more: [badSize(-10)] },
+  ]) {
+    await assert.rejects(save(args), /; the tool was not called\.$/);
+  }
+  assert.equal(calls.length, 5);
 });
 
 test("downloads gives the files a result embeds, by the base name in their URI", { timeout: 10000 }, async t => {

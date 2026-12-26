@@ -8,14 +8,12 @@ export { checkCall } from "../holder.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
-export async function base64(file: File): Promise<string> {
-  return Buffer.from(await new Response(file.stream()).arrayBuffer()).toString("base64");
-}
-
-export async function sha256(file: File): Promise<string | undefined> {
-  const hash = createHash("sha256");
-  for await (const chunk of file.stream()) hash.update(chunk);
-  return hash.digest("base64url");
+export async function encodeFile(file: File): Promise<{ data?: string; digest?: string }> {
+  const bytes = Buffer.from(await new Response(file.stream()).arrayBuffer());
+  return {
+    digest: createHash("sha256").update(bytes).digest("base64url"),
+    ...(bytes.byteLength > 0 && { data: bytes.toString("base64") }),
+  };
 }
 
 const dispatch = (fetch: typeof undici.fetch, agent: undici.Agent, input: string | URL | Request, init: RequestInit): Promise<Response> =>
