@@ -450,13 +450,16 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   const taking = maxInlineBytes ? inputSchema : undefined;
   const source = now && sourceOf(name, now, signature);
 
+  const given = (value: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? withFiles(value, taking, take) : value] : []);
+  const checkFiles = (input: unknown) => {
+    const files: [FileInput, FileRules][] = [];
+    if (taking) withFiles(input, taking, (...each) => files.push(each));
+    const refused = refusal(files);
+    if (refused) throw new ToolError(`${name} did nothing: ${refused}.`);
+  };
   const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
     try {
-      const files: [FileInput, FileRules][] = [];
-      if (taking) withFiles(input, taking, (...each) => files.push(each));
-      const refused = refusal(files);
-      if (refused) return failure(`${name} did nothing: ${refused}.`);
-      const given = (value: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? withFiles(value, taking, take) : value] : []);
+      checkFiles(input);
       const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
       if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
       const returned = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...given(structuredClone(input), unread), contextOf(raw))) : null;
@@ -506,12 +509,15 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       description,
       inputSchema: fromJsonSchema<Record<string, unknown>>({ ...inputSchema!, properties }, explaining),
       payloadSchema: fromJsonSchema<Record<string, unknown>>(source.row, explaining),
-      delivery: { push: false },
+      delivery: { push: false, webhook: false },
       check: async ({ maxEvents }, args, cursor) => {
         const context = contextOf(polling.getStore()!);
+        const since = cursor !== null && cursor !== START && { since: cursor };
         try {
-          if (cursor === null) return { events: [], cursor: String(await runAs(`${name}'s now`, "read", async () => source.now(args, context)) ?? "") || START };
-          const read = await checked(await runAs(name, effect, async () => run(cursor === START ? args : { ...args, since: cursor }, context)));
+          checkFiles(args);
+          const input = [...given({ ...args, ...since }, received), context];
+          if (cursor === null) return { events: [], cursor: String(await runAs(`${name}'s now`, "read", async () => source.now(...input)) ?? "") || START };
+          const read = await checked(await runAs(name, effect, async () => run(...input)));
           const rows = (read[source.list] as { id: string | number }[]).slice(0, maxEvents);
           const last = String(rows.at(-1)?.id ?? cursor);
           return { events: rows.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore: last !== cursor };

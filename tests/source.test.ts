@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { EVENTS_EXTENSION_ID, EventsExtension, type ListEventsResult, type PollEventsResult } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { App, ToolError, type Context, type Cursor } from "holon-sh/app";
+import type { File, MaxSize } from "holon-sh/ext/files";
 import { connectClient, start } from "./helpers.ts";
 
 interface Order { id: number; store: string; note?: string }
 
 const about = { name: "com.example/shop", version: "1.0.0", description: "Orders" };
-const own = new EventsExtension();
+const own = new EventsExtension({ webhookTtlMs: 60_000, webhookSender: async () => ({ status: 200, body: "" }), getPrincipal: () => "a" });
 own.registerEvent("restarted", { emitOnly: true, payloadSchema: z.object({}) });
 const shop = new App({ ...about, extensions: [own] });
 const rows: Order[] = [];
@@ -27,7 +28,7 @@ const orderPlaced = shop.fn.read(({ store, since }: { store: string; since?: Cur
 });
 
 /** Notes on orders, oldest first. */
-const noted = shop.fn.read(({ since }: { since?: Cursor } = {}): { id: string | number }[] => (since ? [] : [{ id: 1 }, { id: "a" }]), { now: () => "a" });
+const noted = shop.fn.read(({ since }: { since?: Cursor; about?: File & MaxSize<8> }): { id: string | number }[] => (since ? [] : [{ id: 1 }, { id: "a" }]), { now: ({ about }) => new Response(about?.stream()).text() });
 
 /** List the stores. */
 const stores = shop.fn.read((_ctx: Context): { stores: string[] } => ({ stores: ["sf"] }), { task: true });
@@ -48,7 +49,7 @@ test("an event source is a read with now, whose rows clients poll as MCP events"
 
   const any = z.looseObject({});
   const { events } = await client.request({ method: "events/list" }, any) as unknown as ListEventsResult;
-  assert.deepEqual(events.map(({ name, delivery }) => [name, delivery]), [["restarted", ["poll", "push"]], ["orderPlaced", ["poll"]], ["noted", ["poll"]]]);
+  assert.deepEqual(events.map(({ name, delivery }) => [name, delivery]), [["restarted", ["poll", "push", "webhook"]], ["orderPlaced", ["poll"]], ["noted", ["poll"]]]);
   const order = { type: "object", properties: { id: { type: "number" }, store: { type: "string" }, note: { type: "string" } }, required: ["id", "store"] };
   assert.deepEqual(events[1], {
     name: "orderPlaced",
@@ -58,7 +59,7 @@ test("an event source is a read with now, whose rows clients poll as MCP events"
     payloadSchema: { ...order, $defs: { Order: order } },
   });
 
-  const poll = async (cursor?: string, { name = "orderPlaced", store = "sf", ...params }: { name?: string; store?: string; maxEvents?: number } = {}) => {
+  const poll = async (cursor?: string, { name = "orderPlaced", store = "sf", ...params }: { name?: string; store?: string; arguments?: object; maxEvents?: number } = {}) => {
     const { events, ...rest } = await client.request({ method: "events/poll", params: { name, arguments: name === "orderPlaced" ? { store } : {}, cursor, ...params } }, any) as unknown as PollEventsResult;
     return [events.map(({ eventId, data }) => [eventId, data]), rest.cursor, rest.hasMore];
   };
@@ -69,6 +70,9 @@ test("an event source is a read with now, whose rows clients poll as MCP events"
   assert.deepEqual(await poll("start"), [[["8", { id: 8, store: "sf" }], ["10", { id: 10, store: "sf" }]], "10", true]);
   assert.deepEqual(await poll("8", { maxEvents: 1 }), [[["10", { id: 10, store: "sf" }]], "10", true]);
   assert.deepEqual(await poll("11"), [[], "11", false]);
+  const about = { id: "f", mimeType: "text/plain", size: 1, data: btoa("a") };
+  assert.deepEqual(await poll(undefined, { name: "noted", arguments: { about } }), [[], "a", false]);
+  await assert.rejects(poll(undefined, { name: "noted", arguments: { about: { ...about, data: "?" } } }), { code: -32024, message: /noted did nothing: / });
   assert.deepEqual(await poll("start", { name: "noted" }), [[["1", { id: 1 }], ["a", { id: "a" }]], "a", true]);
   assert.deepEqual((await client.callTool({ name: "orderPlaced", arguments: { store: "sf", since: "8" } })).structuredContent, { orders: [{ id: 10, store: "sf" }, { id: 11, store: "sf" }] });
 
