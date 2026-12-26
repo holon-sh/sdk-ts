@@ -323,8 +323,8 @@ An MCP Apps host can show your app's page next to a function's result. Give the 
 const app = new App({ page: new URL("./dist/", import.meta.url) });
 export default app;
 
-/** List the orders. */
-export const list_orders = app.fn.read((): { orders: Order[] } => ({ orders }), { page: true });
+/** Link to the page. */
+export const share = app.fn.read(({ origin }: Context): string => `${origin}/`, { page: true });
 ```
 
 With `page: { visibility: ["app"] }`, hosts keep the function from their model and leave it to the page. Other clients can still call it.
