@@ -5,8 +5,7 @@ import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { load } from "holon-sh/serve";
 import { derive, deriveAll, MissingTypeScript } from "holon-sh/signatures";
-import { testApp } from "holon-sh/testing";
-import { temporary } from "./helpers.ts";
+import { openApp, temporary } from "./helpers.ts";
 
 const compilerOptions = { target: "es2024", lib: ["es2024"], module: "nodenext", types: ["node"], noEmit: true, allowImportingTsExtensions: true };
 
@@ -356,8 +355,7 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
   rmSync(join(root, "tsconfig.json"));
   assert.throws(() => deriveAll(root), /needs a tsconfig\.json in /);
   const { default: app } = await load(server);
-  const client = await testApp(app);
-  t.after(() => client.close());
+  const client = await openApp(t, app);
   assert.deepEqual((await client.tools.list()).map(({ name, description }) => [name, description]), [["echo", "Echo text."], ["shout", "Shout text."], ["hello", "Say hello."]]);
   writeFileSync(join(root, "tools/echo.ts"), readFileSync(join(root, "tools/echo.ts"), "utf8").replace("const echo", "const repeat"));
   await assert.rejects(import(`${pathToFileURL(join(root, "tools/echo.ts"))}?changed`), /needs a tsconfig\.json in /);

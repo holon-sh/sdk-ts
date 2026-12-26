@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { setImmediate, setTimeout as pause } from "node:timers/promises";
 import { App, ToolError } from "holon-sh/app";
 import { bindApps, createApps, type AppClient, type EndpointBinding, type Untyped } from "holon-sh/runtime";
-import { testApp } from "holon-sh/testing";
-import { connectClient, environment, start } from "./helpers.ts";
+import { connectClient, environment, openApp, start } from "./helpers.ts";
 
 const shop = new App({ name: "com.example/shop", version: "1.0.0", description: "Orders" });
 const placed: string[] = [];
@@ -236,11 +235,9 @@ const open = board.fn.read(async (): Promise<void> => {
 
 test("in an app a watch ends with the request it was made for, and one for the app itself goes on", { timeout: 20_000 }, async t => {
   fresh(t);
-  const served = await testApp(shop);
-  t.after(served.close);
+  const served = await openApp(t, shop);
   environment(t, { SHOP_MCP_URL: served.url });
-  const client = await testApp(board, { principal: { subject: "ada" } });
-  t.after(() => client.close());
+  const client = await openApp(t, board, { principal: { subject: "ada" } });
   await client.call(open);
   await opened[0];
   assert.deepEqual(shown.toSorted(), ["app 0", "caller 0"]);

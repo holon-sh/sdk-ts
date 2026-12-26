@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
@@ -15,7 +15,7 @@ import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, state } from "./fixtures/wipe.ts";
-import { connectClient, start, temporary } from "./helpers.ts";
+import { connectClient, openApp, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
 
@@ -35,11 +35,6 @@ interface StoredOrder extends Order {
 
 const about = { name: "com.example/orders", version: "0.1.0", description: "Customer orders" };
 const mcpHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-const openClient = async (t: TestContext, app: Parameters<typeof testApp>[0], options?: Parameters<typeof testApp>[1]) => {
-  const client = await testApp(app, options);
-  t.after(() => client.close());
-  return client;
-};
 const lamp = { id: "ada-1", item: "a desk lamp", totalCents: 4500, placedAt: new Date("2026-01-15T10:00:00.000Z") };
 const orders = new Map<string, StoredOrder>();
 
@@ -111,10 +106,10 @@ const token = shop.fn.read(({ mcp }: Context): string => `token: ${mcp.http?.aut
 test("an app's functions are MCP tools that their types describe", async t => {
   const logged = t.mock.method(console, "error", () => {});
   for (const owner of ["ada", "eve"]) orders.set(`${owner}-1`, { ...lamp, id: `${owner}-1`, owner, passwordHash: "hash", ledger: 1n });
-  const ada = await openClient(t, shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
+  const ada = await openApp(t, shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
   await assert.rejects(testApp(shop, { caller: { session: "dev", app: "web" } }), /Caller session must be a non-reserved/);
-  const eve = await openClient(t, shop, { principal: { subject: "eve" } });
-  const anonymous = await openClient(t, shop);
+  const eve = await openApp(t, shop, { principal: { subject: "eve" } });
+  const anonymous = await openApp(t, shop);
 
   const tools = Object.fromEntries((await ada.tools.list()).map(tool => [tool.name, tool]));
   const order = {
@@ -255,7 +250,7 @@ const when = strange.fn.read((): { at: Date | { label?: string } } => ({ at: new
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, tools } = await openClient(t, strange);
+  const { call, tools } = await openApp(t, strange);
 
   for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
     await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
@@ -275,9 +270,9 @@ test("a result is what its type declares, or a failure that says nothing of it",
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
   const principal = { subject: "ada" };
   const caller = { session: "s1", app: "web" };
-  const ada = await openClient(t, wiping, { principal, caller });
+  const ada = await openApp(t, wiping, { principal, caller });
   const again: typeof import("./fixtures/wipe.ts") = await import(`${import.meta.resolve("./fixtures/wipe.ts")}?again`);
-  const elsewhere = await openClient(t, again.app, { principal, caller });
+  const elsewhere = await openApp(t, again.app, { principal, caller });
 
   const call = { name: "wipe", arguments: { table: "users", rows: { from: 1, to: 2 } } };
   const { requestState } = await ada.tools.call(call) as { requestState?: string };
@@ -293,7 +288,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     ["another session", { principal, caller: { ...caller, session: "s2" } }],
     ["another app", { principal, caller: { ...caller, app: "other" } }],
   ] as const) {
-    await asksAgain(what, await openClient(t, wiping, options), accepted);
+    await asksAgain(what, await openApp(t, wiping, options), accepted);
   }
   await asksAgain("another server of the app", elsewhere, accepted);
   const receipt = await ada.tools.call({ name: "pay", arguments: {} }) as { requestState?: string };
@@ -354,7 +349,7 @@ const forget = vault.fn.write((): void => void unlocked++, { confirm: (() => {})
 
 test("a caller accepts by typing the text asked for, and is asked nothing when confirm returns null", async t => {
   t.mock.method(console, "error", () => {});
-  const { call, tools } = await openClient(t, vault);
+  const { call, tools } = await openApp(t, vault);
   const asked = await tools.call({ name: "unlock", arguments: {} }) as { requestState?: string };
   assert.partialDeepStrictEqual(asked, {
     inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
@@ -436,7 +431,7 @@ const retire = shelf.fn.write((): void => {
 
 test("a function calls only functions of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call } = await openClient(t, shelf);
+  const { call } = await openApp(t, shelf);
 
   const priceChanged = "is declared read and called reprice, which may be destructive";
   for (const [refused, refusal] of [
@@ -527,7 +522,7 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
   apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
-  const { call } = await openClient(t, counter);
+  const { call } = await openApp(t, counter);
 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
@@ -570,7 +565,7 @@ const reset = cancelled.fn.write((): void => void (ran = true), {
 
 test("a cancelled call aborts its function's signal, and a confirmed function that has not started never does", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const client = await openClient(t, cancelled);
+  const client = await openApp(t, cancelled);
   const cancelling = new AbortController();
   const call = client.call(reset, {}, { confirm: "Reset?", signal: cancelling.signal });
   await waiting.promise;
@@ -616,7 +611,7 @@ const site = new App({
 const open = site.fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
-  const { url } = await openClient(t, createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
+  const { url } = await openApp(t, createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
   const ada = await connectClient(t, url);
   assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
   assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet Ada." } }] });
