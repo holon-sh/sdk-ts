@@ -247,6 +247,8 @@ const paged = strange.fn.read((): { items: { id: string }[] } | { items: Public[
 const deeper = strange.fn.read((): { row: { id: string } } | { row: Public } => ({ row }));
 /** The branch the value rules out would be ambiguous. */
 const ruledOut = strange.fn.read((): { kind: "row"; value: { id: string } } | { kind: "either"; value: Public | Detailed } => ({ kind: "row", value: row }));
+/** A Date beside an object stays a Date. */
+const when = strange.fn.read((): { at: Date | { label?: string } } => ({ at: new Date("2026-01-15T10:00:00.000Z") }));
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
@@ -265,6 +267,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   assert.deepEqual(await call(paged), { items: [{ id: "u1", name: "Ada" }], next: "2" });
   assert.deepEqual(await call(deeper), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(ruledOut), { kind: "row", value: { id: "u1" } });
+  assert.deepEqual(await call(when), { at: "2026-01-15T10:00:00.000Z" });
 });
 
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {

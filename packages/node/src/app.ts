@@ -355,7 +355,7 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
     throw new Error("ambiguous union result with multiple matching branches; add a discriminant or return only declared fields");
   }
   if (Array.isArray(value)) return schema.type === "array" ? value.map(item => reduced(item, schema.items)) : value;
-  if (schema.type !== "object" || typeof value !== "object" || value === null) return value;
+  if (schema.type !== "object" || typeof value !== "object" || value === null || value instanceof Date) return value;
   const { properties = {}, additionalProperties } = schema;
   const kept: [string, unknown][] = [];
   for (const [key, member] of Object.entries(value)) {
