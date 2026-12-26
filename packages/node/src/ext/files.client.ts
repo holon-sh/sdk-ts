@@ -1,7 +1,7 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
-import { base64, sha256 } from "#platform";
+import { encodeFile } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
 import type { File } from "./files.js";
 import type { Connection } from "../link.js";
@@ -51,14 +51,15 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
   }
   const sent = new Map<unknown, FileInput>();
   for (const [place, file] of files) {
-    const name = baseName(file.name), digest = ready ? await sha256(file) : undefined;
+    const name = baseName(file.name);
+    const { digest, data } = ready ? await encodeFile(file) : {};
     sent.set(place, {
       id: `file-${sent.size + 1}`,
       ...(name !== undefined && { name }),
       mimeType: file.type || "application/octet-stream",
       size: file.size,
       ...(digest !== undefined && { digest: { algorithm: "sha-256", value: digest } }),
-      ...(ready && file.size > 0 && { data: await base64(file) }),
+      ...(data !== undefined && { data }),
     });
   }
   return { args: JSON.parse(json, (_key, value: unknown) => sent.get(value) ?? value) as Record<string, unknown>, ready };
