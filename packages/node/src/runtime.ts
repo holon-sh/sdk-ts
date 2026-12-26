@@ -45,7 +45,7 @@ type Names<L> = L extends ReadonlyArray<{ readonly name: infer N extends string 
 type Named<C extends Contract | null> = C extends Contract ? {
   inputs: Record<Names<C["tools"]>, Record<string, unknown>>;
   outputs: Record<Names<C["tools"]>, unknown>;
-  returns: {};
+  returns: C["returns"] extends object ? C["returns"] : {};
   resources: Record<Names<C["resources"]>, unknown>;
   subscriptions: Record<Names<C["events"]>, Record<string, unknown>>;
   occurrences: Record<Names<C["events"]>, unknown>;
@@ -187,9 +187,17 @@ function tools(link: Link, contract: Contract | null) {
     const returned = (result: ToolResult<unknown>): unknown => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
-        case "text": return result.content.length ? result.content.flatMap(part => part.type === "text" ? part.text : []).join("\n") : undefined;
+        case "text": {
+          const texts = (result.content ?? []).flatMap(part => part.type === "text" ? part.text : []);
+          return texts.length ? texts.join("\n") : undefined;
+        }
         case "void": return undefined;
-        case "value": return (result.structuredContent as { result: unknown }).result;
+        case "value": {
+          if (typeof result.structuredContent !== "object" || result.structuredContent === null || !("result" in result.structuredContent)) {
+            throw new Error(`Invalid structured output from ${label}: missing result`);
+          }
+          return result.structuredContent.result;
+        }
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
