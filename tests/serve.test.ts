@@ -409,6 +409,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
     caller.abort();
     assert.equal((await next).done, true);
     await assert.rejects(watching, { name: "AbortError" });
+    await assert.rejects(peer.events.list(), { name: "AbortError" });
   }, { signal: caller.signal });
 
   // A watch that is still discovering its server ends too.
