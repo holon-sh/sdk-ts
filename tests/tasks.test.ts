@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { setImmediate } from "node:timers/promises";
 import { InsufficientScopeError, ProtocolError, SdkHttpError } from "@modelcontextprotocol/client";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
@@ -154,7 +155,8 @@ const { archive } = createApps({ name: "reports", version: "1" }, { archive: nul
 /** Archive the reports with another app. */
 const store = reports.fn.write(async (): Promise<void> => {
   steps.push("began store");
-  await archive.tools.call({ name: "put", arguments: {} });
+  try { await archive.tools.call({ name: "put", arguments: {} }); }
+  finally { await archive.tasks.cancel("child-1"); steps.push("cancelled child"); }
 }, { task: true });
 
 /** Clear every report. */
@@ -233,11 +235,15 @@ test("a cancelled task ends when its function has returned, and as completed whe
   await stubborn.cancel();
   assert.deepEqual(await stubborn.result(), { rows: 3 });
 
-  environment(t, { ARCHIVE_MCP_URL: await scripted(t, () => undefined) });
+  const cancelled: string[] = [];
+  environment(t, { ARCHIVE_MCP_URL: await scripted(t, ({ method }) => method === "tasks/cancel" ? (cancelled.push(method), { result: { resultType: "complete" } }) : undefined) });
   const storing = await client.store.start();
   assert.equal(steps.at(-1), "began store");
   await storing.cancel();
   await assert.rejects(storing.result(), { name: "TaskCancelled" });
+  assert.deepEqual(cancelled, ["tasks/cancel"]);
+  assert.equal(steps.at(-1), "cancelled child");
+  await assert.rejects(client.tasks.cancel(cut.id, { signal: AbortSignal.abort() }), { name: "AbortError" });
 
 
   const { reports: alone } = bindApps({ name: "shop", version: "1" }, { reports: contract }, { reports: { endpoint: direct } });
@@ -264,6 +270,10 @@ test("each way a task ends without a result has its own error", { timeout: 20_00
   assert.ok(SdkHttpError.isInstance(refused) && refused.status === 403);
   const scoped = await failed(-32603, { reason: "refused", status: 403, challenge: 'Bearer error="insufficient_scope", scope="orders.export"' });
   assert.ok(scoped instanceof InsufficientScopeError && scoped.requiredScope === "orders.export");
+  const badChallenge = await failed(-32603, { reason: "refused", status: 403, challenge: "Bearer \u0100" });
+  assert.ok(SdkHttpError.isInstance(badChallenge) && badChallenge.status === 403);
+  const badStatus = await failed(-32603, { reason: "refused", status: 999 });
+  assert.ok(SdkHttpError.isInstance(badStatus) && badStatus.status === 999);
   const own = await failed(-32001, { status: 403 });
   assert.ok(ProtocolError.isInstance(own) && own.code === -32001);
   assert.deepEqual(own.data, { status: 403 });
@@ -293,6 +303,31 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
   await assert.rejects(pack.start({}), (error: unknown) => error instanceof TaskLimitError && error.limit === "tasks" && error.message === "packer.pack: Too many tasks");
   await assert.rejects(pack.start({}), (error: unknown) => !(error instanceof NotATask) && /^Error: packer\.pack ran, but not as a task/.test(String(error)));
+
+  // V11b: non-positive or sub-floor pollIntervalMs values are clamped instead of busy-spinning.
+  let polls = 0;
+  const bounds: Array<[number, number]> = [[0, 1000], [-5, 1000], [5, 20]];
+  const polling: typeof globalThis.fetch = async (_, init) => {
+    const { id } = JSON.parse(String(init?.body)) as { id: number };
+    const next = bounds[polls++]?.[0];
+    const result = next === undefined ? { resultType: "complete", ...task, status: "completed", result: packed } : { resultType: "complete", ...task, status: "working", pollIntervalMs: next };
+    return Response.json({ jsonrpc: "2.0", id, result });
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { packer: clamped } = bindApps({ name: "shop", version: "1" }, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch: polling } });
+  const waiting = clamped.pack.task("786512e2").result();
+  const settle = async () => { for (let i = 0; i < 20; i++) await setImmediate(); };
+  await settle();
+  for (const [i, [, expectedMs]] of bounds.entries()) {
+    assert.equal(polls, i + 1);
+    t.mock.timers.tick(expectedMs - 1);
+    await settle();
+    assert.equal(polls, i + 1);
+    t.mock.timers.tick(1);
+    await settle();
+  }
+  assert.deepEqual(await waiting, { size: "small" });
+  assert.equal(polls, bounds.length + 1);
 });
 
 test("on Holon an app starts another app's task through Holon, as the caller it acts for, and calls it directly", { timeout: 20_000 }, async t => {

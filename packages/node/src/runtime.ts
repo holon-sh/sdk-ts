@@ -106,9 +106,9 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
     } satisfies Protocol<Untyped>));
 }
 
-function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
+function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>, cleanup = false): Promise<T> {
   const tasks = new TasksClientExtension();
-  return link.connected(options, (_connection, options) => run(tasks, options), tasks);
+  return link.connected(options, (_connection, options) => run(tasks, options), tasks, { cleanup });
 }
 
 const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
@@ -178,7 +178,7 @@ function tools(link: Link, contract: Contract | null) {
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.get(taskId, patient(options)) as Promise<DetailedTask>),
     update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.update(taskId, inputResponses, patient(options))),
-    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options))),
+    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options)), true),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);

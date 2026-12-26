@@ -14,10 +14,13 @@ interface Told { reason?: string; limit?: "tasks" | "result"; status?: number; c
 const told = (data: unknown): Told => (typeof data === "object" && data ? data : {});
 
 /** The error that a plain call throws when the app's server refuses it over HTTP. */
-function refusedOverHttp(message: string, { status = 403, challenge }: Told): Error {
-  const asked = extractWWWAuthenticateParams(new Response(null, { status, headers: { ...(challenge && { "www-authenticate": challenge }) } }));
-  if (status === 403 && asked.error === "insufficient_scope") return new InsufficientScopeError({ requiredScope: asked.scope, resourceMetadataUrl: asked.resourceMetadataUrl, errorDescription: asked.errorDescription });
-  return new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, message, { status, text: message });
+function refusedOverHttp(message: string, { status, challenge }: Told): Error {
+  const code = typeof status === "number" && Number.isFinite(status) ? status : 403;
+  if (code === 403 && typeof challenge === "string") try {
+    const { error, scope, resourceMetadataUrl, errorDescription } = extractWWWAuthenticateParams(new Response(null, { status: code, headers: { "www-authenticate": challenge } }));
+    if (error === "insufficient_scope") return new InsufficientScopeError({ requiredScope: scope, resourceMetadataUrl, errorDescription });
+  } catch {}
+  return new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, message, { status: code, text: message });
 }
 
 /** What `start` throws for a refusal, by what the server says of it. */
@@ -71,7 +74,8 @@ export function taskHandle(link: EndpointLink, { get, cancel }: Pick<Protocol<Un
         failures = asked ? 0 : failures + 1;
         const state = asked && read(asked);
         if (state?.done) return state.value;
-        await sleep(asked ? asked.pollIntervalMs ?? 1000 : retryDelay(failures), stopSignal);
+        const ms = asked?.pollIntervalMs;
+        await sleep(asked ? (typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? Math.max(20, ms) : 1000) : retryDelay(failures), stopSignal);
       }
     },
     status: async (options?: CallOptions) => read(await now(options)),
