@@ -75,7 +75,7 @@ export class ToolCallError extends Error {
     const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
       ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
       : []).filter(Boolean).join(" ");
-    super(text ?? `${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${asked ? `: ${asked}` : ""}`);
+    super(text?.trim() ? text : `${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${asked ? `: ${asked}` : ""}`);
     this.name = "ToolCallError";
     this.result = result;
     this.text = text;
