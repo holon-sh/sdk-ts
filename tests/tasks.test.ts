@@ -207,8 +207,9 @@ test("a function started as a task goes on by itself, and its handle collects wh
 
 test("a start is refused, or asks its question, before there is a task", { timeout: 20_000 }, async t => {
   const { client, kept, direct } = await running(t);
-  await assert.rejects(client.report.start({ store: "closed" }), { name: "ToolCallError", text: "The store is closed.", data: { code: "closed" } });
+  await assert.rejects(client.report.start({ store: 1 as never }), { name: "ToolCallError", message: /store/ });
   await assert.rejects(client.clear.start(), { name: "ToolCallError", message: /additional input required: Clear every report\?/ });
+  await assert.rejects(client.clear.start({}, { elicit: () => ({ action: "decline" }) }), { name: "ToolCallError", text: "clear was not confirmed, so it did nothing." });
   assert.equal(kept.size, 0);
   const cleared = await client.clear.start({}, { elicit: () => ({ action: "accept" }) });
   assert.equal(await cleared.result(), "cleared");
@@ -249,6 +250,8 @@ test("each way a task ends without a result has its own error", { timeout: 20_00
   const late = await client.report.start({ store: "late" });
   release.resolve();
   await assert.rejects(late.result(), { name: "ToolCallError", text: "The store closed." });
+  const closed = await client.report.start({ store: "closed" });
+  await assert.rejects(closed.result(), { name: "ToolCallError", text: "The store is closed.", data: { code: "closed" } });
   const failed = async (code: number, data?: object) => {
     kept.set("task-x", { status: "failed", error: { code, message: "It ended.", ...(data && { data }) } });
     return client.report.task("task-x").result().then(() => assert.fail(), (error: unknown) => error);

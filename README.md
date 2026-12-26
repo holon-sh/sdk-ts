@@ -136,7 +136,7 @@ export const exportNow = app.fn.write(
 /** Start an export, and answer at once with the id to collect it with. */
 export const startExport = app.fn.write(
   async ({ store }: { store: string }): Promise<{ exportId: string }> => {
-    const run = await apps.reports.exportOrders.start({ store }); // resolves while exportOrders still runs
+    const run = await apps.reports.exportOrders.start({ store }); // resolves once exportOrders has begun
     return { exportId: run.id };
   },
 );
@@ -159,6 +159,8 @@ export const stopExport = app.fn.write(
 ```
 
 The id works for the same person through the same app, in any process.
+
+When `start` resolves, the function has begun. Until then `start` is like a call: it asks what the function's `confirm` asks, and it throws a `ToolCallError` when the person declines or the arguments are wrong, and there is no task.
 
 `result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
 

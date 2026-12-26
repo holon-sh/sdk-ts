@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { Readable } from "node:stream";
+import type { ReadableStream } from "node:stream/web";
 import type { AddressInfo } from "node:net";
 import { once } from "node:events";
 import { json } from "node:stream/consumers";
@@ -106,10 +108,15 @@ export async function holon(t: TestContext, apps: Record<string, string>) {
     const message = await json(req) as Message & { params?: { taskId?: string; _meta?: Record<string, unknown> } };
     const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => /^(x-holon-|mcp-|accept$|content-type$)/.test(name)).map(([name, value]) => [name, String(value)]));
     requests.push({ path, method: message.method, headers: req.headers });
-    const ask = async (body: object, named?: string) => {
-      const response = await fetch(apps[path.split("/")[1]!]!, { method: "POST", headers: { ...headers, ...(named && { "mcp-name": named }) }, body: JSON.stringify(body) });
-      const text = await response.text();
-      return JSON.parse(text.startsWith("{") ? text : text.split("\n").findLast(line => line.startsWith("data: "))!.slice("data: ".length)) as { result?: { isError?: boolean; resultType?: string }; error?: object };
+    const ask = async (body: object, began?: () => void) => {
+      const response = await fetch(apps[path.split("/")[1]!]!, { method: "POST", headers, body: JSON.stringify(body) });
+      let answered: { method?: string; params?: { _meta?: Record<string, unknown> }; result?: { isError?: boolean }; error?: object } = {};
+      for await (const line of createInterface({ input: Readable.fromWeb(response.body as ReadableStream) })) {
+        if (!/^(data: )?\{/.test(line)) continue;
+        answered = JSON.parse(line.replace("data: ", ""));
+        if (answered.method === "notifications/progress" && answered.params?._meta?.["sh.holon/began"]) began?.();
+      }
+      return answered;
     };
     const answer = (body: object) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...body }));
     const { taskId, _meta: { "sh.holon/task": starting, ..._meta } = {} } = message.params ?? {};
@@ -118,14 +125,12 @@ export async function holon(t: TestContext, apps: Record<string, string>) {
     if (starting) {
       const id = `task-${kept.size + 1}`;
       const task: Kept = { status: "working" };
-      const held = ask({ ...message, params: { ...message.params, _meta: { ..._meta, "sh.holon/run": id } } }).then(answered => {
-        Object.assign(task, answered.error ? { status: "failed", error: answered.error } : task.cancelled && answered.result?.isError ? { status: "cancelled" } : { status: "completed", result: answered.result });
-        return answered;
-      });
-      const early = await Promise.race([held, new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 100))]);
-      if (early && (early.error || early.result?.isError || early.result?.resultType === "input_required")) return void answer(early);
-      kept.set(id, task);
-      return void answer({ result: { resultType: "task", taskId: id, status: "working", ...now } });
+      const answered = await ask({ ...message, params: { ...message.params, _meta: { ..._meta, "sh.holon/run": id, progressToken: id } } }, () => {
+        kept.set(id, task);
+        answer({ result: { resultType: "task", taskId: id, status: "working", ...now } });
+      }).catch(() => ({ result: undefined, error: { code: -32603, message: "The app stopped", data: { reason: "interrupted" } } }));
+      if (!kept.has(id)) return void answer(answered);
+      return void Object.assign(task, answered.error ? { status: "failed", error: answered.error } : task.cancelled && answered.result?.isError ? { status: "cancelled" } : { status: "completed", result: answered.result });
     }
     const task = kept.get(String(taskId));
     if (!task) return void answer({ error: { code: -32602, message: "Task not found" } });

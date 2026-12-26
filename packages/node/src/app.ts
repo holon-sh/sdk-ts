@@ -27,7 +27,7 @@ import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
+import { BEGAN, CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -466,6 +466,8 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
         const settled = await confirmed(name, input, asked, raw, server);
         if (settled !== true) return settled;
       }
+      const id = raw.mcpReq._meta?.[RUN];
+      if (typeof id === "string") await raw.mcpReq.notify({ method: "notifications/progress", params: { progressToken: id, progress: 0, _meta: { [BEGAN]: true } } });
       raw.mcpReq.signal.throwIfAborted();
       return await render(await runAs(name, effect, async () => run(...given(input, received), context())));
     } catch (error) {
