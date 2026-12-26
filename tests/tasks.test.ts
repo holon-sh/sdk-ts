@@ -236,7 +236,7 @@ test("a task ends as its app says, and one that the app does not know is refused
 
   const ask = (id: string) => client.report.task(id).status();
   for (const unknown of ["sf", "report:1:la", `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) await assert.rejects(ask(unknown), { code: -32602, message: /Task not found/ });
-  await assert.rejects(client.report.task("sf").cancel(), { code: -32602 });
+  for (const unknown of ["sf", "report:1:la"]) await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ });
   await assert.rejects(ask("report:1:locked"), { code: -32602, message: /Nobody may not see it\./ });
   assert.equal(logged.mock.callCount(), 0);
   jobs.set("sf", { status: "completed", value: { rows: 1.5 } });

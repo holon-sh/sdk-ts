@@ -28,12 +28,12 @@ export const tasksExtension = (sources: ReadonlyMap<string, TaskSource>): Server
     const check = (raw: ServerContext, message?: string) => {
       if (!declaresTasksExtension(raw)) throw new MissingRequiredClientCapabilityError({ requiredCapabilities: { extensions: { [TASKS_EXTENSION_ID]: {} } } }, message);
     };
-    const find = (taskId: string, raw: ServerContext) => {
+    const find = async (taskId: string, raw: ServerContext) => {
       check(raw);
       const [, name = "", began, id = ""] = /^([^:]+):(\d{1,15}):(.+)$/s.exec(taskId) ?? [];
-      const source = sources.get(name);
-      if (!source) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
-      return { source, began: Number(began), id };
+      const source = sources.get(name), state = await source?.get(id, raw);
+      if (!source || !state) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
+      return { source, state, began: Number(began), id };
     };
     ctx.use("tools/call", (call, raw, next) => {
       const name = String(call.params?.name);
@@ -41,13 +41,11 @@ export const tasksExtension = (sources: ReadonlyMap<string, TaskSource>): Server
       return next(call, raw);
     });
     ctx.setRequestHandler("tasks/get", { params }, async ({ taskId }, raw) => {
-      const { source, began, id } = find(taskId, raw);
-      const state = await source.get(id, raw);
-      if (!state) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
+      const { state, began } = await find(taskId, raw);
       return { ...fields(taskId, began), ...state };
     });
     ctx.setRequestHandler("tasks/cancel", { params }, async ({ taskId }, raw) => {
-      const { source, id } = find(taskId, raw);
+      const { source, id } = await find(taskId, raw);
       await source.cancel(id, raw);
       return {};
     });
