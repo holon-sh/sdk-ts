@@ -6,7 +6,8 @@ import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { bindApps, createApps } from "holon-sh/runtime";
-import { environment, listen, serve, type Message } from "./helpers.ts";
+import { fetchEndpoint, peerFetch } from "../packages/node/dist/ext/platform.node.js";
+import { environment, listen, readBody, serve, type Message } from "./helpers.ts";
 
 function orders() {
   const server = new McpServer({ name: "orders", version: "1" });
@@ -84,4 +85,27 @@ test("an environment-bound call follows no redirect, not even within its origin"
   environment(t, { ORDERS_MCP_URL: endpoint });
   await assert.rejects(createApps(identity, { orders: contract }).orders.tools.call({ name: "get_order", arguments: { id: "a" } }));
   assert.deepEqual(reached, []);
+});
+
+test("fetchEndpoint and peerFetch accept Request inputs with bodies, headers, credentials, and signals", async t => {
+  const url = await listen(t, createServer(async (req, res) => {
+    const body = (await readBody(req)).toString("utf8");
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ method: req.method, headers: req.headers, body }));
+  }));
+  const echo = async (response: Response) => await response.json() as { method: string; headers: Record<string, string | undefined>; body: string };
+
+  const posted = await echo(await fetchEndpoint(new Request(url, { method: "POST", headers: { "x-req": "1" }, body: "hello" })));
+  assert.deepEqual([posted.method, posted.headers["x-req"], posted.body], ["POST", "1", "hello"]);
+
+  const overridden = await echo(await fetchEndpoint(new Request(url, { method: "POST", headers: { "x-req": "1" }, body: "kept" }), { headers: { "x-init": "2" } }));
+  assert.deepEqual([overridden.headers["x-req"], overridden.headers["x-init"], overridden.body], [undefined, "2", "kept"]);
+
+  await assert.rejects(fetchEndpoint(new Request(url, { signal: AbortSignal.abort(new Error("stop")) })), { message: "stop" });
+
+  const asAda = peerFetch({ kind: "user", subject: "ada" });
+  const forwarded = await echo(await asAda(new Request(url, { method: "POST", headers: { "x-req": "1" }, body: "hi" })));
+  assert.deepEqual([forwarded.headers["x-req"], forwarded.headers["x-holon-subject"], forwarded.body], ["1", "ada", "hi"]);
+
+  const omitted = await echo(await asAda(new Request(url, { credentials: "omit", headers: { "x-req": "1" } })));
+  assert.deepEqual([omitted.headers["x-req"], omitted.headers["x-holon-subject"]], ["1", undefined]);
 });

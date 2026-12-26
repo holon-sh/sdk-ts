@@ -18,9 +18,6 @@ export async function sha256(file: File): Promise<string | undefined> {
   return hash.digest("base64url");
 }
 
-const dispatch = (fetch: typeof undici.fetch, agent: undici.Agent, input: string | URL | Request, init: RequestInit): Promise<Response> =>
-  fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1]) as unknown as Promise<Response>;
-
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
 export function peerScopeSignal(identity?: IdentityOverride): AbortSignal | undefined {
@@ -51,17 +48,25 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
 
 const REASON_PHRASE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
+const requestInit = ({ method, headers, redirect, credentials, signal, body }: Request) =>
+  ({ method, headers, redirect, credentials, signal, ...(body !== null && { body, duplex: "half" as const }) });
+
 export async function fetchEndpoint(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const { fetch, agent } = await (plain ??= import("undici").then(({ Agent, fetch }) => ({ fetch, agent: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) })));
-  const { body, status, statusText, headers } = await dispatch(fetch, agent, input, init);
+  const request = input instanceof Request ? new Request(input, init) : undefined;
+  const { body, status, statusText, headers } = await (fetch(
+    request ? request.url : input as string | URL,
+    { ...(request ? requestInit(request) : init), dispatcher: agent } as undici.RequestInit,
+  ) as unknown as Promise<Response>);
   return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
 export function peerFetch(identity?: IdentityOverride): typeof fetch {
   const request = identity ? undefined : holder.getStore();
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
-    const headers = new Headers(init.headers);
-    if (init.credentials !== "omit") for (const [name, value] of Object.entries(callerHeaders(identity, request))) headers.set(name, value);
+    const given = input instanceof Request ? input : undefined;
+    const headers = new Headers(init.headers ?? given?.headers);
+    if ((init.credentials ?? given?.credentials) !== "omit") for (const [name, value] of Object.entries(callerHeaders(identity, request))) headers.set(name, value);
     return fetchEndpoint(input, { ...init, headers });
   };
 }
