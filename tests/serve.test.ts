@@ -16,6 +16,7 @@ import { load } from "holon-sh/serve";
 import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
 const identity = { name: "app", version: "1.0.0" };
+const noop = { default: { fetch: async () => new Response() } };
 
 async function get(origin: string, path: string, method = "GET") {
   const response = await new Promise<IncomingMessage>(resolve => request(origin, { path, method }, resolve).end());
@@ -70,7 +71,7 @@ test("serve answers a HEAD and a byte range of a page file too large to hold in 
   writeFileSync(join(root, "video.mp4"), "");
   truncateSync(join(root, "video.mp4"), size - 3); // A hole, which takes no space on disk.
   appendFileSync(join(root, "video.mp4"), "end");
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
+  const origin = await start(t, { ...noop, frontend: pathToFileURL(root) });
   const head = await fetch(`${origin}/video.mp4`, { method: "HEAD" });
   assert.deepEqual([head.status, head.headers.get("content-length")], [200, `${size}`]);
   const range = await fetch(`${origin}/video.mp4`, { headers: { range: "bytes=-3" } });
@@ -85,12 +86,8 @@ test("a page file cut short during its download ends the connection, and a clien
   truncateSync(file, size);
   const { dev, ino } = statSync(file);
   const open = () => readdirSync("/dev/fd").some(fd => {
-    try {
-      const held = fstatSync(Number(fd));
-      return held.dev === dev && held.ino === ino;
-    } catch {
-      return false; // The descriptor that listed the directory.
-    }
+    try { const held = fstatSync(Number(fd)); return held.dev === dev && held.ino === ino; }
+    catch { return false; } // The descriptor that listed the directory.
   });
   // Node closes a forgotten file when it collects the handle, and warns.
   const forgotten: Error[] = [];
@@ -102,7 +99,7 @@ test("a page file cut short during its download ends the connection, and a clien
     for (let i = 0; i < 3; i++) await turn();
     assert.deepEqual(forgotten, []);
   };
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
+  const origin = await start(t, { ...noop, frontend: pathToFileURL(root) });
 
   const leaving = connect(Number(new URL(origin).port), "127.0.0.1");
   leaving.write("GET /video.mp4 HTTP/1.1\r\nHost: app\r\n\r\n".repeat(2));
@@ -118,40 +115,29 @@ test("a page file cut short during its download ends the connection, and a clien
   await released();
 });
 
-test("serve serves pre-built Markdown twins from frontend/web when Accept prefers Markdown, and Markdown 404s", { timeout: 10000 }, async t => {
+test("serve serves pre-built Markdown twins from frontend/web when Accept prefers Markdown, Markdown 404s, and ignores escaping web/ symlinks", { timeout: 10000 }, async t => {
   const root = temporary(t);
   mkdirSync(join(root, "web"));
   writeFileSync(join(root, "web/index.html"), "<h1>Hi</h1>");
   writeFileSync(join(root, "web/index.md"), "# Hi\n");
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(root) });
+  const origin = await start(t, { ...noop, frontend: pathToFileURL(root) });
   const html = await globalThis.fetch(`${origin}/`);
-  assert.equal(html.headers.get("vary"), "Accept");
-  assert.equal(html.headers.get("link"), '<./index.md>; rel="alternate"; type="text/markdown"');
-  assert.equal(await html.text(), "<h1>Hi</h1>");
+  assert.deepEqual([html.headers.get("vary"), html.headers.get("link"), await html.text()], ["Accept", '<./index.md>; rel="alternate"; type="text/markdown"', "<h1>Hi</h1>"]);
 
   const md = await globalThis.fetch(`${origin}/`, { headers: { accept: "text/markdown, text/html;q=0.9" } });
-  assert.equal(md.headers.get("content-type"), "text/markdown; charset=utf-8");
-  assert.equal(md.headers.get("vary"), "Accept");
-  assert.equal(await md.text(), "# Hi\n");
+  assert.deepEqual([md.headers.get("content-type"), md.headers.get("vary"), await md.text()], ["text/markdown; charset=utf-8", "Accept", "# Hi\n"]);
 
   const notFound = await globalThis.fetch(`${origin}/docs/missing`, { headers: { accept: "text/markdown" } });
-  assert.equal(notFound.status, 404);
-  assert.equal(notFound.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.deepEqual([notFound.status, notFound.headers.get("content-type")], [404, "text/markdown; charset=utf-8"]);
   assert.match(await notFound.text(), /\[..\/index\.md\]\(\.\.\/index\.md\)/);
-  const missing = await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } });
-  assert.match(await missing.text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
-});
+  assert.match(await (await globalThis.fetch(`${origin}/missing`, { headers: { accept: "text/markdown" } })).text(), /\[\.\/index\.md\]\(\.\/index\.md\)/);
 
-test("serve does not follow a web/ that links out of frontend", { timeout: 10000 }, async t => {
-  const root = temporary(t);
-  const outside = join(root, "outside");
-  const linked = join(root, "linked");
+  const [outside, linked] = [join(root, "outside"), join(root, "linked")];
   mkdirSync(outside);
   mkdirSync(linked);
   writeFileSync(join(outside, "index.html"), "<h1>Secret</h1>");
   symlinkSync(outside, join(linked, "web"));
-  const origin = await start(t, { default: { fetch: async () => new Response() }, frontend: pathToFileURL(`${linked}/`) });
-  assert.equal((await get(origin, "/")).status, 404);
+  assert.equal((await get(await start(t, { ...noop, frontend: pathToFileURL(`${linked}/`) }), "/")).status, 404);
 });
 
 test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
@@ -190,7 +176,7 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
-  const origin = await start(t, { default: { fetch: async () => new Response() } }, { HOLON_PLATFORM: "1" });
+  const origin = await start(t, noop, { HOLON_PLATFORM: "1" });
   const token = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.signature`;
   const caller = "session/reporter";
   for (const headers of [
@@ -261,7 +247,7 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
   assert.deepEqual(received(), asAlice);
 });
 
-test("a signed-in caller's identity ends with the request, a disconnect or its expiry, after which only actAs and asApp call", { timeout: 10000 }, async t => {
+test("a signed-in caller's identity ends with the request, a disconnect or its expiry, while anonymous, off-platform, actAs and asApp calls continue", { timeout: 10000 }, async t => {
   const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
   const { late } = await during(t, signedIn("alice"), async () => ({
@@ -281,6 +267,14 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
   await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /identity has expired/ }));
   await assert.rejects(ping(), /outside an active request/);
   assert.deepEqual(received(), []);
+
+  for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
+    const done = Promise.withResolvers<void>();
+    const { background } = await during(t, headers, async () => ({ background: done.promise.then(() => ping()) }), { variables });
+    done.resolve();
+    await background;
+    assert.deepEqual(received(), asApp);
+  }
 });
 
 test("a call to another app stops when the caller of the request that made it hangs up, unless actAs or asApp made it", { timeout: 10000 }, async t => {
@@ -352,17 +346,6 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
     await Promise.all(waits);
   }, { signal: caller.signal });
   assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
-});
-
-test("an anonymous request's background calls, and any outside Holon, go on after it ends", { timeout: 10000 }, async t => {
-  const { ping, received } = await dependency(t);
-  for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "x-holon-context": context({}) }], [{}, {}]] as const) {
-    const ended = Promise.withResolvers<void>();
-    const { late } = await during(t, headers, async () => ({ late: ended.promise.then(() => ping()) }), { variables });
-    ended.resolve();
-    await late;
-    assert.deepEqual(received(), asApp);
-  }
 });
 
 test("an environment-bound subscription or watch ends with its signed-in request, unless actAs is used", { timeout: 10000 }, async t => {

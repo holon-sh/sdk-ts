@@ -2,8 +2,8 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { HolonFn, Sent } from "./app.js";
-import { downloads } from "./ext/files.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
+import { downloads } from "./ext/files.js";
 import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
@@ -24,7 +24,6 @@ export type TestCallOptions = ToolCallOptions & {
 };
 
 type Input<In> = [In] extends [undefined] ? Record<string, never> : Exclude<In, undefined>;
-
 type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [never]
   ? [input: Input<In>, options?: TestCallOptions]
   : [input?: Input<In>, options?: TestCallOptions];
@@ -39,40 +38,35 @@ export interface TestApp extends Pick<AppClient<Untyped>, "tools">, AsyncDisposa
   close(): Promise<void>;
 }
 
+const identity = { name: "holon-sh/testing", version: "0" };
+
 /** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
 export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
   if (caller) callerIdentifier(caller.app, caller.session);
-  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const context = principal && {
-    iss: principal.issuer ?? "https://issuer.test",
-    sub: principal.subject,
-    client_id: principal.clientId ?? "test",
-    scope: principal.scopes?.join(" ") ?? "",
-    claims: principal.claims,
-    act: principal.actor,
-  };
+  const payload = principal && Buffer.from(JSON.stringify({ principal: {
+    iss: principal.issuer ?? "https://issuer.test", sub: principal.subject,
+    client_id: principal.clientId ?? "test", scope: principal.scopes?.join(" ") ?? "",
+    claims: principal.claims, act: principal.actor,
+  } })).toString("base64url");
   const admitted = {
-    ...(context && { "x-holon-context": [`${part({ alg: "none" })}.${part({ principal: context })}.test`] }),
+    ...(payload && { "x-holon-context": [`eyJhbGciOiJub25lIn0.${payload}.test`] }),
     ...(caller && { "x-holon-caller": [`${caller.session}/${caller.app}`] }),
   };
   const http = createServer({ maxHeaderSize: 65536 }, req => Object.assign(req.headersDistinct, { ...admitted, ...req.headersDistinct }));
   http.on("request", handle({ default: app }, { platform: true }));
-  http.listen(0, "127.0.0.1").unref();
-  await once(http, "listening");
+  await once(http.listen(0, "127.0.0.1").unref(), "listening");
   const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
-  const client = bindApps({ name: "holon-sh/testing", version: "0" }, { app: null }, { app: { endpoint: url } }).app;
+  const { tools } = bindApps(identity, { app: null }, { app: { endpoint: url } }).app;
 
   const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
-    const result = await client.tools.call({ name, arguments: input }, {
-      ...options,
-      ...(confirm !== undefined && {
-        elicit: ({ message }) => {
-          asked = message;
-          return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
-        },
-      }),
-    });
+    if (confirm !== undefined) {
+      options.elicit = ({ message }) => {
+        asked = message;
+        return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
+      };
+    }
+    const result = await tools.call({ name, arguments: input }, options);
     const unexpected = asked !== confirm && `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`;
     if (result.resultType === "input_required" || result.isError) {
       const failed = new ToolCallError("app", name, result);
@@ -81,15 +75,6 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     if (unexpected) throw new Error(unexpected);
     return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
   };
-  const close = async () => {
-    http.closeAllConnections();
-    await new Promise(resolve => http.close(resolve));
-  };
-  return {
-    url,
-    call: call as TestApp["call"],
-    tools: client.tools,
-    close,
-    [Symbol.asyncDispose]: close,
-  };
+  const close = async () => { http.closeAllConnections(); await new Promise(resolve => http.close(resolve)); };
+  return { url, call: call as TestApp["call"], tools, close, [Symbol.asyncDispose]: close };
 }

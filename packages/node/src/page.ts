@@ -5,8 +5,6 @@ import type { ServerExtension, ServerExtensionContext } from "@modelcontextproto
 // An app has one page, so its ui:// URI names no app and survives renaming one.
 const uri = "ui://page";
 
-type ViewMeta = NonNullable<NonNullable<McpUiAppResourceConfig["_meta"]>["ui"]>;
-
 /** An app's page, as the view an MCP Apps host shows with a tool's result. Pass to `new McpServer(info, { extensions: [page] })`. */
 export interface Page extends ServerExtension {
   readonly id: typeof EXTENSION_ID;
@@ -26,7 +24,7 @@ export interface Page extends ServerExtension {
  * server.registerTool("open", { description: "Opens it", _meta: page.meta }, open);
  * ```
  */
-export function createPage(file: URL, ui: ViewMeta = {}): Page {
+export function createPage(file: URL, ui: NonNullable<NonNullable<McpUiAppResourceConfig["_meta"]>["ui"]> = {}): Page {
   return {
     id: EXTENSION_ID,
     meta: { ui: { resourceUri: uri } },
@@ -38,13 +36,9 @@ export function createPage(file: URL, ui: ViewMeta = {}): Page {
 }
 
 async function readPage(file: URL): Promise<string> {
-  const directory = new URL(file);
-  directory.pathname = file.pathname.replace(/\/?$/, "/");
-  const candidates = [new URL("mcp/index.html", directory), new URL("index.html", directory), ...(file.pathname.endsWith("/") ? [] : [file])];
-  for (const candidate of candidates) {
-    try {
-      return await readFile(candidate, "utf8");
-    } catch {}
-  }
+  const dir = new URL(file);
+  dir.pathname = file.pathname.replace(/\/?$/, "/");
+  for (const candidate of [new URL("mcp/index.html", dir), new URL("index.html", dir), ...(file.pathname.endsWith("/") ? [] : [file])])
+    try { return await readFile(candidate, "utf8"); } catch {}
   throw new Error("The app's page has not been built.");
 }

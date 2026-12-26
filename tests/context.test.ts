@@ -8,6 +8,7 @@ const reservedApps = [
   "identity", "mcpb", "v0.1", "llms.txt",
 ] as const;
 const reservedSessions = ["dev", "admin", "console"] as const;
+const withCaller = (caller: Record<string, unknown>) => ({ authInfo: { clientId: "", scopes: [], extra: { caller } } });
 
 test("getContext maps the caller Holon admitted and rejects empty iss/sub or malformed caller labels", () => {
   const claims = { email: "user@example.com", email_verified: true };
@@ -34,30 +35,20 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     [maxApp, maxSession, `dev_${"b".repeat(24)}_${"a".repeat(16)}_596c9750`],
   ] as const) {
     assert.equal(callerIdentifier(app, session), expected);
-    assert.deepEqual(
-      getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session, identifier: "forged" } } } }).caller,
-      { app, session, identifier: expected },
-    );
-    assert.deepEqual(requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), { app, session, identifier: expected });
+    assert.deepEqual(getContext(withCaller({ app, session, identifier: "forged" })).caller, { app, session, identifier: expected });
+    assert.deepEqual(requireCaller(withCaller({ app, session })), { app, session, identifier: expected });
   }
 
   for (const [app, session] of [
-    ["", "production"],
-    ["digest", ""],
-    ["digest", "Production"],
-    ["my_app", "production"],
-    ["-digest", "production"],
-    ["digest-", "production"],
-    ["digest", "-pr"],
-    ["digest", "pr-"],
-    ["b".repeat(50), "production"],
-    ["digest", "a".repeat(64)],
+    ["", "production"], ["digest", ""], ["digest", "Production"], ["my_app", "production"],
+    ["-digest", "production"], ["digest-", "production"], ["digest", "-pr"], ["digest", "pr-"],
+    ["b".repeat(50), "production"], ["digest", "a".repeat(64)],
     ...reservedApps.map(app => [app, "production"] as const),
     ...reservedSessions.map(session => ["digest", session] as const),
   ] as const) {
     assert.throws(() => callerIdentifier(app, session), RangeError);
-    assert.equal(getContext({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }).caller, null);
-    assert.throws(() => requireCaller({ authInfo: { clientId: "", scopes: [], extra: { caller: { app, session } } } }), Error);
+    assert.equal(getContext(withCaller({ app, session })).caller, null);
+    assert.throws(() => requireCaller(withCaller({ app, session })), Error);
   }
   assert.throws(() => requireCaller({}), Error);
 });

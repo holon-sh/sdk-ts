@@ -66,10 +66,7 @@ export async function listen(t: TestContext, http: Server, close: () => Promise<
 export async function serve(t: TestContext, factory: Parameters<typeof createMcpHandler>[0], onRequest?: (req: IncomingMessage) => void) {
   const handler = createMcpHandler(factory, { legacy: "reject" });
   const dispatch = toNodeHandler(handler);
-  const http = createServer((req, res) => {
-    onRequest?.(req);
-    void dispatch(req, res).catch(() => res.destroy());
-  });
+  const http = createServer((req, res) => { onRequest?.(req); void dispatch(req, res).catch(() => res.destroy()); });
   return { handler, endpoint: await listen(t, http, () => handler.close()) };
 }
 
@@ -88,10 +85,7 @@ export async function start(t: TestContext, app: App, variables: Record<string, 
   const saved = process.env;
   process.env = { ...saved, PORT: "0", ...variables };
   const server = await servePages(app).finally(() => { process.env = saved; });
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
