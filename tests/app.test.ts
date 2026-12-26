@@ -617,8 +617,9 @@ const site = new App({
 const open = site.fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
-  const ada = await testApp(createMcpHandler(site.createServer), { principal: { subject: "ada" } });
-  t.after(() => ada.close());
+  const { url, close } = await testApp(createMcpHandler(site.createServer), { principal: { subject: "ada" } });
+  t.after(close);
+  const ada = await connectClient(t, url);
   assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
   assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet ada." } }] });
   const served = async (app: App) => {
