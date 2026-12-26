@@ -50,7 +50,7 @@ test("a client lists event types, and gets an event's occurrences by push and by
   await assert.rejects(take(ended, 1), error => ProtocolError.isInstance(error));
 });
 
-test("an early break leaves a cursor that resumes the subscription without skipping an event", { timeout: 15_000 }, async t => {
+test("an early break leaves a cursor that resumes the subscription without skipping an event, and cancel drops buffered events", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
   const { subscribe } = client();
   const pushed = await subscribe("room.said", { room: "a" }, { delivery: "push" });
@@ -71,20 +71,12 @@ test("an early break leaves a cursor that resumes the subscription without skipp
   const resumedPoll = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: batch.cursor });
   await say("q3");
   assert.deepEqual(await take(resumedPoll, 1), ["q3"]);
-});
 
-test("cancelling a subscription ends it, though its next occurrence has already arrived", { timeout: 10_000 }, async t => {
-  const { client, say } = await rooms(t);
-  const { subscribe } = client();
-  const start = await subscribe("room.said", { room: "a" }, { delivery: "poll" });
-  await say("one");
-  await say("two");
-  start.cancel();
-  // Resuming from before both puts them in one poll's batch, so the second has arrived when the first is read.
-  const subscription = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: start.cursor });
-  const occurrences = subscription[Symbol.asyncIterator]();
-  assert.equal((await occurrences.next()).value.eventId, "one");
-  subscription.cancel();
+  // Resuming from before both puts them in one poll's batch, so cancelling after the first drops the buffered second.
+  const cancelled = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: polled.cursor });
+  const occurrences = cancelled[Symbol.asyncIterator]();
+  assert.equal((await occurrences.next()).value.eventId, "q1");
+  cancelled.cancel();
   assert.equal((await occurrences.next()).done, true);
 });
 

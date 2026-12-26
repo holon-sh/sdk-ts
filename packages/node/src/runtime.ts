@@ -1,14 +1,12 @@
-import { isInputRequiredResult, ProtocolError } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, InputResponses, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
+import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type InputResponses, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall, type IdentityOverride } from "#platform";
 import { events } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
-import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
 import { refusedStart, taskHandle } from "./ext/tasks.client.js";
-import { CHANGES, TAKEN, TASK, ToolCallError } from "./protocol.js";
+import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
+import { CHANGES, TAKEN, TASK, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
-import type { AppClient, AuthProvider, CallMetadata, CallOptions, CreateTaskResult, DetailedTask, HolonApps, OwnApp, Protocol, Returns, SessionClient, Startable, Task, Tool, ToolCall, ToolCallOptions, ToolResult, Untyped, Watchable } from "./protocol.js";
 
 export { NotATask, TaskCancelled, TaskGone, TaskInterrupted, TaskLimitError, TaskTimedOut, ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, EventOccurrence, EventType, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, SubscribeOptions, Subscription, Task, TaskStatus, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
@@ -92,39 +90,37 @@ export function bindApps<const R extends Contracts, B extends Record<string, Bin
 function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
   const { functions, call, tasks } = tools(link, contract);
   const prepare = prepareNamed(link.name);
-  return Object.freeze(Object.assign(Object.create(null), functions, link.hosted || !tasks
-    ? { tools: Object.freeze({ call, prepare }), resources: resources(link, contract) } satisfies SessionClient<Untyped>
+  const boundResources = resources(link, contract);
+  return Object.freeze(Object.assign(Object.create(null), functions, link.hosted
+    ? { tools: Object.freeze({ call, prepare }), resources: boundResources } satisfies SessionClient<Untyped>
     : {
       tools: Object.freeze({
-        list: async (options?: CallOptions) => (await link.connected(options, ({ client }, options) => client.listTools(undefined, patient(options)))).tools,
+        list: async (options?: CallOptions) => (await link.connected(options, ({ client }, opts) => client.listTools(undefined, patient(opts)))).tools,
         call,
         prepare,
       }),
-      tasks,
-      resources: resources(link, contract),
+      tasks: tasks!,
+      resources: boundResources,
       events: events(link, contract),
     } satisfies Protocol<Untyped>));
 }
 
 function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
   const tasks = new TasksClientExtension();
-  return link.connected(options, (_connection, options) => run(tasks, options), tasks);
+  return link.connected(options, (_connection, opts) => run(tasks, patient(opts)), tasks);
 }
 
-const isCreateTaskResult = (value: unknown): value is CreateTaskResult =>
-  typeof value === "object" && value !== null && "resultType" in value && value.resultType === "task";
-
 const HEADER_MISMATCH = -32020;
-
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
+const isCreateTaskResult = (value: WireToolResult): value is CreateTaskResult => "resultType" in value && value.resultType === "task";
 
 function tools(link: Link, contract: Contract | null) {
   const { name } = link;
   const definitions = new Map((contract?.tools ?? []).map(definition => [definition.name, { definition, expectOutput: expect(definition.outputSchema, `structured output from ${name}.${definition.name}`) }]));
   const invoke = async (request: CallMetadata & { name: string; arguments?: Record<string, unknown> }, { elicit, ...given }: ToolCallOptions = {}, acceptTask = false): Promise<ToolResult<unknown> | CreateTaskResult> => {
-    const tool = definitions.get(request.name);
-    if (!tool && contract) throw new Error(`Unknown tool ${name}.${request.name}.`);
     const label = `${name}.${request.name}`;
+    const tool = definitions.get(request.name);
+    if (!tool && contract) throw new Error(`Unknown tool ${label}.`);
     const { readOnlyHint, destructiveHint } = contract?.annotations?.[request.name] ?? {};
     // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
     if (!readOnlyHint && (readOnlyHint ?? destructiveHint) !== undefined) checkCall(label, destructiveHint === false ? "write" : "destructive");
@@ -134,12 +130,6 @@ function tools(link: Link, contract: Contract | null) {
       let next = request;
       let ready = false;
       let refreshed = false;
-      const send = async (): Promise<WireToolResult> => {
-        const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
-        if (!starting) return client.callTool(next, sent);
-        const outcome = await starting.callTool(next, sent);
-        return outcome.kind === "task" ? outcome.task : outcome.result;
-      };
       for (let round = 0; ;) {
         let result: WireToolResult;
         try {
@@ -148,7 +138,9 @@ function tools(link: Link, contract: Contract | null) {
             next = { ...next, arguments: files.args };
             ready = files.ready;
           }
-          result = await send();
+          const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
+          const outcome = starting ? await starting.callTool(next, sent) : undefined;
+          result = outcome ? (outcome.kind === "task" ? outcome.task : outcome.result) : await client.callTool(next, sent);
         } catch (error) {
           if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
             refreshed = true;
@@ -174,11 +166,11 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze({
+  const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
-    get: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.get(taskId, patient(options)) as Promise<DetailedTask>),
-    update: (taskId: string, inputResponses: InputResponses, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.update(taskId, inputResponses, patient(options))),
-    cancel: (taskId: string, options?: CallOptions) => withTasks(link, options, (tasks, options) => tasks.cancel(taskId, patient(options))),
+    get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
+    update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
+    cancel: (taskId, options) => withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts)),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
@@ -194,7 +186,7 @@ function tools(link: Link, contract: Contract | null) {
       }
     };
     const run = async (input: Record<string, unknown> = {}, options?: ToolCallOptions) => returned(await call({ name: toolName, arguments: input }, options));
-    const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(link, tasks, toolName, id, result => {
+    const task = tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(link as EndpointLink, tasks, toolName, id, result => {
       if (!result.isError) expectOutput(result.structuredContent);
       return returned(result);
     }));
@@ -219,21 +211,20 @@ function tools(link: Link, contract: Contract | null) {
 
 function resources(link: Link, contract: Contract | null): SessionClient<Named<Contract>>["resources"] {
   const { name } = link;
-  const resources: Record<string, SessionClient<Named<Contract>>["resources"][string]> = Object.create(null);
+  const bound: Record<string, SessionClient<Named<Contract>>["resources"][string]> = Object.create(null);
   for (const { name: uri, outputSchema } of contract?.resources ?? []) {
     const check = expect(outputSchema, `contents from ${name} ${uri}`);
-    const parse = (result: ReadResourceResult): unknown => {
-      const [content] = result.contents;
+    const read = async (options?: CacheableRequestOptions) => {
+      const { contents: [content] } = await link.session(options, (client, opts) => client.readResource({ uri }, patient(opts)));
       if (!content || !("text" in content)) throw new Error(`Invalid contents from ${name} ${uri}: no text content`);
-      const value = JSON.parse(content.text);
+      const value: unknown = JSON.parse(content.text);
       check(value);
       return value;
     };
-    const read = async (options?: CacheableRequestOptions) => parse(await link.session(options, (client, options) => client.readResource({ uri }, patient(options))));
     const watch = link.hosted ? undefined : watching(link, uri);
-    resources[uri] = Object.freeze({ read, ...(watch && { watch: (options?: { signal?: AbortSignal }) => watch(options => read({ ...options, cacheMode: "bypass" }), options) }) });
+    bound[uri] = Object.freeze({ read, ...(watch && { watch: (options?: { signal?: AbortSignal }) => watch(opts => read({ ...opts, cacheMode: "bypass" }), options) }) });
   }
-  return Object.freeze(resources);
+  return Object.freeze(bound);
 }
 
 const toolCall = (app: string, name: string) => (input: Record<string, unknown> = {}): ToolCall => {

@@ -2,18 +2,19 @@ import type { File } from "../files.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
-export async function base64(file: File): Promise<string> {
-  const bytes = new Uint8Array(await new Response(file.stream()).arrayBuffer());
+function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let start = 0; start < bytes.length; start += 0x8000) binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
   return btoa(binary);
 }
 
-export async function sha256(file: File): Promise<string | undefined> {
+export async function encodeFile(file: File): Promise<{ digest?: string; data?: string }> {
+  const bytes = new Uint8Array(await new Response(file.stream()).arrayBuffer());
   // Browsers leave it out of a page served over plain HTTP from another machine.
-  if (!(crypto as Partial<typeof crypto>).subtle) return undefined;
-  const digest = await crypto.subtle.digest("SHA-256", await new Response(file.stream()).arrayBuffer());
-  return (await base64(new Blob([digest]))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+  const digest = (crypto as Partial<typeof crypto>).subtle
+    ? toBase64(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_")
+    : undefined;
+  return { ...(digest && { digest }), ...(bytes.length && { data: toBase64(bytes) }) };
 }
 
 export function checkCall(): void {}
