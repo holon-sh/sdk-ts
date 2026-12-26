@@ -153,7 +153,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
       );
       res.setHeaders(response.headers);
       closeUnread(req, res);
-      res.writeHead(response.status);
+      res.writeHead(response.status === 499 ? 500 : response.status); // the MCP SDK answers 499 to a call that stopping cut, as if its caller had left
       if (!response.body) {
         res.end();
         return;

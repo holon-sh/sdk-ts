@@ -187,7 +187,7 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
     : { onprogress: () => {}, resetTimeoutOnProgress: true, ...options };
 }
 
-/** Whether an error came from a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
+/** Whether an error came from a function, a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
 export function isPassing(error: unknown): boolean {
   if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
   if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;

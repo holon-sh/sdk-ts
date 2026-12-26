@@ -48,7 +48,7 @@ test("an event source is a read with now, which a call can ask for its position 
     assert.deepEqual([content, structuredContent, isError], [[], { orders: [] }, undefined]);
     return _meta?.[NOW];
   };
-  for (newest of [null, undefined]) assert.deepEqual(await position(), { position: null });
+  assert.deepEqual(await position(), { position: null });
   rows.push({ id: 8, store: "sf" }, { id: 9, store: "la" }, { id: 10, store: "sf" }, { id: 11, store: "sf" });
   newest = 8;
   assert.deepEqual(await position(), { position: "8" });
@@ -60,9 +60,10 @@ test("an event source is a read with now, which a call can ask for its position 
   assert.deepEqual((await ask("noted", {})).structuredContent, { notes: [{ id: 1 }, { id: "a" }] });
 
   const refused = await ask("orderPlaced", { store: "closed" }, { [NOW]: true });
-  assert.deepEqual([refused.isError, refused.content, refused._meta?.["sh.holon/failed"]], [true, [{ type: "text", text: "The store is closed." }], undefined]);
+  assert.deepEqual([refused.isError, refused.content], [true, [{ type: "text", text: "The store is closed." }]]);
+  for (newest of [undefined, "", 1.5, {}]) await assert.rejects(ask("orderPlaced", { store: "sf" }, { [NOW]: true }), { code: -32603 });
   const plain = await ask("stores", {}, { [NOW]: true });
   assert.deepEqual([plain.isError, plain.content], [true, [{ type: "text", text: "stores is not an event source, so it did nothing." }]]);
   rows.unshift({ id: Number.MAX_SAFE_INTEGER + 1, store: "sf" });
-  assert.equal((await ask("orderPlaced", { store: "sf" }))._meta?.["sh.holon/failed"], true);
+  await assert.rejects(ask("orderPlaced", { store: "sf" }), { code: -32603 });
 });
