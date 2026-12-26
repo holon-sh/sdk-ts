@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { json } from "node:stream/consumers";
 import type { TestContext } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, type ClientCapabilities } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { serve as servePages, type App } from "holon-sh/serve";
 
@@ -93,48 +93,4 @@ export async function start(t: TestContext, app: App, variables: Record<string, 
     server.close();
   });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
-interface Kept { status: string; result?: object; error?: object; statusMessage?: string; cancelled?: boolean }
-
-/** What Holon's endpoint does for the tasks of apps, at `/<name>/mcp` over HTTP: it holds one plain call to the app for each task. */
-export async function holon(t: TestContext, apps: Record<string, string>) {
-  const kept = new Map<string, Kept>();
-  const requests: { path: string; method: string; headers: IncomingMessage["headers"] }[] = [];
-  const endpoint = await listen(t, createServer(async (req, res) => {
-    const path = String(req.url);
-    const message = await json(req) as Message & { params?: { taskId?: string; _meta?: Record<string, unknown> } };
-    const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => /^(x-holon-|mcp-|accept$|content-type$)/.test(name)).map(([name, value]) => [name, String(value)]));
-    requests.push({ path, method: message.method, headers: req.headers });
-    const ask = async (body: object, named?: string) => {
-      const response = await fetch(apps[path.split("/")[1]!]!, { method: "POST", headers: { ...headers, ...(named && { "mcp-name": named }) }, body: JSON.stringify(body) });
-      const text = await response.text();
-      return JSON.parse(text.startsWith("{") ? text : text.split("\n").findLast(line => line.startsWith("data: "))!.slice("data: ".length)) as { result?: { isError?: boolean; resultType?: string }; error?: object };
-    };
-    const answer = (body: object) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...body }));
-    const { taskId, _meta: { "sh.holon/task": starting, ..._meta } = {} } = message.params ?? {};
-    const now = { createdAt: "2026-11-26T15:04:05Z", lastUpdatedAt: "2026-11-26T15:04:05Z", ttlMs: null, pollIntervalMs: 20 };
-    if (starting && !(_meta[CLIENT_CAPABILITIES_META_KEY] as ClientCapabilities).extensions?.["io.modelcontextprotocol/tasks"]) return void answer({ error: { code: -32021, message: "Missing the tasks extension" } });
-    if (starting) {
-      const id = `task-${kept.size + 1}`;
-      const task: Kept = { status: "working" };
-      const held = ask({ ...message, params: { ...message.params, _meta: { ..._meta, "sh.holon/run": id } } }).then(answered => {
-        Object.assign(task, answered.error ? { status: "failed", error: answered.error } : task.cancelled && answered.result?.isError ? { status: "cancelled" } : { status: "completed", result: answered.result });
-        return answered;
-      });
-      const early = await Promise.race([held, new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 100))]);
-      if (early && (early.error || early.result?.isError || early.result?.resultType === "input_required")) return void answer(early);
-      kept.set(id, task);
-      return void answer({ result: { resultType: "task", taskId: id, status: "working", ...now } });
-    }
-    const task = kept.get(String(taskId));
-    if (!task) return void answer({ error: { code: -32602, message: "Task not found" } });
-    if (message.method === "tasks/cancel") {
-      task.cancelled = true;
-      return void answer(await ask(message));
-    }
-    const { cancelled, ...state } = task;
-    answer({ result: { resultType: "complete", taskId, ...now, ...state } });
-  }));
-  return { url: new URL(endpoint).origin, kept, requests };
 }

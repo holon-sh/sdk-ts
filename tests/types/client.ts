@@ -1,4 +1,5 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { Task } from "holon-sh/tasks";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string } };

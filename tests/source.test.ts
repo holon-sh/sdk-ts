@@ -32,7 +32,7 @@ const orderPlaced = shop.fn.read(({ store, since }: { store: string; since?: Cur
 const noted = shop.fn.read(({ since }: { since?: Cursor; about?: File & MaxSize<8> }): { id: string | number }[] => (since ? [] : [{ id: 1 }, { id: "a" }]), { now: ({ about }) => new Response(about?.stream()).text() });
 
 /** List the stores. */
-const stores = shop.fn.read((_ctx: Context): { stores: string[] } => ({ stores: ["sf"] }), { task: true });
+const stores = shop.fn.read((_ctx: Context): { stores: string[] } => ({ stores: ["sf"] }));
 
 test("an event source is a read with now, whose rows clients poll as MCP events", { timeout: 10_000 }, async t => {
   t.mock.method(console, "error", () => {});
@@ -42,7 +42,7 @@ test("an event source is a read with now, whose rows clients poll as MCP events"
   assert.deepEqual(tools.map(({ name, _meta }) => [name, _meta?.["sh.holon/fn"]]), [
     ["orderPlaced", { effect: "read", output: "object", confirm: false, now: true }],
     ["noted", { effect: "read", output: "value", confirm: false, now: true }],
-    ["stores", { effect: "read", output: "object", confirm: false, task: true }],
+    ["stores", { effect: "read", output: "object", confirm: false }],
   ]);
   assert.deepEqual(tools[0]!.inputSchema, { type: "object", properties: { store: { type: "string" }, since: { type: "string" } }, required: ["store"], additionalProperties: false });
   const { resources, extensions } = client.getServerCapabilities()!;

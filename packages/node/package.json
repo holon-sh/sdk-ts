@@ -44,6 +44,10 @@
       "types": "./dist/signatures.d.ts",
       "import": "./dist/signatures.js"
     },
+    "./tasks": {
+      "types": "./dist/tasks.d.ts",
+      "import": "./dist/tasks.js"
+    },
     "./testing": {
       "types": "./dist/testing.d.ts",
       "import": "./dist/testing.js"

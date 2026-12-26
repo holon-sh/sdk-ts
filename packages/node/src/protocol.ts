@@ -8,12 +8,6 @@ export type Constraint<K extends string, V extends string | number = "true"> = {
 
 /** The resource whose updates say that something in an app changed. It holds nothing to read. */
 export const CHANGES = "holon://changes";
-/** In the `_meta` of a call, `true` asks for a task or a refusal, never for the result. */
-export const TASK = "sh.holon/task";
-/** In the `_meta` of the call that Holon makes for a task, the task's id. A `tasks/cancel` of it aborts the call's signal, and the call is still answered once the function has returned. */
-export const RUN = "sh.holon/run";
-/** The `data.reason` of the refusal to start as a task what is not one. */
-export const NOT_A_TASK = "not_a_task";
 
 /** Bearer-token or OAuth provider accepted by the MCP transport. */
 export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
@@ -87,38 +81,20 @@ export class ToolError extends Error {
   }
 }
 
-/** Thrown for a task that somebody cancelled, once its function has returned. */
+/** Thrown for a task that its app says is cancelled. */
 export class TaskCancelled extends Error { override name: string = "TaskCancelled"; }
-/** Thrown for a task that was cut before its function returned: the app crashed, a deploy went on without it, or Holon restarted. Nobody runs it again, and what it did before is unknown. */
-export class TaskInterrupted extends Error { override name: string = "TaskInterrupted"; }
-/** Thrown for a task that ran for longer than Holon lets one run, and was cut. */
-export class TaskTimedOut extends TaskInterrupted { override name: string = "TaskTimedOut"; }
-/** Thrown for the id of a task that Holon does not have: it never existed, its result was kept long enough, or someone else started it. */
-export class TaskGone extends Error { override name: string = "TaskGone"; }
-/** Thrown by `start` when too many tasks are running, and for a task whose result is too large to keep. */
-export class TaskLimitError extends Error {
-  override name: string = "TaskLimitError";
-  /** What there was too much of. */
-  readonly limit: "tasks" | "result";
-  constructor(message: string, limit: TaskLimitError["limit"], options?: ErrorOptions) {
-    super(message, options);
-    this.limit = limit;
-  }
-}
-/** Thrown by `start` when the function is not a task, before it runs: its app no longer marks it, or nothing in front of the app keeps tasks. */
-export class NotATask extends Error { override name: string = "NotATask"; }
 
-/** What a task has come to: what its function returned, or what the function last said of its progress. */
+/** What a task has come to: its result, or what its app last said of its progress. */
 export type TaskStatus<Out> = { done: true; value: Out } | { done: false; message?: string };
-/** A function that was started as a task: its id, and what to ask about it. The work goes on whoever holds this. */
+/** A task that a function started: its id, and what to ask about it. The work goes on whoever holds this. */
 export interface Task<Out> {
   /** The task's id, to keep and give to the function's `task` later. */
   readonly id: string;
-  /** Waits for the function and resolves to what it returned, as a plain call of it does. It throws as that call does, and a `TaskCancelled`, `TaskInterrupted` or `TaskGone` for a task that did not get to return. `signal` ends the wait, not the work. */
-  readonly result: (options?: { signal?: AbortSignal }) => Promise<Out>;
+  /** Waits for the task to end and resolves to its result. It throws a `ToolCallError` for a task that failed, a `TaskCancelled` for one that was cancelled, and MCP's `ProtocolError` for one that its app does not know. `signal` ends the wait, not the work, and `timeout` is for each request, not for the wait. */
+  readonly result: (options?: CallOptions) => Promise<Out>;
   /** Asks once, without waiting. It throws what `result` throws. */
   readonly status: (options?: CallOptions) => Promise<TaskStatus<Out>>;
-  /** Asks the work to stop: the function's `signal` aborts. The task is cancelled once the function has returned, and completed when it finished anyway. */
+  /** Asks the app to stop the work, which it may do later or not at all. */
   readonly cancel: (options?: CallOptions) => Promise<void>;
 }
 
@@ -179,7 +155,7 @@ export interface Server {
   subscriptions: object;
   /** Each event's data, by event name. */
   occurrences: object;
-  /** The functions declared with `app.fn` that are marked `task: true`, by name. */
+  /** The functions declared with `app.fn` that start a task, by name. */
   tasks?: object | undefined;
   /** The functions declared with `app.fn.read`, by name. */
   reads?: object | undefined;
@@ -206,9 +182,9 @@ export interface Preparable<I> {
 /** A tool as a function. It resolves to what a function declared with `app.fn` returned, the structured output of any other tool, or the complete MCP result of one without an output schema, and throws a `ToolCallError` for an error result or a question left unanswered. A `File` of holon-sh/files, such as a Blob, at a file argument (x-mcp-file) is sent inline with the files extension, and one the server does not take fails the call before the tool runs. */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
 
-/** What a function marked `task: true` has beside its call. */
+/** What a function that starts a task has beside its call, which starts the task and waits for its `result`. */
 export interface Startable<I, O> {
-  /** Starts the function as a task and resolves once Holon keeps it, which is after the access check and after the function's own question, which `elicit` answers. The work goes on when this caller leaves. Starting twice runs the function twice. Throws a `NotATask` when the server refuses to start a task, and nothing ran. */
+  /** Resolves once the task has started, which is after the function's own question, which `elicit` answers. The work goes on when this caller leaves. */
   readonly start: (...input: [...Input<I>, options?: ToolCallOptions]) => Promise<Task<O>>;
   /** The task that `start` gave this id, without asking whether it exists. */
   readonly task: (id: string) => Task<O>;

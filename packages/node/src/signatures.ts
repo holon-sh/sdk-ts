@@ -122,7 +122,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const app = checker.getMemberInModuleExports(home, "App");
   const fn = app && checker.getTypeOfPropertyOfType(checker.getDeclaredTypeOfSymbol(app), "fn");
   if (!fn) return {};
-
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node) => {
     const file = node.getSourceFile();
@@ -320,9 +319,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return calls.map((call, index) => [call, callees[index]!]);
   };
 
-  function signatureOf(name: string, effect: Effect, call: Ast.CallExpression): Signature | undefined {
+  function signatureOf(name: string, effect: Effect, call: Ast.CallExpression, whole: Ast.CallExpression): Signature | undefined {
     const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
-    const run = brandOf(checker.getTypeAtLocation(call), "run");
+    const made = checker.getTypeAtLocation(whole);
+    const run = brandOf(made, "run");
     const [callable, ...others] = run && !run.isUnionType() ? checker.getSignaturesOfType(run, SignatureKind.Call) : [];
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
     if (!callable || others.length) return void refuse(name, `${declarator} takes one function of (input: { ... }, ctx: Context), with both types written`);
@@ -337,9 +337,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass ${declarator} an ordinary function`);
     const passed = checker.getSymbolAtLocation(argument);
     const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
-    const description = [call.parent, named, declared].map(node => docOf(node, true)).find(Boolean);
+    const description = [whole.parent, named, declared].map(node => docOf(node, true)).find(Boolean);
     if (!description) refuse(name, "needs a doc comment directly above it");
-    const signature: Signature = { description: description ?? "" };
+    const signature: Signature = { description: description ?? "", ...(whole !== call && { task: true }) };
 
     const parameters = callable.getParameters().flatMap((parameter, index) => {
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(callable, index)];
@@ -361,11 +361,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
     }
 
-    const returned = checker.getReturnTypeOfSignature(callable);
-    const result = checker.getAwaitedType(returned) ?? returned;
+    const get = whole !== call && checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(whole.arguments[1]!), "get");
+    const answer = get ? checker.getSignaturesOfType(get, SignatureKind.Call)[0]?.declaration?.resolve(project) : declared;
+    const result = brandOf(made, "output")!;
     const given = present(result);
     if (result === file) signature.file = true;
-    else if (!given.every(isText) && (!ast.isFunctionLike(declared) || !declared.type)) refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
+    else if (!given.every(isText) && (!ast.isFunctionLike(answer) || !answer.type)) refuse(`${name} result`, `write an explicit return type${get ? " on get" : ""} so undeclared fields are never exposed`);
     else if (given.length) {
       const [outputSchema, , value] = objectOf(result, `${name} result`, true);
       Object.assign(signature, { outputSchema, ...(value && { value }) });
@@ -381,9 +382,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     reading = call;
-    const { parent: held } = call;
+    const whole = ast.isCallExpression(call.parent) && call.parent.arguments[1] && brandOf(checker.getTypeAtLocation(call.parent), "task") ? call.parent : call;
+    const { parent: held } = whole;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
-      const signature = signatureOf(held.name.text, effect, call);
+      const signature = signatureOf(held.name.text, effect, call, whole);
       if (signature) found[held.name.text] = signature;
     } else {
       refused.add(`${lineOf(call)}: a function is named by its const, so write it at the top level of the file as export const name = ${call.expression.getText()}(...)`);

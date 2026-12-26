@@ -95,28 +95,40 @@ await apps.chat.resources["chat://messages"].read();
 
 ## Tasks
 
-A call lasts as long as its caller waits. Mark a function `task: true` when its work should be able to go on without the caller:
+A call lasts as long as its caller waits. For work that should go on without the caller, write a function that starts the work and returns an id for it, and put `task` around it to say how to look it up:
 
 ```ts
 // reports/server.ts
 import { App } from "holon-sh/app";
 import type { Context } from "holon-sh/context";
-import { allOrders, upload } from "./orders.ts"; // reports' own code
+import { task, type TaskState } from "holon-sh/tasks";
+import { addExport, findExport, stopExport } from "./exports.ts"; // reports' own table of exports, and the worker that does them
 
 const app = new App();
 export default app;
 
 /** Export a store's orders to a file. */
-export const exportOrders = app.fn.write(
-  async ({ store }: { store: string }, { signal }: Context): Promise<{ url: string }> => {
-    const orders = await allOrders(store, { signal }); // stops when `signal` aborts
-    return upload(orders);
+export const exportOrders = task(
+  app.fn.write(
+    async ({ store }: { store: string }, { principal }: Context): Promise<string> =>
+      addExport(store, principal?.subject), // adds a row for the worker, and returns its random id
+    { destructive: false },
+  ),
+  {
+    get: async (id, { principal }): Promise<TaskState<{ url: string }> | null> => {
+      const row = await findExport(id, principal?.subject);
+      if (!row) return null; // this caller has no such export
+      if (row.error) return { status: "failed", message: row.error };
+      return row.url ? { status: "completed", value: { url: row.url } } : { status: "working", message: `${row.done} orders` };
+    },
+    cancel: (id, { principal }) => stopExport(id, principal?.subject), // optional
   },
-  { destructive: false, task: true },
 );
 ```
 
-The function itself has no task code. `task: true` adds `start` for its callers and takes nothing away, so they can still call it and wait. Here another app does both, and a web page can too. The id that `getExport` and `stopExport` take is the one that `startExport` returned:
+The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it, what a deploy does to the work, and when to forget it. MCP requires an id that nobody can guess, such as one of `crypto.randomUUID()`. The request is over while the work goes on, so the work calls other apps with [`actAs(...)` or `asApp()`](#acting-on-behalf-of-a-user-or-the-app), and `app.changed()` tells [watchers](#watching-a-read) that it has ended.
+
+Callers see a function that returns `{ url }`. They can wait for it, or `start` it and come back with the task's id. Here another app does both, and a web page can too:
 
 ```ts
 // shop/server.ts
@@ -128,16 +140,14 @@ export default app;
 
 /** Export a store's orders and wait for the file. */
 export const exportNow = app.fn.write(
-  async ({ store }: { store: string }): Promise<{ url: string }> => {
-    const { url } = await apps.reports.exportOrders({ store }); // a plain call, held until exportOrders returns
-    return { url };
-  },
+  async ({ store }: { store: string }): Promise<{ url: string }> =>
+    apps.reports.exportOrders({ store }), // starts it, and asks `get` until it has ended
 );
 
 /** Start an export, and answer at once with the id to collect it with. */
 export const startExport = app.fn.write(
   async ({ store }: { store: string }): Promise<{ exportId: string }> => {
-    const run = await apps.reports.exportOrders.start({ store }); // resolves while exportOrders still runs
+    const run = await apps.reports.exportOrders.start({ store });
     return { exportId: run.id };
   },
 );
@@ -153,30 +163,15 @@ export const getExport = app.fn.read(
 
 /** Stop an export. */
 export const stopExport = app.fn.write(
-  async ({ exportId }: { exportId: string }): Promise<void> => {
-    await apps.reports.exportOrders.task(exportId).cancel(); // aborts the `signal` of exportOrders
-  },
+  async ({ exportId }: { exportId: string }): Promise<void> => apps.reports.exportOrders.task(exportId).cancel(),
 );
 ```
 
-The id works for the same person through the same app, in any process.
-
-`result` and `status` throw a `ToolCallError` when the function refused, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
-
-| Error | What happened |
-| --- | --- |
-| `TaskCancelled` | Someone cancelled the task, and the function has returned. |
-| `TaskInterrupted` | A crash, a deploy or a restart cut the task. What it did before is unknown, and nobody runs it again. |
-| `TaskTimedOut` | The task ran for too long. It is also a `TaskInterrupted`. |
-| `TaskGone` | Holon has no such task for you: its result expired, or someone else started it. |
-| `TaskLimitError` | Too many tasks are running (`limit: "tasks"`, from `start`), or the result is too large to keep (`limit: "result"`). |
-| `NotATask` | From `start`: the function is not a task, so nothing ran. |
-
-Holon keeps the tasks, so `start` needs Holon in front of the app. A task runs once and is not a job queue: work that has to survive a deploy belongs in a store or a queue of the app that does it. A task that runs for more than 5 minutes calls other apps with [`actAs(...)` or `asApp()`](#acting-on-behalf-of-a-user-or-the-app).
+A call, `result` and `status` throw a `ToolCallError` for a task that failed, as for a function that refused, and a `TaskCancelled` of `holon-sh/tasks` for one that was cancelled. An MCP client that does not support tasks cannot call such a function.
 
 ## Watching a read
 
-Every function declared with `app.fn.read` can be watched, with nothing added to it. This one is in `reports` too:
+Every function declared with `app.fn.read` can be watched, with nothing added to it, unless it starts a task. This one is in `reports` too:
 
 ```ts
 // reports/server.ts, continued

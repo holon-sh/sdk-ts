@@ -21,9 +21,9 @@ export function peerScopeSignal(identity?: IdentityOverride): AbortSignal | unde
   return request?.authenticated && request.token ? request.signal : undefined;
 }
 
-/** A call for the request's caller stops when that caller hangs up or cancels. One for `actAs` or `asApp` goes on. */
+/** A call for the request's caller stops when that caller hangs up. One for `actAs` or `asApp` goes on. */
 export function peerCallSignal(identity?: IdentityOverride): AbortSignal | undefined {
-  return identity ? undefined : holder.getStore()?.abandoned?.signal;
+  return identity ? undefined : holder.getStore()?.abandoned;
 }
 
 function callerHeaders(identity: IdentityOverride | undefined, request: Answering | undefined): Record<string, string> {

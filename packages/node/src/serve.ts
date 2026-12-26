@@ -135,7 +135,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const gone = new AbortController();
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
-    const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned };
+    const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
     const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.once("close", () => {
