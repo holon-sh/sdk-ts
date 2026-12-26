@@ -1,10 +1,10 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink, type Expect } from "../link.js";
+import { expect, isPassing, retryDelay, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type EndpointLink } from "../link.js";
 import { ToolError } from "../protocol.js";
 import type { CallOptions, EventOccurrence, EventType, Protocol, SubscribeOptions, Subscription, Untyped } from "../protocol.js";
 import type { Contract } from "../runtime.js";
 
-export function events(link: EndpointLink, contract: Contract | null, expect: Expect): Protocol<Untyped>["events"] {
+export function events(link: EndpointLink, contract: Contract | null): Protocol<Untyped>["events"] {
   const { name } = link;
 
   const list = async (options?: CallOptions): Promise<EventType[]> => {
@@ -12,7 +12,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const timeout = options?.timeout !== undefined ? AbortSignal.timeout(Math.max(0, options.timeout)) : undefined;
     const signal = scopedSignal(options?.signal, timeout);
     const ext = new EventsClientExtension();
-    const connection = link.connect(link.endpoint(true), { extensions: [ext] });
+    const connection = link.connect(link.endpoint(true), ext);
     try {
       await untilAborted(connection.ready, signal);
       const { events } = await untilAborted(ext.list(), signal);
@@ -36,7 +36,7 @@ export function events(link: EndpointLink, contract: Contract | null, expect: Ex
     const expired = new AbortController();
     const stopSignal = scopedSignal(signal, scopeSignal, callSignal, expired.signal);
     const ext = new EventsClientExtension();
-    const connection = link.connect(resolved, { extensions: [ext] });
+    const connection = link.connect(resolved, ext);
 
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {

@@ -297,7 +297,7 @@ await serve(await import("./server.ts"));
 
 It serves MCP at `/mcp` and your app's frontend at every other path. It listens on 127.0.0.1:3000 unless you set `PORT` or `HOST`.
 
-On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or after 50 seconds.
+On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or cuts them after 50 seconds, with 3 more to clean up.
 
 ## The caller and the origin
 
