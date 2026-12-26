@@ -1,8 +1,7 @@
 import { context, propagation } from "@opentelemetry/api";
 import { Client, ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, PriorDiscovery, ServerCapabilities, jsonSchemaValidator } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, ClientCapabilities, ClientExtension, JsonSchemaValidator, PriorDiscovery } from "@modelcontextprotocol/client";
 import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
-import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
@@ -12,31 +11,23 @@ import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
 export interface Connection {
   client: Client;
   ready: Promise<void>;
-  capabilities(options?: CallOptions): Promise<ServerCapabilities | undefined>;
-  tasks(): TasksClientExtension;
   close(): Promise<void>;
-}
-
-interface ConnectOptions {
-  extensions?: ClientExtension[];
-  tasks?: boolean;
-  call?: CallOptions;
 }
 
 interface Shared {
   readonly name: string;
-  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. */
-  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  /** Runs with a client and the options to call it with, whose signal also ends with the caller of the request being answered. With `tasks`, it runs at the endpoint that keeps them. */
+  session<T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension): Promise<T>;
 }
 
 export interface HostedLink extends Shared { readonly hosted: true }
 
 export interface EndpointLink extends Shared {
   readonly hosted: false;
-  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, mode?: { tasks?: boolean }): Promise<T>;
+  connected<T>(options: CallOptions | undefined, run: (connection: Connection, options: CallOptions) => Promise<T>, tasks?: ClientExtension): Promise<T>;
   /** The server's endpoint, or with `kept` the one that keeps its tasks and serves its events. */
   endpoint(kept?: boolean): Endpoint;
-  connect(binding: Endpoint, options?: ConnectOptions): Connection;
+  connect(binding: Endpoint, extension?: ClientExtension): Connection;
 }
 
 export type Link = HostedLink | EndpointLink;
@@ -77,15 +68,12 @@ class Transport extends StreamableHTTPClientTransport {
   }
 }
 
-export const schemas: jsonSchemaValidator = new CfWorkerJsonSchemaValidator();
+const schemas = new CfWorkerJsonSchemaValidator();
 
-function connect(identity: Identity, resolved: Endpoint, options?: ConnectOptions): Connection {
-  let setup!: Parameters<ClientExtension["setup"]>[0];
-  const files: ClientExtension = { ...filesExtension, setup: context => filesExtension.setup(setup = context) };
-  const extensions: ClientExtension[] = [files, ...(options?.tasks ? [new TasksClientExtension()] : []), ...(options?.extensions ?? [])];
+function connect(identity: Identity, resolved: Endpoint, extension?: ClientExtension): Connection {
   const client = new Client(
     { name: identity.name, version: identity.version },
-    { capabilities: clientCapabilities, extensions, jsonSchemaValidator: schemas, openTelemetry: true },
+    { capabilities: clientCapabilities, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
   );
   const endpoint = new URL(resolved.endpoint);
   const transport = new Transport(endpoint, {
@@ -95,24 +83,17 @@ function connect(identity: Identity, resolved: Endpoint, options?: ConnectOption
       propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
       return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
     },
-    requestInit: { credentials: "include", redirect: "error", headers: resolved.installationUID ? { "X-Holon-Installation-UID": resolved.installationUID } : {} },
+    requestInit: { credentials: "include", redirect: "error" },
   });
   const ready = client.connect(transport, { prior: peer });
-  const connection: Connection = {
+  return {
     client,
     ready,
-    capabilities: async (call = options?.call) => (await client.discover(call)).capabilities,
-    tasks: () => {
-      const tasks = new TasksClientExtension();
-      tasks.setup({ ...setup, acceptResultType: () => {} });
-      return tasks;
-    },
     close: async () => {
       await transport.close();
       await ready.catch(() => {});
     },
   };
-  return connection;
 }
 
 export function hostedLink(name: string, session: ToolSession): HostedLink {
@@ -120,13 +101,13 @@ export function hostedLink(name: string, session: ToolSession): HostedLink {
 }
 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
-  const connected: EndpointLink["connected"] = async (given, run, mode) => {
+  const connected: EndpointLink["connected"] = async (given, run, tasks) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(mode?.tasks);
+    const resolved = endpoint(tasks !== undefined);
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();
-    const active = connect(identity, resolved, { ...mode, call: options });
+    const active = connect(identity, resolved, tasks);
     try {
       await untilAborted(active.ready, options.signal);
       return await run(active, options);
@@ -137,10 +118,10 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
   return {
     name,
     hosted: false,
-    session: (options, run, mode) => connected(options, (connection, options) => run(connection.client, options, connection), mode),
+    session: (options, run, tasks) => connected(options, (connection, options) => run(connection.client, options, connection), tasks),
     connected,
     endpoint,
-    connect: (resolved, options) => connect(identity, resolved, options),
+    connect: (resolved, extension) => connect(identity, resolved, extension),
   };
 }
 
@@ -197,4 +178,11 @@ export function isPassing(error: unknown): boolean {
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
-export type Expect = (schema: object | undefined, label: string) => (value: unknown) => void;
+export function expect(schema: object | undefined, label: string): (value: unknown) => void {
+  let check: JsonSchemaValidator<unknown> | undefined;
+  return value => {
+    if (!schema) return;
+    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= schemas.getValidator(schema))(value);
+    if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
+  };
+}
