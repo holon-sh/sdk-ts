@@ -33,7 +33,7 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
 export interface TestApp extends Pick<AppClient<Untyped>, "tools">, AsyncDisposable {
   /** The app's MCP endpoint, for any MCP client. An app that requires this one as `reports` calls it there once the test sets `process.env.REPORTS_MCP_URL`. */
   readonly url: string;
-  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it failed. */
+  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it refused. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Stops serving the app. */
   close(): Promise<void>;
@@ -62,7 +62,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
   const client = bindApps({ name: "holon-sh/testing", version: "0" }, { app: null }, { app: { endpoint: url } }).app;
 
-  const call = async ({ name }: HolonFn, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const result = await client.tools.call({ name, arguments: input }, {
       ...options,
@@ -79,7 +79,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return result.structuredContent ?? downloads(result)[0] ?? (result.content.length ? result.content.map(part => ("text" in part ? part.text : "")).join("\n") : undefined);
+    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
   };
   const close = async () => {
     http.closeAllConnections();

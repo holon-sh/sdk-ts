@@ -74,11 +74,16 @@ function inProcess(fetch: typeof globalThis.fetch = (input, init) => shop.fetch(
   return { client, asked };
 }
 
+/** Loops over a watch, and keeps what it picks from each answer. */
+async function keep<T>(answers: AsyncIterable<T>, seen: unknown[], pick: (answer: T) => unknown = answer => answer) {
+  for await (const answer of answers) seen.push(pick(answer));
+}
+
 async function until(done: () => boolean, what: string) {
   for (const began = performance.now(); !done(); await setImmediate()) assert.ok(performance.now() - began < 5000, what);
 }
 
-test("a watched read calls back with each answer that changed, and all watches of a client share one stream", { timeout: 20_000 }, async t => {
+test("a loop over a watched read gets each answer that changed, and all watches of a client share one stream", { timeout: 20_000 }, async t => {
   const stop = fresh(t);
   const listens: string[] = [];
   const origin = await start(t, { default: { fetch: (request, options) => {
@@ -89,14 +94,14 @@ test("a watched read calls back with each answer that changed, and all watches o
   assert.ok(!("watch" in client.place));
   const seen: Record<string, unknown[]> = { sf: [], la: [], total: [] };
   const watches = [
-    client.orders.watch({ store: "sf" }, ({ ids }) => void seen.sf!.push(ids), stop),
-    client.orders.watch({ store: "la" }, async ({ ids }) => void seen.la!.push(ids), stop),
-    client.total.watch({}, count => void seen.total!.push(count), stop),
+    keep(client.orders.watch({ store: "sf" }, stop), seen.sf!, ({ ids }) => ids),
+    keep(client.orders.watch({ store: "la" }, stop), seen.la!, ({ ids }) => ids),
+    keep(client.total.watch({}, stop), seen.total!),
   ];
   await until(() => Object.values(seen).every(({ length }) => length === 1), "first answers");
   await client.place({ id: "sf-1" });
   await until(() => seen.total!.length === 2 && seen.sf!.length === 2, "a write");
-  await assert.rejects(client.place({ id: "sf-lost" }), { name: "ToolCallError" });
+  await assert.rejects(client.place({ id: "sf-lost" }), { code: -32603 });
   await until(() => seen.total!.length === 3 && seen.sf!.length === 3, "a write that failed after it changed something");
   await pause(300);
   placed.push("la-1");
@@ -105,8 +110,8 @@ test("a watched read calls back with each answer that changed, and all watches o
   assert.deepEqual(seen, { sf: [[], ["sf-1"], ["sf-1", "sf-lost"]], la: [[], ["la-1"]], total: ["0", "1", "2", "3"] });
   assert.equal(listens.length, 1);
   stop.abort();
-  assert.deepEqual(await Promise.all(watches), [undefined, undefined, undefined]);
-  await client.orders.watch({ store: "sf" }, () => assert.fail(), { signal: AbortSignal.abort() });
+  await Promise.all(watches);
+  for await (const _ of client.orders.watch({ store: "sf" }, { signal: AbortSignal.abort() })) assert.fail();
 });
 
 test("an app sends the first notice of a change at once, the last always, and one in a quarter of a second", { timeout: 20_000 }, async t => {
@@ -147,15 +152,15 @@ test("an app sends the first notice of a change at once, the last always, and on
   assert.equal(placed.length, 0);
 });
 
-test("a refusal ends a watch and a failure does not, unless it is the first answer", { timeout: 20_000 }, async t => {
+test("a refusal ends a watch and a failure does not, also before the first answer", { timeout: 20_000 }, async t => {
   t.mock.method(console, "error", () => {});
   const stop = fresh(t);
   const { client } = inProcess();
   trouble = new Error("no database");
-  await assert.rejects(client.orders.watch({ store: "sf" }, () => assert.fail(), stop), { name: "ToolCallError", text: /^orders failed/ });
-  trouble = undefined;
   const seen: unknown[] = [];
-  const watch = client.orders.watch({ store: "sf" }, ({ ids }) => void seen.push(ids), stop);
+  const watch = keep(client.orders.watch({ store: "sf" }, stop), seen, ({ ids }) => ids);
+  await until(() => reads === 1, "a first read that fails");
+  trouble = undefined;
   await until(() => seen.length === 1, "the first answer");
   trouble = new Error("no database");
   shop.changed();
@@ -169,9 +174,13 @@ test("a refusal ends a watch and a failure does not, unless it is the first answ
   await assert.rejects(watch, { name: "ToolCallError", data: { code: "forbidden" } });
 
   trouble = undefined;
-  await assert.rejects(client.orders.watch({ store: "sf" }, () => { throw new RangeError("cannot draw this"); }, stop), RangeError);
+  await assert.rejects((async () => { for await (const _ of client.orders.watch({ store: "sf" })) throw new RangeError("cannot draw this"); })(), RangeError);
+  const left = reads;
+  shop.changed();
+  await pause(300);
+  assert.equal(reads, left, "nothing reads for a loop that was left");
   const { client: refused } = inProcess(async () => new Response(null, { status: 403 }));
-  await assert.rejects(refused.orders.watch({ store: "sf" }, () => assert.fail(), stop), { status: 403 });
+  await assert.rejects(keep(refused.orders.watch({ store: "sf" }, stop), seen), { status: 403 });
 });
 
 test("a watch reads again after each reconnect and once a minute, and goes on while its app is away", { timeout: 20_000 }, async t => {
@@ -184,7 +193,7 @@ test("a watch reads again after each reconnect and once a minute, and goes on wh
   });
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const seen: unknown[] = [];
-  void client.orders.watch({ store: "sf" }, ({ ids }) => void seen.push(ids), stop);
+  void keep(client.orders.watch({ store: "sf" }, stop), seen, ({ ids }) => ids);
   await until(() => seen.length === 1, "the first answer");
 
   placed.push("sf-1");
@@ -219,8 +228,8 @@ let opened: Promise<void>[] = [];
 /** Open the board. */
 const open = board.fn.read(async (): Promise<void> => {
   opened = [
-    assert.rejects(dependency.total.watch({}, count => void shown.push(`caller ${count}`)), /after its request has ended without actAs/),
-    asApp().shop.total.watch({}, count => void shown.push(`app ${count}`), { signal: AbortSignal.timeout(2000) }),
+    assert.rejects(keep(dependency.total.watch(), shown, count => `caller ${count}`), /after its request has ended without actAs/),
+    keep(asApp().shop.total.watch({}, { signal: AbortSignal.timeout(2000) }), shown, count => `app ${count}`),
   ];
   await until(() => shown.length === 2, "the first answers");
 });

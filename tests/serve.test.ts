@@ -338,12 +338,13 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
   const tools = ["pack", "count"].map(name => ({ name, inputSchema: { type: "object" } }) as const);
   const { peer } = createApps(identity, { peer: { tools, returns: { pack: "text", count: "text" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
     pack: { task(id: string): { result(): Promise<unknown> } };
-    count: { watch(input: {}, onChange: (count: unknown) => void): Promise<void> };
+    count: { watch(): AsyncIterable<unknown> };
   } };
   const caller = new AbortController();
   await during(t, {}, async () => {
     const read = Promise.withResolvers<unknown>();
-    const waits = [peer.pack.task("1").result(), peer.count.watch({}, read.resolve)].map(wait => assert.rejects(wait, { name: "AbortError" }));
+    const counting = async () => { for await (const count of peer.count.watch()) read.resolve(count); };
+    const waits = [peer.pack.task("1").result(), counting()].map(wait => assert.rejects(wait, { name: "AbortError" }));
     assert.equal(await read.promise, "1");
     while (!asked.includes("tasks/get")) await turn();
     await pause(50);
@@ -377,7 +378,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
   const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "room.said" }] } });
   const { peer } = apps;
   const watch = (onChange = () => {}) => {
-    const watching = peer.resources[uri].watch(onChange);
+    const watching = (async () => { for await (const _ of peer.resources[uri].watch()) onChange(); })();
     watching.catch(() => {});
     return watching;
   };
@@ -440,7 +441,7 @@ test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load
   assert.deepEqual(await exited, [0, null]);
 });
 
-test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds", { timeout: 10000 }, async t => {
+test("on SIGTERM serve ends its clients' streams, answers the call in flight before it exits, and cuts one still running after 50 seconds, with 3 more to clean up", { timeout: 10000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   syncBuiltinESMExports();
   t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
@@ -473,8 +474,10 @@ test("on SIGTERM serve ends its clients' streams, answers the call in flight bef
     assert.deepEqual([signal.aborted, exited.callCount()], [false, 0]);
     if (cut) {
       t.mock.timers.tick(1);
-      await assert.rejects(working);
-      assert.equal(signal.aborted, true);
+      await assert.rejects(working, { status: 500 });
+      for (let turns = 0; turns < 50; turns++) await turn();
+      assert.deepEqual([signal.aborted, exited.callCount()], [true, 0]);
+      t.mock.timers.tick(3_000);
     } else {
       answer.resolve();
       assert.partialDeepStrictEqual(await working, { content: [{ text: "done" }] });

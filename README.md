@@ -91,7 +91,7 @@ await apps.video.tasks.start({ name: "render", arguments: { scene: "intro" } });
 await apps.chat.resources["chat://messages"].read();
 ```
 
-`tools.call` is MCP's `tools/call`: it returns the whole result, with a failed tool as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
+`tools.call` is MCP's `tools/call`: it returns the whole result, with a refusal as a value instead of a thrown error. `tools`, `tasks`, `resources` and `events` always mean these namespaces, so a tool with one of those names has no function: call it with `tools.call`, and prepare it with `tools.prepare({ name, arguments })`. A client's functions are its tools and its four namespaces are objects, so `Object.entries(client).filter(([, value]) => typeof value === "function")` lists the tools.
 
 ## Tasks
 
@@ -160,7 +160,7 @@ export const stopExport = app.fn.write(
 
 The id works for the same person through the same app, in any process.
 
-`result` and `status` throw a `ToolCallError` when the function failed, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
+`result` and `status` throw a `ToolCallError` when the function refused, as a call of it does. Every other ending has its own error in `holon-sh/runtime`:
 
 | Error | What happened |
 | --- | --- |
@@ -187,7 +187,7 @@ export const orders = app.fn.read(
 );
 ```
 
-`watch` calls back with the answer, and again each time the answer is different:
+`watch` gives its answers to loop over, the first at once and another each time the answer is different:
 
 ```ts
 // shop/screen.ts
@@ -195,7 +195,7 @@ import { apps } from "#holon-sh";
 
 /** Prints how many orders a store has, now and after each change, until `signal` aborts. */
 export async function showOrders(store: string, signal: AbortSignal): Promise<void> {
-  await apps.asApp().reports.orders.watch({ store }, ({ orders }) => console.log(`${store}: ${orders.length} orders`), { signal });
+  for await (const { orders } of apps.asApp().reports.orders.watch({ store }, { signal })) console.log(`${store}: ${orders.length} orders`);
 }
 ```
 
@@ -212,7 +212,7 @@ export async function orderPaid(orderId: string): Promise<void> {
 }
 ```
 
-A watch also reads again after a reconnect and once a minute. It goes on when a read fails, and ends with a `ToolCallError` when the function refuses with a `ToolError`.
+A watch also reads again after a reconnect and once a minute. It waits while `reports` is away or a read fails, and throws a `ToolCallError` when the function refuses with a `ToolError`. Leaving the loop ends it. In `server.ts`, call `showOrders` without `await`, because the app serves nothing until that file has loaded.
 
 ## Events
 
@@ -252,7 +252,7 @@ export async function reserveNewOrders(): Promise<void> {
 }
 ```
 
-If the connection drops, the client reconnects and picks up where it left off.
+`subscribe` waits while `reports` is away. If the connection drops, the client reconnects and picks up where it left off.
 
 A server that is not an `App` can register event types with [`EventsExtension`](https://modelcontextprotocol.io) from `@modelcontextprotocol/server/ext/events`:
 
@@ -297,7 +297,7 @@ await serve(await import("./server.ts"));
 
 It serves MCP at `/mcp` and your app's frontend at every other path. It listens on 127.0.0.1:3000 unless you set `PORT` or `HOST`.
 
-On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or after 50 seconds.
+On SIGTERM it takes no more requests and exits once the calls in flight have been answered, or cuts them after 50 seconds, with 3 more to clean up.
 
 ## The caller and the origin
 

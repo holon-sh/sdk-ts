@@ -103,64 +103,53 @@ test("a call whose response stream ends before its result rejects, its outcome u
   await assert.rejects(svc.tools.call({ name: "drop", arguments: {} }), /outcome is unknown/);
 });
 
-test("an endpoint binding sends its installation, and an environment-bound client watches resources through subscriptions", { timeout: 20000 }, async t => {
+test("an endpoint binding reads a resource, and an environment-bound client watches it through subscriptions", { timeout: 20000 }, async t => {
   const summary = z.object({ total: z.number() });
   const uri = "orders://summary";
   let total = 1;
-  const installations: unknown[] = [];
   const resourceServer = (subscribe: boolean) => serve(t, () => {
     const server = new McpServer({ name: "orders", version: "1" }, subscribe ? { capabilities: { resources: { subscribe: true } } } : {});
     server.registerResource("summary", uri, { mimeType: "application/json" }, () => ({ ttlMs: 0, cacheScope: "private", contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ total }) }] }));
     return server;
-  }, req => installations.push(req.headers["x-holon-installation-uid"]));
+  });
   const [live, plain] = await Promise.all([resourceServer(true), resourceServer(false)]);
   const { endpoint } = live;
   const contract = { tools: [], resources: [{ name: uri, outputSchema: z.toJSONSchema(summary) }] } as const;
   const identity = { name: "script", version: "1" };
-  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint, installationUID: "installation-one" } });
+  const bound = bindApps(identity, { orders: contract }, { orders: { endpoint } });
   assert.deepEqual(await bound.orders.resources[uri].read(), { total: 1 });
-  assert.ok(installations.length > 0 && installations.every(value => value === "installation-one"), JSON.stringify(installations));
 
   const seen: unknown[] = [];
-  const arrivals: Array<() => void> = [];
-  const next = () => new Promise<void>(resolve => arrivals.push(resolve));
-  const controller = new AbortController();
   environment(t, { ORDERS_MCP_URL: endpoint });
   const peer = createApps(identity, { orders: contract });
-  const first = next();
-  const watching = peer.orders.resources[uri].watch(value => { seen.push(value); arrivals.shift()?.(); }, { signal: controller.signal });
-  await first;
-  const second = next();
-  total = 2;
-  live.handler.notify.resourceUpdated(uri);
-  await second;
+  for await (const value of peer.orders.resources[uri].watch()) {
+    seen.push(value);
+    if (total === 2) break;
+    total = 2;
+    live.handler.notify.resourceUpdated(uri);
+  }
   assert.deepEqual(seen, [{ total: 1 }, { total: 2 }]);
-  controller.abort();
-  await watching;
 
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch(() => {}));
-
-  const broken = await serve(t, () => {
-    const server = new McpServer({ name: "broken", version: "1" }, { capabilities: { resources: { subscribe: true } } });
-    server.registerResource("summary", uri, { mimeType: "application/json" }, () => { throw new Error("boom"); });
-    return server;
-  });
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { endpoint: broken.endpoint } }).orders.resources[uri].watch(() => {}), /boom/);
+  // A server that gives no notices is read once a minute.
+  for await (const value of bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch()) {
+    assert.deepEqual(value, { total: 2 });
+    break;
+  }
 });
 
-test("a session binding passes a call and its signal to the session, and a custom validator's errors fail a read", async () => {
+test("a session binding passes a call and its signal to the session, and a read rejects contents outside the contract", async () => {
   const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }], resources: [{ name: "orders://summary", outputSchema: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } }] } as const;
   const identity = { name: "checkout", version: "1" };
   const calls: unknown[] = [];
   const controller = new AbortController();
   const session: ToolSession = {
     callTool: async (request, options) => { controller.abort(); calls.push([request, options?.signal?.aborted]); return { content: [] }; },
-    readResource: async request => ({ contents: [{ uri: request.uri, text: '{"total":7}' }] }),
+    readResource: async request => ({ contents: [{ uri: request.uri, text: '{"total":"7"}' }] }),
   };
-  await bindApps(identity, { orders: contract }, { orders: { session } }).orders.get_order({ id: "s" }, { signal: controller.signal });
+  const { orders } = bindApps(identity, { orders: contract }, { orders: { session } });
+  await orders.get_order({ id: "s" }, { signal: controller.signal });
   assert.deepEqual(calls, [[{ name: "get_order", arguments: { id: "s" } }, true]]);
-  const validator = { getValidator: () => () => ({ valid: false as const, data: undefined, errorMessage: "rejected" }) };
-  await assert.rejects(bindApps(identity, { orders: contract }, { orders: { session } }, { validator }).orders.resources["orders://summary"].read(), /rejected/);
+  await assert.rejects(orders.resources["orders://summary"].read(), /Invalid contents from orders orders:\/\/summary/);
 });
 
 test("a prepared call reaches the tool it is handed to as the tool-call object, without a file, and an app's own functions can only be prepared, by name too", async () => {

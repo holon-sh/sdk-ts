@@ -27,7 +27,7 @@ import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, FAILED, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
+import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -173,7 +173,7 @@ interface Fn extends Write {
   write: Write;
 }
 
-/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns text or a file. */
+/** What a function's types say: its description, its schemas, whether it takes a `Cursor`, the most bytes of files a call of it carries, and whether it returns a file, or a value that is no object and is sent as `result`. */
 export interface Signature {
   description: string;
   /** Whether every form of its input takes `since?: Cursor`. */
@@ -181,7 +181,7 @@ export interface Signature {
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
   maxInlineBytes?: number;
-  text?: boolean;
+  value?: boolean;
   file?: boolean;
 }
 
@@ -259,6 +259,7 @@ const sorted = (_: string, value: unknown): unknown =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
 const confirming = Symbol("holon.confirming");
+const crashing = Symbol("holon.crashing");
 
 type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext, server: McpServer) => Promise<true | ToolErrorResult | InputRequiredResult>;
 
@@ -388,7 +389,7 @@ const failure = (message: string): ToolErrorResult => ({ isError: true, content:
 const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
 
-function failed(name: string, error: unknown): ToolErrorResult {
+function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
   try {
     if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
   } catch (unsent) {
@@ -396,7 +397,9 @@ function failed(name: string, error: unknown): ToolErrorResult {
   }
   const reference = crypto.randomUUID();
   console.error(`${name} failed (${reference})\n  ${indented(inspect(error))}`);
-  return { ...failure(`${name} failed. The app's logs have the cause, under ${reference}.`), _meta: { [FAILED]: true } };
+  const message = `${name} failed. The app's logs have the cause, under ${reference}.`;
+  Reflect.get(raw.mcpReq, crashing).error = new ProtocolError(ProtocolErrorCode.InternalError, message);
+  return failure(message);
 }
 
 interface Source {
@@ -436,7 +439,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   if (now && task) throw new TypeError(`${name} has now and task, and an event source is called again for each new row, so it cannot be a task`);
   if (now && effect !== "read") throw new TypeError(`${name}: app.fn.write has no option now, because only a read can be an event source`);
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
-  const { description, inputSchema, outputSchema, maxInlineBytes, text, file } = signature;
+  const { description, inputSchema, outputSchema, maxInlineBytes, value, file } = signature;
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
   const taking = maxInlineBytes ? inputSchema : undefined;
   const source = now && sourceOf(name, now, signature);
@@ -469,7 +472,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       raw.mcpReq.signal.throwIfAborted();
       return await render(await runAs(name, effect, async () => run(...given(input, received), context())));
     } catch (error) {
-      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error);
+      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
   };
 
@@ -484,27 +487,23 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
     },
     _meta: {
       ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { effect, output: outputSchema ? "object" : file ? "file" : text ? "text" : "void", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) },
+      "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) },
     },
   };
   if (!outputSchema) {
-    const answer = answering(returned => {
-      if (file) return embedded(returned as File);
-      if (!text || returned === undefined) return { content: [] };
-      if (typeof returned !== "string") throw new Error(`${name} returned a ${typeof returned}, and its signature says string`);
-      return { content: blocks(returned) };
-    });
+    const answer = answering(returned => (file ? embedded(returned as File) : { content: [] }));
     return server => void server.registerTool(name, config, answer(server));
   }
   const output = fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   const answer = answering(async returned => {
-    const checked = await output["~standard"].validate(wire(declaredOnly(returned, outputSchema) ?? null));
+    const checked = await output["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema) ?? null));
     if (checked.issues) throw new Error(`${name} returned a value its signature does not describe: ${checked.issues[0]?.message}`);
     const lost = source && (checked.value[source.list] as { id: unknown }[]).find(({ id }) => !isPosition(id));
     if (lost) throw new Error(`${name} returned a row whose id is ${inspect(lost.id)}; an id is text or a whole number`);
-    const told = content && blocks(await runAs(`${name}'s content`, "read", () => content(structuredClone(checked.value))));
-    if (told && !isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
-    return { structuredContent: checked.value, ...(told && { content: told }) };
+    const sent = value ? checked.value.result : checked.value;
+    const told = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
+    if (!isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
+    return { structuredContent: checked.value, content: told };
   });
   return server => void server.registerTool(name, { ...config, outputSchema: output }, answer(server));
 }
@@ -608,7 +607,12 @@ export class App implements McpHttpHandler {
         // Whoever keeps tasks in front of the app takes this mark out, so here nobody would answer with a task.
         if (ctx.mcpReq._meta?.[TASK] === true) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `${name} cannot be started as a task here, because only Holon keeps tasks`, { reason: NOT_A_TASK });
         const run = tasks && ctx.mcpReq._meta?.[RUN];
-        const answer = (signal: AbortSignal) => next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal }, asking.has(name) && { [confirming]: true }) });
+        const crash: { error?: Error } = {};
+        const answer = async (signal: AbortSignal) => {
+          const result = await next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal, [crashing]: crash }, asking.has(name) && { [confirming]: true }) });
+          if (crash.error) throw crash.error; // from here, because McpServer makes a result of what a tool throws
+          return result;
+        };
         if (typeof run !== "string") return answer(ctx.mcpReq.signal);
         const caller = holder.getStore()?.abandoned ?? new AbortController();
         runs.set(run, caller);
@@ -675,7 +679,7 @@ export class App implements McpHttpHandler {
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
       };
-      return Object.defineProperty(declared, "name", { value: name });
+      return Object.defineProperties(declared, { name: { value: name }, "~holon.value": { value: signature.value } });
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });

@@ -14,13 +14,13 @@ await remote.tools.list();
 await bare.tools.call({ name: "search", arguments: {} });
 hosted.tools.prepare({ name: "search", arguments: { query: "invoices" } });
 
-await remote.search.watch({ query: "invoices" }, () => {}, { signal: AbortSignal.timeout(1000) });
+for await (const found of remote.search.watch({ query: "invoices" }, { signal: AbortSignal.timeout(1000) })) console.log(found);
 await (await remote.sync.start({})).result();
 
 // @ts-expect-error
 await remote.search.start({ query: "invoices" });
 // @ts-expect-error
-await hosted.search.watch({ query: "invoices" }, () => {});
+hosted.search.watch({ query: "invoices" });
 // @ts-expect-error
 await hosted.sync.start({});
 // @ts-expect-error
