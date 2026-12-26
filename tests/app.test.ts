@@ -186,8 +186,8 @@ test("an app's functions are MCP tools that their types describe", async t => {
   await assert.rejects(ada.call(clearCache, {}, { confirm: "Sure?" }), /did not ask/);
   assert.deepEqual(await ada.call(remove, { id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), { removed: "ada-1" });
 
-  await assert.rejects(ada.call(crash), ({ text }: { text?: string }) => {
-    const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(text ?? "")?.[1];
+  await assert.rejects(ada.call(crash), ({ message }: Error) => {
+    const reference = /^crash failed\. The app's logs have the cause, under ([0-9a-f-]{36})\.$/.exec(message)?.[1];
     const [first, ...rest] = String(logged.mock.calls.at(-1)!.arguments[0]).split("\n");
     assert.equal(first, `crash failed (${reference})`);
     assert.ok(rest.every(line => line.startsWith("  ")), rest.join("\n"));
@@ -256,7 +256,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   t.after(close);
 
   for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, wrongText, told, unsent]) {
-    await assert.rejects(call(failing), { name: "ToolCallError", text: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
+    await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
   assert.ok(reasons.some(line => line.includes('Error: wrong returned a value its signature does not describe: value: Instance type "string" is invalid. Expected "number".\n')), reasons.join("\n"));
@@ -308,7 +308,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
   assert.partialDeepStrictEqual(await ada.tools.call({ ...accepted, inputResponses: { confirm: { action: "decline" } } }), { isError: true }, "a refusal of the earlier question");
   for (const blank of [{ question: " " }, { question: "Go ahead?", typed: " " }]) {
     Object.assign(state, blank);
-    assert.partialDeepStrictEqual(await ada.tools.call(call), { isError: true }, JSON.stringify(blank));
+    await assert.rejects(ada.tools.call(call), { code: -32603 }, JSON.stringify(blank));
   }
   Object.assign(state, { question: "Go ahead?", typed: "users" });
   await asksAgain("a question that now wants text typed", ada, accepted);
