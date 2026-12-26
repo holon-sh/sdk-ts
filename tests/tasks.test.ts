@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import { InsufficientScopeError, ProtocolError, SdkHttpError } from "@modelcontextprotocol/client";
 import { downloads } from "holon-sh/ext/files";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
@@ -213,7 +214,7 @@ test("each way a task ends without a result has its own error", { timeout: 20_00
     [-32025, { limit: "result" }, e => e instanceof TaskLimitError && e.limit === "result"],
     [-32603, { reason: "refused", status: 403 }, e => SdkHttpError.isInstance(e) && e.status === 403],
     [-32603, { reason: "refused", status: 403, challenge: 'Bearer error="insufficient_scope", scope="orders.export"' }, e => e instanceof InsufficientScopeError && e.requiredScope === "orders.export"],
-    [-32001, { status: 403 }, e => ProtocolError.isInstance(e) && e.code === -32001 && (e.data as { status: number }).status === 403],
+    [-32001, { status: 403 }, e => ProtocolError.isInstance(e) && e.code === -32001 && isDeepStrictEqual(e.data, { status: 403 })],
   ];
   for (const [code, data, check] of cases) assert.ok(check(await failed(code, data)), JSON.stringify({ code, data }));
   for (const ask of [() => client.report.task("task-0").status(), () => client.report.task("task-0").result(), () => client.report.task("task-0").cancel()]) {
