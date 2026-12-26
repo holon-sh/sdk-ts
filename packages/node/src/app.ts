@@ -20,15 +20,17 @@ import type {
   ToolErrorResult,
 } from "@modelcontextprotocol/server";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-import { getContext, ToolError, type RequestContext } from "./context.js";
+import { getContext, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { readServerDefaults } from "./manifest.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, type Constraint } from "./protocol.js";
+import { CHANGES, NOT_A_TASK, NOW, RUN, TASK, ToolError, type Constraint } from "./protocol.js";
 import { derive, hashOf, type DerivedBundle } from "./signatures.js";
+
+export { ToolError };
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -94,8 +96,6 @@ export interface Question {
 export function ask(question: string, { typed }: { typed?: string } = {}): Question {
   return { [questionBrand]: true, question, typed };
 }
-
-export { ToolError };
 
 /** Rethrows a `ToolCallError` that has text as a `ToolError` with the same text and data, so that the caller reads what the other app said, and any other error as it is. */
 export function relay(error: unknown): never {

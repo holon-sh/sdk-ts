@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
+import { ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
 export interface AddressClaims {
@@ -82,17 +83,7 @@ export function getContext(context: { authInfo?: Pick<AuthInfo, "clientId" | "sc
   return { principal, caller: copiedCaller, origin: req ? origin(req) : null };
 }
 
-/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
-export class ToolError extends Error {
-  override name: string = "ToolError";
-  readonly data?: Record<string, unknown>;
-  constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
-    super(message, { cause });
-    this.data = data;
-  }
-}
-
-/** Return the calling app from an MCP request context, or throw a `ToolError` when the request was not made by a Holon app. */
+/** Return the calling app from an MCP request context, or throw when the request was not made by a Holon app. */
 export function requireCaller(context: { authInfo?: Pick<AuthInfo, "clientId" | "scopes" | "extra">; req?: Request; requestInfo?: Request } | undefined): Caller {
   const caller = context ? getContext(context).caller : null;
   if (!caller) throw new ToolError("Request has no Holon app caller.");
