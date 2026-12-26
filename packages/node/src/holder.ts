@@ -13,23 +13,15 @@ export interface Answering {
 
 const SERVING_KEY = Symbol.for("holon.servingOnPlatform");
 const globals = globalThis as unknown as Record<symbol, unknown>;
-
 const shared = <T>(name: string) => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
 
 export const holder: AsyncLocalStorage<Answering> = shared("holon.request");
-
 export const EFFECTS = ["read", "write", "destructive"] as const;
 export type Effect = (typeof EFFECTS)[number];
 
-interface Running {
-  name: string;
-  effect: Effect;
-  ended: boolean;
-  within?: Running;
-}
+interface Running { name: string; effect: Effect; ended: boolean; within?: Running }
 
 const running: AsyncLocalStorage<Running> = shared("holon.running");
-
 const live = (call: Running | undefined): Running | undefined => (call?.ended ? live(call.within) : call);
 
 export const refusal = (caller: Pick<Running, "name" | "effect">, called: string, effect: Effect): string | undefined =>
@@ -48,19 +40,19 @@ export function checkCall(called: string, effect: Effect): void {
   if (why) refuse(why);
 }
 
-export function runAs<T>(name: string, effect: Effect, run: () => T | Promise<T>): T | Promise<T> {
-  const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
-  const end = (): void => {
-    call.ended = true;
-    call.within = live(call.within);
-  };
-  let returned: T | Promise<T> | undefined;
+export function after<T>(run: () => T, done: () => void): T {
+  let returned: T | undefined;
   try {
-    returned = running.run(call, run);
-    return returned instanceof Promise ? returned.finally(end) : returned;
+    returned = run();
+    return (returned instanceof Promise ? returned.finally(done) : returned) as T;
   } finally {
-    if (!(returned instanceof Promise)) end();
+    if (!(returned instanceof Promise)) done();
   }
+}
+
+export function runAs<T>(name: string, effect: Effect, run: () => T): T {
+  const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
+  return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); });
 }
 
 const serving = () => (globals[SERVING_KEY] as number | undefined) ?? 0;

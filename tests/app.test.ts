@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
@@ -34,6 +34,12 @@ interface StoredOrder extends Order {
 }
 
 const about = { name: "com.example/orders", version: "0.1.0", description: "Customer orders" };
+const mcpHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+const openClient = async (t: TestContext, app: Parameters<typeof testApp>[0], options?: Parameters<typeof testApp>[1]) => {
+  const client = await testApp(app, options);
+  t.after(() => client.close());
+  return client;
+};
 const lamp = { id: "ada-1", item: "a desk lamp", totalCents: 4500, placedAt: new Date("2026-01-15T10:00:00.000Z") };
 const orders = new Map<string, StoredOrder>();
 
@@ -105,13 +111,10 @@ const token = shop.fn.read(({ mcp }: Context): string => `token: ${mcp.http?.aut
 test("an app's functions are MCP tools that their types describe", async t => {
   const logged = t.mock.method(console, "error", () => {});
   for (const owner of ["ada", "eve"]) orders.set(`${owner}-1`, { ...lamp, id: `${owner}-1`, owner, passwordHash: "hash", ledger: 1n });
-  const ada = await testApp(shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
+  const ada = await openClient(t, shop, { principal: { subject: "ada" }, caller: { session: "s1", app: "web" } });
   await assert.rejects(testApp(shop, { caller: { session: "dev", app: "web" } }), /Caller session must be a non-reserved/);
-  t.after(() => ada.close());
-  const eve = await testApp(shop, { principal: { subject: "eve" } });
-  t.after(() => eve.close());
-  const anonymous = await testApp(shop);
-  t.after(() => anonymous.close());
+  const eve = await openClient(t, shop, { principal: { subject: "eve" } });
+  const anonymous = await openClient(t, shop);
 
   const tools = Object.fromEntries((await ada.tools.list()).map(tool => [tool.name, tool]));
   const order = {
@@ -252,8 +255,7 @@ const when = strange.fn.read((): { at: Date | { label?: string } } => ({ at: new
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, tools, close } = await testApp(strange);
-  t.after(close);
+  const { call, tools } = await openClient(t, strange);
 
   for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
     await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
@@ -273,11 +275,9 @@ test("a result is what its type declares, or a failure that says nothing of it",
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
   const principal = { subject: "ada" };
   const caller = { session: "s1", app: "web" };
-  const ada = await testApp(wiping, { principal, caller });
-  t.after(() => ada.close());
+  const ada = await openClient(t, wiping, { principal, caller });
   const again: typeof import("./fixtures/wipe.ts") = await import(`${import.meta.resolve("./fixtures/wipe.ts")}?again`);
-  const elsewhere = await testApp(again.app, { principal, caller });
-  t.after(() => elsewhere.close());
+  const elsewhere = await openClient(t, again.app, { principal, caller });
 
   const call = { name: "wipe", arguments: { table: "users", rows: { from: 1, to: 2 } } };
   const { requestState } = await ada.tools.call(call) as { requestState?: string };
@@ -293,9 +293,7 @@ test("a confirmation is spent only on the call that was confirmed, by who confir
     ["another session", { principal, caller: { ...caller, session: "s2" } }],
     ["another app", { principal, caller: { ...caller, app: "other" } }],
   ] as const) {
-    const other = await testApp(wiping, options);
-    t.after(() => other.close());
-    await asksAgain(what, other, accepted);
+    await asksAgain(what, await openClient(t, wiping, options), accepted);
   }
   await asksAgain("another server of the app", elsewhere, accepted);
   const receipt = await ada.tools.call({ name: "pay", arguments: {} }) as { requestState?: string };
@@ -356,8 +354,7 @@ const forget = vault.fn.write((): void => void unlocked++, { confirm: (() => {})
 
 test("a caller accepts by typing the text asked for, and is asked nothing when confirm returns null", async t => {
   t.mock.method(console, "error", () => {});
-  const { call, tools, close } = await testApp(vault);
-  t.after(close);
+  const { call, tools } = await openClient(t, vault);
   const asked = await tools.call({ name: "unlock", arguments: {} }) as { requestState?: string };
   assert.partialDeepStrictEqual(asked, {
     inputRequests: { confirm: { params: { message: "Unlock the vault?", requestedSchema: { properties: { confirmation: { type: "string", title: "Type unlock to confirm" } }, required: ["confirmation"] } } } },
@@ -439,8 +436,7 @@ const retire = shelf.fn.write((): void => {
 
 test("a function calls only functions of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call, close } = await testApp(shelf);
-  t.after(close);
+  const { call } = await openClient(t, shelf);
 
   const priceChanged = "is declared read and called reprice, which may be destructive";
   for (const [refused, refusal] of [
@@ -531,8 +527,7 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
   symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
   apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
-  const { call, close } = await testApp(counter);
-  t.after(close);
+  const { call } = await openClient(t, counter);
 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
@@ -575,8 +570,7 @@ const reset = cancelled.fn.write((): void => void (ran = true), {
 
 test("a cancelled call aborts its function's signal, and a confirmed function that has not started never does", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const client = await testApp(cancelled);
-  t.after(() => client.close());
+  const client = await openClient(t, cancelled);
   const cancelling = new AbortController();
   const call = client.call(reset, {}, { confirm: "Reset?", signal: cancelling.signal });
   await waiting.promise;
@@ -602,9 +596,8 @@ test("an app that cannot run is refused when it is made", async t => {
   await new App({ ...about, extensions: [{ id: "com.example/more", setup() {} }] }).createServer().close();
   const logged = t.mock.method(console, "error", () => {});
   const later = new App({ ...about, handler: { maxRequestBodySize: 99 }, setup(_, { request }) { if (request) throw new Error("no database"); } });
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }))).status, 500);
-  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers, body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"${" ".repeat(99)}}` }))).status, 413);
+  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers: mcpHeaders, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }))).status, 500);
+  assert.equal((await later.fetch(new Request("http://app.test/mcp", { method: "POST", headers: mcpHeaders, body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"${" ".repeat(99)}}` }))).status, 413);
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /^com\.example\/orders: Error: no database\n {6}at /);
 });
 
@@ -623,8 +616,7 @@ const site = new App({
 const open = site.fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
-  const { url, close } = await testApp(createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
-  t.after(close);
+  const { url } = await openClient(t, createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
   const ada = await connectClient(t, url);
   assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
   assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet Ada." } }] });
@@ -640,9 +632,8 @@ test("an app serves the page that its directory, file or Page is, and what setup
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
   const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
-  const greeting = await (await fetch(`${origin}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
+  const greeting = await (await fetch(`${origin}/mcp`, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
   assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");

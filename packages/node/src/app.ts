@@ -1,26 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type {
-  CallToolResult,
-  ClientCapabilities,
-  ContentBlock,
-  CreateMcpHandlerOptions,
-  Implementation,
-  InputRequiredResult,
-  JsonSchemaType,
-  JsonSchemaValidator,
-  jsonSchemaValidator,
-  McpHttpHandler,
-  McpRequestContext,
-  McpServerOptions,
-  RequestStateCodec,
-  ServerContext,
-  ToolErrorResult,
-} from "@modelcontextprotocol/server";
+import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { getContext, type RequestContext } from "./context.js";
@@ -28,11 +12,10 @@ import { embedded, filesExtension, received, refusal, unread } from "./ext/files
 import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js";
 import type { File } from "./ext/files.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
-import { checkCall, refuse, runAs, type Effect } from "./holder.js";
-import { readServerDefaults } from "./manifest.js";
+import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolError, type Constraint } from "./protocol.js";
-import { derive, hashOf, type DerivedBundle } from "./signatures.js";
+import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
 
 export { ToolError };
 
@@ -55,18 +38,7 @@ export type MaxLength<N extends number> = Constraint<"maxLength", N>;
 /** Constrains a `string` to match an ECMA-262 regular expression. */
 export type Pattern<S extends string> = Constraint<"pattern", S>;
 /** JSON Schema 2020-12 string formats enforced on the wire. */
-export type StringFormat =
-  | "date-time"
-  | "date"
-  | "time"
-  | "duration"
-  | "email"
-  | "hostname"
-  | "ipv4"
-  | "ipv6"
-  | "uri"
-  | "uri-reference"
-  | "uuid";
+export type StringFormat = "date-time" | "date" | "time" | "duration" | "email" | "hostname" | "ipv4" | "ipv6" | "uri" | "uri-reference" | "uuid";
 /** Constrains a `string` to a known JSON Schema string format. */
 export type Format<F extends StringFormat> = Constraint<"format", F>;
 /** Where a reader of an event source stopped: the `id` of the last row it got, as text. Written as `since?: Cursor`, the parameter of a read that returns the rows after it. */
@@ -75,7 +47,6 @@ export type Cursor = string & Constraint<"cursor">;
 export type MinItems<N extends number> = Constraint<"minItems", N>;
 /** Constrains an array to at most `N` items. */
 export type MaxItems<N extends number> = Constraint<"maxItems", N>;
-
 /** Explicit free-form JSON value. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -90,11 +61,7 @@ export interface Context extends Readonly<RequestContext> {
 const questionBrand: unique symbol = Symbol("holon.question");
 
 /** The question a `confirm` callback asks, made by `ask`. */
-export interface Question {
-  readonly [questionBrand]: true;
-  readonly question: string;
-  readonly typed?: string;
-}
+export interface Question { readonly [questionBrand]: true; readonly question: string; readonly typed?: string }
 
 /** Builds the question a `confirm` callback asks. With `typed`, the caller accepts by typing that text. */
 export function ask(question: string, { typed }: { typed?: string } = {}): Question {
@@ -116,13 +83,9 @@ export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect,
 }
 
 type AppFunction = (() => unknown) | ((input: never, ctx: Context) => unknown);
-
 type FunctionInput<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [] | [Context] ? undefined : P[0]) : never;
-
 type FunctionOutput<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
-
 type Asked = Awaitable<string | Question | null>;
-
 type ConfirmCallback<F> = [FunctionInput<F>] extends [undefined] ? (ctx: Context) => Asked : (input: FunctionInput<F>, ctx: Context) => Asked;
 
 /** What a caller gets of a function's result: a `Date` as its ISO string, constrained types as plain ones, and a file as a `File`. */
@@ -157,27 +120,16 @@ interface Options<F extends AppFunction> {
   page?: boolean | { visibility: ("model" | "app")[] };
   content?: Content<FunctionOutput<F>>;
 }
-
 type Positioned<In, Whole = Exclude<In, undefined>> = "since" extends keyof Whole ? (input: Omit<Whole, "since">, ctx: Context) => Awaitable<string | number | null> : never;
-
-interface ReadOptions<F extends AppFunction> extends Options<F> {
-  now?: Positioned<FunctionInput<F>>;
-}
-
-interface WriteOptions<F extends AppFunction, D extends boolean = boolean> extends Options<F> {
-  destructive?: D;
-  idempotent?: boolean;
-}
-
+type ReadOptions<F extends AppFunction> = Options<F> & { now?: Positioned<FunctionInput<F>> };
+type WriteOptions<F extends AppFunction, D extends boolean = boolean> = Options<F> & { destructive?: D; idempotent?: boolean };
 type Writes<D extends boolean> = [D] extends [false] ? "write" : "destructive";
-
 type Declared<F, E extends Effect> = HolonFn<FunctionInput<F>, FunctionOutput<F>, E, F>;
 
 interface Write {
   <F extends AppFunction, D extends boolean = true>(run: F, options: WriteOptions<F, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
   <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<F, D>): F & Declared<F, Writes<D>>;
 }
-
 interface Fn extends Write {
   read<F extends AppFunction>(run: F, options?: ReadOptions<F>): F & Declared<F, "read">;
   write: Write;
@@ -232,27 +184,16 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 }
 
 type Run = (...args: unknown[]) => unknown;
+type Declaration = WriteOptions<() => unknown> & { confirm?: (...args: unknown[]) => Asked; now?: Run };
 
-interface Declaration extends WriteOptions<() => unknown> {
-  confirm?: (...args: unknown[]) => Asked;
-  now?: (...args: unknown[]) => unknown;
-}
-
-interface Place {
-  file: string;
-  line?: string;
-}
-
-function calledFrom(): Place {
-  const site = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url);
-  const { scriptName = "", lineNumber, columnNumber } = site ?? {};
+function calledFrom() {
+  const { scriptName = "", lineNumber, columnNumber } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url) ?? {};
   return { file: scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName, line: columnNumber ? `${lineNumber}:${columnNumber}` : undefined };
 }
 
-const keyOf = (root: string, file: string): string => relative(root, file).split(sep).join("/");
 const givenBundle = (): DerivedBundle | undefined => Reflect.get(globalThis, Symbol.for("holon.signatures"));
-
 const frozen = new Map<string, { text: string; signatures: Signatures }>();
+const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
 function signaturesOf(file: string): Signatures {
   const given = givenBundle();
@@ -260,17 +201,13 @@ function signaturesOf(file: string): Signatures {
   const text = readFileSync(file, "utf8");
   const held = frozen.get(file);
   if (held?.text === text) return held.signatures;
-  let root = dirname(file);
-  while (!existsSync(join(root, ".holon", "signatures.json")) && dirname(root) !== root) root = dirname(root);
-  const built = join(root, ".holon", "signatures.json");
-  const bundle: DerivedBundle | undefined = existsSync(built) ? JSON.parse(readFileSync(built, "utf8")) : undefined;
-  if (bundle?.hashes?.[keyOf(root, file)] !== hashOf(text)) return derive(file);
-  const signatures = bundle.files[keyOf(root, file)]!;
-  frozen.set(file, { text, signatures });
-  return signatures;
+  const root = findUp(dirname(file), ".holon", "signatures.json");
+  const bundle: DerivedBundle | undefined = root ? JSON.parse(readFileSync(join(root, ".holon", "signatures.json"), "utf8")) : undefined;
+  const key = root && keyOf(root, file);
+  if (!key || bundle?.hashes?.[key] !== hashOf(text)) return derive(file);
+  const signatures = bundle.files[key]!;
+  return frozen.set(file, { text, signatures }), signatures;
 }
-
-const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
 function signatureHere(): [name: string, signature: Signature] {
   const { file, line } = calledFrom();
@@ -289,11 +226,9 @@ const sorted = (_: string, value: unknown): unknown =>
 const confirming = Symbol("holon.confirming");
 const crashing = Symbol("holon.crashing");
 
-type Confirm = (name: string, input: unknown, asked: Question, raw: ServerContext, server: McpServer) => Promise<true | ToolErrorResult | InputRequiredResult>;
-
-function confirmations(): Confirm {
+function confirmations() {
   let codec: RequestStateCodec<string> | undefined;
-  return async (name, input, { question, typed }, raw, { server }) => {
+  return async (name: string, input: unknown, { question, typed }: Question, accepted: boolean, raw: ServerContext, { server }: McpServer) => {
     codec ??= createRequestStateCodec<string>({
       key: crypto.getRandomValues(new Uint8Array(32)),
       bind: ({ http = {} }) => {
@@ -301,12 +236,10 @@ function confirmations(): Confirm {
         return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller]);
       },
     });
-    const call = new TextEncoder().encode(JSON.stringify([name, input, question, typed], sorted));
-    const current = Buffer.from(await crypto.subtle.digest("SHA-256", call)).toString("base64url");
+    const current = hashOf(JSON.stringify([name, input, question, typed], sorted));
     const state = raw.mcpReq.requestState<unknown>();
     const asked = typeof state === "string" ? await codec.verify(state, raw).catch(() => undefined) : undefined;
-    const answer = inputResponse(raw.mcpReq.inputResponses, "confirm");
-    if (asked === current && answer.kind === "elicit") {
+    if (asked === current && accepted) {
       const sent = raw.mcpReq.inputResponses?.confirm;
       const content = sent instanceof Object && "content" in sent ? sent.content : undefined;
       if (isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
@@ -315,27 +248,24 @@ function confirmations(): Confirm {
     const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined = raw.mcpReq.envelope;
     const { elicitation } = ((server.getNegotiatedProtocolVersion() ?? "") < "2026-07-28" ? server.getClientCapabilities() : envelope?.[CLIENT_CAPABILITIES_META_KEY]) ?? {};
     if (!elicitation || (elicitation.url && !elicitation.form)) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-    const properties: Record<string, { type: "string"; title: string }> = typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } };
     return inputRequired({
-      inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
+      inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties: typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } }, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
       requestState: await codec.mint(current, raw),
     });
   };
 }
 
-function wire(value: unknown): unknown {
-  return JSON.parse(
-    JSON.stringify(value, function (this: Record<string, unknown>, key: string, member: unknown) {
-      if (typeof member === "number" && !Number.isFinite(member)) throw new Error(`${key} is ${member}, which is not JSON`);
-      if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
-      if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
-      return member;
-    }),
-  );
-}
+const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value, function (this: Record<string, unknown>, key, member) {
+  if (typeof member === "number" && !Number.isFinite(member)) throw new Error(`${key} is ${member}, which is not JSON`);
+  if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
+  if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
+  return member;
+}));
 
 const validator = new CfWorkerJsonSchemaValidator();
 const branches = new WeakMap<object, JsonSchemaValidator<unknown>>();
+const deref = (schema: JsonSchemaType, defs: JsonSchemaType["$defs"]) => defs?.[schema.$ref!.slice("#/$defs/".length)];
+const propOf = ({ properties = {}, additionalProperties }: JsonSchemaType, key: string) => (Object.hasOwn(properties, key) ? properties[key] : additionalProperties);
 
 const readable = (message: string): string =>
   message
@@ -347,18 +277,12 @@ const readable = (message: string): string =>
 const explaining: jsonSchemaValidator = {
   getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
     const check = validator.getValidator<T>(schema);
-    return value => {
-      const checked = check(value);
-      return checked.valid ? checked : { ...checked, errorMessage: readable(checked.errorMessage) };
-    };
+    return value => { const checked = check(value); return checked.valid ? checked : { ...checked, errorMessage: readable(checked.errorMessage) }; };
   },
 };
 
-function checkOf(branch: JsonSchemaType, defs: JsonSchemaType["$defs"]): JsonSchemaValidator<unknown> {
-  const check = branches.get(branch) ?? validator.getValidator({ ...branch, $defs: defs });
-  branches.set(branch, check);
-  return check;
-}
+const checkOf = (branch: JsonSchemaType, defs: JsonSchemaType["$defs"]) =>
+  branches.get(branch) ?? branches.set(branch, validator.getValidator({ ...branch, $defs: defs })).get(branch)!;
 
 const holds = (whole: unknown, part: unknown): boolean =>
   isDeepStrictEqual(whole, part) ||
@@ -367,11 +291,10 @@ const holds = (whole: unknown, part: unknown): boolean =>
 
 function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaType["$defs"] = schema.$defs): unknown {
   const reduced = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? declaredOnly(member, held, defs) : member);
-  if (schema.$ref) return reduced(value, defs?.[schema.$ref.slice("#/$defs/".length)]);
+  if (schema.$ref) return reduced(value, deref(schema, defs));
   if (schema.anyOf) {
     if (value === undefined) return value;
-    const fitting: unknown[] = [];
-    const reasons: string[] = [];
+    const fitting: unknown[] = [], reasons: string[] = [];
     for (const branch of schema.anyOf) {
       if (typeof branch !== "object") continue;
       try {
@@ -383,37 +306,30 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
         reasons.push(error instanceof Error ? error.message : String(error));
       }
     }
-    if (!fitting.length) throw new Error(`a value fits no type of its union: ${reasons.join("; ")}`);
     const fullest = fitting.find(sent => fitting.every(other => holds(sent, other)));
     if (fullest !== undefined) return fullest;
-    throw new Error("ambiguous union result with multiple matching branches; add a discriminant or return only declared fields");
+    throw new Error(fitting.length ? "ambiguous union result with multiple matching branches; add a discriminant or return only declared fields" : `a value fits no type of its union: ${reasons.join("; ")}`);
   }
   if (Array.isArray(value)) return schema.type === "array" ? value.map(item => reduced(item, schema.items)) : value;
   if (schema.type !== "object" || typeof value !== "object" || value === null || value instanceof Date) return value;
-  const { properties = {}, additionalProperties } = schema;
-  const kept: [string, unknown][] = [];
-  for (const [key, member] of Object.entries(value)) {
-    const held = Object.hasOwn(properties, key) ? properties[key] : additionalProperties;
-    if (held) kept.push([key, reduced(member, held)]);
-  }
-  return Object.fromEntries(kept);
+  return Object.fromEntries(Object.entries(value).flatMap(([key, member]) => {
+    const held = propOf(schema, key);
+    return held ? [[key, reduced(member, held)]] : [];
+  }));
 }
 
 function withFiles(value: unknown, schema: JsonSchemaType, take: (file: FileInput, rules: FileRules) => unknown, defs: JsonSchemaType["$defs"] = schema.$defs): unknown {
   const within = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? withFiles(member, held, take, defs) : member);
-  if (schema.$ref) return within(value, defs?.[schema.$ref.slice("#/$defs/".length)]);
+  if (schema.$ref) return within(value, deref(schema, defs));
   if (schema.anyOf) return within(value, schema.anyOf.find(branch => typeof branch === "object" && checkOf(branch, defs)(value).valid));
   if ("x-mcp-file" in schema) return take(value as FileInput, schema["x-mcp-file"] as FileRules);
   if (Array.isArray(value)) return value.map(item => within(item, schema.items));
   if (typeof value !== "object" || value === null) return value;
-  const { properties = {}, additionalProperties } = schema;
-  return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, within(member, Object.hasOwn(properties, key) ? properties[key] : additionalProperties)]));
+  return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, within(member, propOf(schema, key))]));
 }
 
 const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value === "string" ? [{ type: "text", text: value }] : value);
-
 const failure = (message: string): ToolErrorResult => ({ isError: true, content: blocks(message) });
-
 const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
 
@@ -435,18 +351,10 @@ function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResu
   return failure(crash.message);
 }
 
-interface Source {
-  list: string;
-  /** The schema of its rows. */
-  row: JsonSchemaType;
-  now: (...args: unknown[]) => unknown;
-}
-
 /** The request that polls an event source, which the events extension does not pass on. */
 const polling = new AsyncLocalStorage<ServerContext>();
 /** The cursor before the first row. Every other cursor is the id of a row. */
 const START = "start";
-
 /** Whether a schema allows only strings and numbers. */
 function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   if (typeof schema !== "object") return false;
@@ -455,12 +363,11 @@ function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
 }
 
-function sourceOf(name: string, now: Source["now"], { cursor, outputSchema }: Signature): Source {
+function sourceOf(name: string, now: Run, { cursor, outputSchema }: Signature) {
   if (!cursor) throw new TypeError(`${name} has now, so it takes the place to go on from as since?: Cursor`);
-  const members = Object.entries(outputSchema?.properties ?? {});
-  const lists = members.filter(([, held]) => typeof held === "object" && held.type === "array");
-  const [[list, { items }] = ["", {}]] = lists as [string, JsonSchemaType][];
-  const row = typeof items === "object" && items.$ref ? outputSchema?.$defs?.[items.$ref.slice("#/$defs/".length)] : items;
+  const lists = Object.entries(outputSchema?.properties ?? {}).filter(([, held]) => typeof held === "object" && held.type === "array") as [string, JsonSchemaType][];
+  const [[list, { items }] = ["", {}]] = lists;
+  const row = typeof items === "object" && items.$ref ? deref(items, outputSchema?.$defs) : items;
   const id = typeof row === "object" && row.required?.includes("id") && row.properties?.id;
   const [always, ...others] = outputSchema?.required ?? [];
   if (lists.length !== 1 || always !== list || others.length) throw new TypeError(`${name} has now, so it always returns one list and requires nothing beside it, such as { orders: Order[] }`);
@@ -469,10 +376,9 @@ function sourceOf(name: string, now: Source["now"], { cursor, outputSchema }: Si
 }
 
 const contextOf = (raw: ServerContext): Context => ({ ...getContext(raw.http ?? {}), signal: raw.mcpReq.signal, mcp: raw });
-
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
-function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: Confirm, events: EventsExtension, tasks: Map<string, TaskSource>): { register: (server: McpServer) => void; start: (tasks: Tasks<unknown>) => void } {
+function tool(name: string, effect: Effect, run: Run, options: Declaration, signature: Signature, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, events: EventsExtension, tasks: Map<string, TaskSource>): { register: (server: McpServer) => void; start: (tasks: Tasks<unknown>) => void } {
   const { title, content, destructive, idempotent, confirm, now, page: shown, ...unknown } = options;
   if (now && effect !== "read") throw new TypeError(`${name}: app.fn.write has no option now, because only a read can be an event source`);
   for (const option in unknown) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${option}`);
@@ -480,48 +386,14 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
   const taking = maxInlineBytes ? inputSchema : undefined;
   const source = now && sourceOf(name, now, signature);
-
-  const given = (value: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? withFiles(value, taking, take) : value] : []);
+  const given = (arg: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? withFiles(arg, taking, take) : arg] : []);
   const checkFiles = (input: unknown) => {
+    if (!taking) return;
     const files: [FileInput, FileRules][] = [];
-    if (taking) withFiles(input, taking, (...each) => files.push(each));
+    withFiles(input, taking, (...each) => files.push(each));
     const refused = refusal(files);
     if (refused) throw new ToolError(`${name} did nothing: ${refused}.`);
   };
-  const answering = <R>(render: (returned: unknown) => Awaitable<R>) => (server: McpServer) => async (input: unknown, raw: ServerContext): Promise<R | ToolErrorResult | InputRequiredResult> => {
-    try {
-      checkFiles(input);
-      const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
-      if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
-      const returned = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...given(structuredClone(input), unread), contextOf(raw))) : null;
-      if (returned === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
-      if (returned !== null) {
-        const asked = typeof returned === "string" ? ask(returned) : returned;
-        if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
-        const settled = await confirmed(name, input, asked, raw, server);
-        if (settled !== true) return settled;
-      }
-      raw.mcpReq.signal.throwIfAborted();
-      return await render(await runAs(name, effect, async () => run(...given(input, received), contextOf(raw))));
-    } catch (error) {
-      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
-    }
-  };
-
-  const config = {
-    ...(title && { title }),
-    description,
-    inputSchema: fromJsonSchema(inputSchema ?? { type: "object", properties: {}, additionalProperties: false }, explaining),
-    annotations: {
-      readOnlyHint: effect === "read",
-      ...(effect !== "read" && { destructiveHint: effect === "destructive" }),
-      ...(idempotent !== undefined && { idempotentHint: idempotent }),
-    },
-  };
-  const meta = () => ({
-    ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-    "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(tasks.has(name) && { task: true }), ...(source && { now: true }) },
-  });
   const output = outputSchema && fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   const checked = async (returned: unknown) => {
     const wired = await output!["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema!) ?? null));
@@ -583,17 +455,44 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       cancel: (id, raw) => asking("cancel", "destructive", async () => task.cancel?.(id, contextOf(raw))),
     });
   };
-  const answer = answering(returned => (tasks.has(name) ? created(name, returned) : render(returned, content)));
-  return { start, register: server => void server.registerTool(name, { ...config, _meta: meta(), ...(output && { outputSchema: output }) }, answer(server)) };
+  const config = {
+    ...(title && { title }),
+    description,
+    inputSchema: fromJsonSchema(inputSchema ?? { type: "object", properties: {}, additionalProperties: false }, explaining),
+    ...(output ? { outputSchema: output } : {}),
+    annotations: { readOnlyHint: effect === "read", ...(effect !== "read" && { destructiveHint: effect === "destructive" }), ...(idempotent !== undefined && { idempotentHint: idempotent }) },
+  };
+  const metaOf = (task: boolean) => ({ ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }), "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(task && { task }), ...(source && { now: true }) } });
+  const register = (server: McpServer) => void server.registerTool(name, { ...config, _meta: metaOf(tasks.has(name)) }, async (input: unknown, raw: ServerContext) => {
+    try {
+      checkFiles(input);
+      const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
+      if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
+      const askedFor = confirm ? await runAs(`${name}'s confirm`, "read", () => confirm(...given(structuredClone(input), unread), contextOf(raw))) : null;
+      if (askedFor === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
+      if (askedFor !== null) {
+        const asked = typeof askedFor === "string" ? ask(askedFor) : askedFor;
+        if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
+        const settled = await confirmed(name, input, asked, Boolean(answer && answer.kind === "elicit"), raw, server);
+        if (settled !== true) return settled;
+      }
+      raw.mcpReq.signal.throwIfAborted();
+      const returned = await runAs(name, effect, async () => run(...given(input, received), contextOf(raw)));
+      return await (tasks.has(name) ? created(name, returned) : render(returned, content));
+    } catch (error) {
+      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
+    }
+  });
+  return { start, register };
 }
 
 function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: URL } {
   if (typeof page === "string") throw new TypeError('page must be a file URL, such as new URL("./dist/", import.meta.url), or a Page of createPage');
   if (!(page instanceof URL)) return { page };
   if (page.protocol !== "file:") throw new TypeError("page URL must use the file: protocol");
-  if (/\.html?$/i.test(page.pathname)) return { page: createPage(page), frontend: new URL("./", page) };
-  const frontend = new URL(page.href.replace(/\/?$/, "/"));
-  return { page: createPage(frontend), frontend };
+  const html = /\.html?$/i.test(page.pathname);
+  const frontend = new URL(html ? "./" : page.href.replace(/\/?$/, "/"), page);
+  return { page: createPage(html ? page : frontend), frontend };
 }
 
 /**
@@ -651,12 +550,8 @@ export class App implements McpHttpHandler {
     const given = givenBundle();
     const written = given ? given.servers?.[keyOf(process.cwd(), file)] : readServerDefaults(file);
     const identity = {
-      name: name ?? written?.name ?? "",
-      version: version ?? written?.version ?? "",
-      description: description ?? written?.description ?? "",
-      title: title ?? written?.title,
-      websiteUrl: websiteUrl ?? written?.websiteUrl,
-      icons,
+      name: name ?? written?.name ?? "", version: version ?? written?.version ?? "", description: description ?? written?.description ?? "",
+      title: title ?? written?.title, websiteUrl: websiteUrl ?? written?.websiteUrl, icons,
     };
     const missing = (["name", "version", "description"] as const).filter(key => !identity[key].trim());
     if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
@@ -664,11 +559,8 @@ export class App implements McpHttpHandler {
     const confirmed = confirmations();
     const tools = new Map<string, (server: McpServer) => void>();
     const events = extensions.find(each => each instanceof EventsExtension) ?? new EventsExtension({ maxSubscriptions: Number.MAX_SAFE_INTEGER });
-    let sources = false;
-    const tasks = new Map<string, TaskSource>();
-    let reads = false;
-    const asking = new Set<string>();
-    const taking = new Map<string, number>();
+    const asking = new Set<string>(), taking = new Map<string, number>(), tasks = new Map<string, TaskSource>();
+    let reads = false, sources = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
@@ -693,53 +585,41 @@ export class App implements McpHttpHandler {
       if (!tools.size && !setup && !page && !extensions.length) throw new Error(`${identity.name} has no functions; declare them with app.fn, and import the files that do where the app is default-exported`);
       return serve(request);
     };
-    let resting = false;
-    let missed = false;
+    let resting = false, missed = false;
     // Each notice costs one read for each watcher, so the changes within a quarter of a second share one.
     this.changed = () => {
       missed = resting;
       if (resting) return;
       resting = true;
-      setTimeout(() => {
-        resting = false;
-        if (missed) this.changed();
-      }, 250).unref();
+      setTimeout(() => { resting = false; if (missed) this.changed(); }, 250).unref();
       this.notify.resourceUpdated(CHANGES);
     };
-    const changing = (run: Run): Run => (...args) => {
-      let returned: unknown;
-      try {
-        returned = run(...args);
-        return returned instanceof Promise ? returned.finally(this.changed) : returned;
-      } finally {
-        if (!(returned instanceof Promise)) this.changed();
-      }
-    };
+    const changing = (run: Run): Run => (...args) => after(() => run(...args), this.changed);
     const declare = (read: boolean, given: Run, options: Declaration = {}): Run => {
-      const run = read ? given : changing(given);
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       // The query of some database clients is no Promise and runs when it is awaited, which a tool call always does and an app that calls the function may not.
       const { register, start } = tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, events, tasks);
       if (signature.maxInlineBytes) {
+        const encoded = 4 * Math.ceil(signature.maxInlineBytes / 3);
+        const needed = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE + encoded;
+        if (needed <= encoded) throw new TypeError(`${name} takes ${signature.maxInlineBytes} bytes of files in a call, ${encoded} in base64, and the handler of its app has a maxRequestBodySize of ${needed}; raise that, or lower MaxSize or MaxItems`);
         taking.set(name, signature.maxInlineBytes);
-        const encoded = 4 * Math.ceil(Math.max(...taking.values()) / 3);
-        const { maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE + encoded } = serving;
-        if (maxRequestBodySize <= encoded) throw new TypeError(`${name} takes ${signature.maxInlineBytes} bytes of files in a call, ${encoded} in base64, and the handler of its app has a maxRequestBodySize of ${maxRequestBodySize}; raise that, or lower MaxSize or MaxItems`);
-        handlers.unshift(served({ bus: this.bus, maxRequestBodySize }));
+        if (needed > maxBody) handlers.unshift(served({ bus: this.bus, maxRequestBodySize: (maxBody = needed) }));
       }
       register(first);
       reads ||= read;
       sources ||= Boolean(options.now);
-      tools.set(name, register);
       if (options.confirm) asking.add(name);
-      const declared: Run = (...args) => {
-        if (asking.has(name)) refuse(`${name} asks its caller first, so it runs only as a tool call`);
+      tools.set(name, register);
+      const run = read ? given : changing(given);
+      const declared = Object.defineProperties((...args: unknown[]) => {
+        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);
         return runAs(name, effect, () => run(...args));
-      };
+      }, { name: { value: name }, "~holon.value": { value: signature.value } });
       starting.set(declared, start);
-      return Object.defineProperties(declared, { name: { value: name }, "~holon.value": { value: signature.value } });
+      return declared;
     };
     this.fn = Object.assign(declare.bind(undefined, false), { read: declare.bind(undefined, true), write: declare.bind(undefined, false) }) as Fn;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
