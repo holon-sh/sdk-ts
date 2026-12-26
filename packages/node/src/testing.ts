@@ -43,16 +43,15 @@ export interface TestApp extends Pick<AppClient<Untyped>, "tools">, AsyncDisposa
 export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
   if (caller) callerIdentifier(caller.app, caller.session);
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const context = principal && {
-    iss: principal.issuer ?? "https://issuer.test",
-    sub: principal.subject,
+  const body = principal && {
+    sub_id: { format: "iss_sub", iss: principal.issuer ?? "https://issuer.test", sub: principal.subject },
     client_id: principal.clientId ?? "test",
     scope: principal.scopes?.join(" ") ?? "",
-    claims: principal.claims,
     act: principal.actor,
+    tctx: { claims: principal.claims },
   };
   const admitted = {
-    ...(context && { "x-holon-context": [`${part({ alg: "none" })}.${part({ principal: context })}.test`] }),
+    ...(body && { "txn-token": [`${part({ alg: "none" })}.${part(body)}.test`] }),
     ...(caller && { "x-holon-caller": [`${caller.session}/${caller.app}`] }),
   };
   const http = createServer({ maxHeaderSize: 65536 }, req => Object.assign(req.headersDistinct, { ...admitted, ...req.headersDistinct }));

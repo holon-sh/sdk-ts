@@ -138,7 +138,7 @@ const report = album.fn.write((input: Report): void => {});
 const find = album.fn.read((input: Search | { like: File & MaxSize<4> }): void => {});
 
 /** Export a page. */
-const print = album.fn.read(({ bytes }: { bytes: number }): File => new Blob([new Uint8Array(bytes)]));
+const print = album.fn.read(({ bytes }: { bytes: number }): File => (bytes ? new Blob([new Uint8Array(bytes)]) : Object.assign(new Blob([]), { stream(): never { throw new Error("no paper"); } })));
 
 /** Say how many calls ran. */
 const count = album.fn.read((): { ran: number } => ({ ran }));
@@ -193,6 +193,8 @@ test("a returned file is embedded in the result, whatever its size", async t => 
   ]);
   const { type, size, stream } = await client.call(print, { bytes: 9_000_000 });
   assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
+  t.mock.method(console, "error", () => {});
+  await assert.rejects(client.call(print, { bytes: 0 }), /print failed\. The app's logs have the cause/);
 });
 
 test("an app takes the most bytes of files that one of its functions declares, beside the other arguments, and no more", async t => {

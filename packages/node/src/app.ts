@@ -190,18 +190,19 @@ function signatureHere(): [name: string, signature: Signature] {
 const sorted = (_: string, value: unknown): unknown =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
-const callerKey = (http: Parameters<typeof getContext>[0] = {}): string => {
-  const { principal, caller } = getContext(http);
-  return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller], sorted);
-};
-
 const confirming = Symbol("holon.confirming");
 const crashing = Symbol("holon.crashing");
 
 function confirmations() {
   let codec: RequestStateCodec<string> | undefined;
   return async (name: string, input: unknown, { question, typed }: Question, accepted: boolean, raw: ServerContext, { server }: McpServer) => {
-    codec ??= createRequestStateCodec<string>({ key: crypto.getRandomValues(new Uint8Array(32)), bind: ({ http }) => callerKey(http) });
+    codec ??= createRequestStateCodec<string>({
+      key: crypto.getRandomValues(new Uint8Array(32)),
+      bind: ({ http = {} }) => {
+        const { principal, caller } = getContext(http);
+        return JSON.stringify([principal?.issuer, principal?.subject, principal?.clientId, principal?.actor, caller]);
+      },
+    });
     const current = hashOf(JSON.stringify([name, input, question, typed], sorted));
     const state = raw.mcpReq.requestState<unknown>();
     const asked = typeof state === "string" ? await codec.verify(state, raw).catch(() => undefined) : undefined;
@@ -277,7 +278,7 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
     throw new Error(fitting.length ? "ambiguous union result with multiple matching branches; add a discriminant or return only declared fields" : `a value fits no type of its union: ${reasons.join("; ")}`);
   }
   if (Array.isArray(value)) return schema.type === "array" ? value.map(item => reduced(item, schema.items)) : value;
-  if (schema.type !== "object" || typeof value !== "object" || value === null) return value;
+  if (schema.type !== "object" || typeof value !== "object" || value === null || value instanceof Date) return value;
   return Object.fromEntries(Object.entries(value).flatMap(([key, member]) => {
     const held = propOf(schema, key);
     return held ? [[key, reduced(member, held)]] : [];
@@ -324,26 +325,20 @@ const START = "start";
 /** Whether a schema allows only strings and numbers. */
 function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   if (typeof schema !== "object") return false;
-  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(isTextOrNumber);
+  if (schema.anyOf) return schema.anyOf.every(isTextOrNumber);
   if (schema.type) return ["string", "number", "integer"].includes(String(schema.type));
   return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
-}
-
-function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
-  if (typeof schema !== "object" || seen.has(schema)) return false;
-  if (schema.$ref) return hasRowId(deref(schema, defs), defs, new Set(seen).add(schema));
-  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, seen));
-  return Boolean(schema.required?.includes("id") && isTextOrNumber(schema.properties?.id));
 }
 
 function sourceOf(name: string, now: Run, { cursor, outputSchema }: Signature) {
   if (!cursor) throw new TypeError(`${name} has now, so it takes the place to go on from as since?: Cursor`);
   const lists = Object.entries(outputSchema?.properties ?? {}).filter(([, held]) => typeof held === "object" && held.type === "array") as [string, JsonSchemaType][];
   const [[list, { items }] = ["", {}]] = lists;
+  const row = typeof items === "object" && items.$ref ? deref(items, outputSchema?.$defs) : items;
+  const id = typeof row === "object" && row.required?.includes("id") && row.properties?.id;
   const [always, ...others] = outputSchema?.required ?? [];
   if (lists.length !== 1 || always !== list || others.length) throw new TypeError(`${name} has now, so it always returns one list and requires nothing beside it, such as { orders: Order[] }`);
-  const row = typeof items === "object" && items.$ref ? outputSchema?.$defs?.[items.$ref.slice("#/$defs/".length)] : items;
-  if (!hasRowId(items, outputSchema?.$defs)) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
+  if (!isTextOrNumber(id)) throw new TypeError(`${name} has now, so each row of ${list} has an id, which is a string or a whole number`);
   return { list, row: { ...(row as JsonSchemaType), $defs: outputSchema?.$defs }, now };
 }
 
@@ -424,7 +419,7 @@ function tool(name: string, effect: Effect, run: Run, options: Declaration, sign
       }
       raw.mcpReq.signal.throwIfAborted();
       const returned = await runAs(name, effect, async () => run(...given(input, received), contextOf(raw)));
-      if (!outputSchema || !output) return file ? embedded(returned as File) : { content: [] };
+      if (!outputSchema || !output) return file ? await embedded(returned as File) : { content: [] };
       const structuredContent = await checked(returned);
       const sent = value ? structuredContent.result : structuredContent;
       const told = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
@@ -512,10 +507,10 @@ export class App implements McpHttpHandler {
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
     const tools = new Map<string, (server: McpServer) => void>();
-    const runs = new Map<string, { controller: AbortController; owner: string }>();
+    const runs = new Map<string, AbortController>();
     const events = extensions.find(each => each instanceof EventsExtension) ?? new EventsExtension({ maxSubscriptions: Number.MAX_SAFE_INTEGER });
-    const taskNames = new Set<string>(), asking = new Set<string>(), taking = new Map<string, number>();
-    let reads = false, sources = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+    const asking = new Set<string>(), taking = new Map<string, number>();
+    let reads = false, sources = false, tasks = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
@@ -525,34 +520,29 @@ export class App implements McpHttpHandler {
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const register of tools.values()) register(server);
-      server.server.use("tools/call", async (call, ctx, next) => {
+      server.server.use("tools/call", (call, ctx, next) => {
         const name = String(call.params?.name);
         // Whoever keeps tasks in front of the app takes this mark out, so here nobody would answer with a task.
         if (ctx.mcpReq._meta?.[TASK] === true) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `${name} cannot be started as a task here, because only Holon keeps tasks`, { reason: NOT_A_TASK });
-        const run = taskNames.has(name) ? ctx.mcpReq._meta?.[RUN] : undefined;
+        const run = tasks && ctx.mcpReq._meta?.[RUN];
         const crash: { error?: Error } = {};
         const answer = async (signal: AbortSignal) => {
           const result = await next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, signal, [crashing]: crash }, asking.has(name) && { [confirming]: true }) });
           if (crash.error) throw crash.error; // from here, because McpServer makes a result of what a tool throws
           return result;
         };
-        if (typeof run !== "string" || !run) return answer(ctx.mcpReq.signal);
-        if (runs.has(run)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Task ${run} is already running`);
-        const entry = { controller: holder.getStore()?.abandoned ?? new AbortController(), owner: callerKey(ctx.http) };
-        runs.set(run, entry);
-        try {
-          return await answer(AbortSignal.any([ctx.mcpReq.signal, entry.controller.signal]));
-        } finally {
-          if (runs.get(run) === entry) runs.delete(run);
-        }
+        if (typeof run !== "string") return answer(ctx.mcpReq.signal);
+        const caller = holder.getStore()?.abandoned ?? new AbortController();
+        runs.set(run, caller);
+        return answer(AbortSignal.any([ctx.mcpReq.signal, caller.signal])).finally(() => runs.delete(run));
       });
       server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
-      if (taskNames.size > 0) {
+      if (tasks) {
         server.server.assertCanSetRequestHandler("tasks/cancel");
-        server.server.setRequestHandler("tasks/cancel", { params: naming }, ({ taskId }, raw) => {
-          const entry = runs.get(taskId);
-          if (!entry || entry.owner !== callerKey(raw.http)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
-          entry.controller.abort();
+        server.server.setRequestHandler("tasks/cancel", { params: naming }, ({ taskId }) => {
+          const caller = runs.get(taskId);
+          if (!caller) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
+          caller.abort();
           return {};
         });
       }
@@ -588,7 +578,7 @@ export class App implements McpHttpHandler {
       register(first);
       reads ||= read;
       sources ||= Boolean(options.now);
-      if (options.task === true) taskNames.add(name);
+      tasks ||= options.task === true;
       if (options.confirm) asking.add(name);
       tools.set(name, register);
       const run = read ? given : changing(given);

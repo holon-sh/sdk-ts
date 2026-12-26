@@ -250,6 +250,8 @@ const paged = strange.fn.read((): { items: { id: string }[] } | { items: Public[
 const deeper = strange.fn.read((): { row: { id: string } } | { row: Public } => ({ row }));
 /** The branch the value rules out would be ambiguous. */
 const ruledOut = strange.fn.read((): { kind: "row"; value: { id: string } } | { kind: "either"; value: Public | Detailed } => ({ kind: "row", value: row }));
+/** A Date beside an object stays a Date. */
+const when = strange.fn.read((): { at: Date | { label?: string } } => ({ at: new Date("2026-01-15T10:00:00.000Z") }));
 
 test("a result is what its type declares, or a failure that says nothing of it", async t => {
   const logged = t.mock.method(console, "error", () => {});
@@ -267,6 +269,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   assert.deepEqual(await call(paged), { items: [{ id: "u1", name: "Ada" }], next: "2" });
   assert.deepEqual(await call(deeper), { row: { id: "u1", name: "Ada" } });
   assert.deepEqual(await call(ruledOut), { kind: "row", value: { id: "u1" } });
+  assert.deepEqual(await call(when), { at: "2026-01-15T10:00:00.000Z" });
 });
 
 test("a confirmation is spent only on the call that was confirmed, by who confirmed it", async t => {
@@ -549,8 +552,6 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
 const waiting = Promise.withResolvers<void>();
 const aborted = Promise.withResolvers<void>();
 let ran = false;
-let taskBegan = Promise.withResolvers<void>();
-let taskRelease = Promise.withResolvers<void>();
 const cancelled = new App(about);
 /** Reset everything. */
 const reset = cancelled.fn.write((): void => void (ran = true), {
@@ -563,19 +564,6 @@ const reset = cancelled.fn.write((): void => void (ran = true), {
     return "Reset?";
   },
 });
-const hold = async (signal: AbortSignal): Promise<{ aborted: boolean }> => {
-  taskBegan.resolve();
-  await Promise.race([taskRelease.promise, once(signal, "abort")]);
-  return { aborted: signal.aborted };
-};
-/** Run a cancellable task. */
-const taskWork = cancelled.fn.write(async ({ signal }: Context): Promise<{ aborted: boolean }> => {
-  const result = await hold(signal);
-  signal.throwIfAborted();
-  return result;
-}, { task: true });
-/** Run ordinary work that is not a task. */
-const plainWork = cancelled.fn.write(({ signal }: Context): Promise<{ aborted: boolean }> => hold(signal));
 
 test("a cancelled call aborts its function's signal, and a confirmed function that has not started never does", async t => {
   const logged = t.mock.method(console, "error", () => {});
@@ -593,35 +581,6 @@ test("a cancelled call aborts its function's signal, and a confirmed function th
   await setTimeout(100);
   assert.equal(ran, false);
   assert.equal(logged.mock.callCount(), 0);
-});
-
-test("tasks/cancel cancels only an active task run belonging to the same caller", async t => {
-  t.after(() => cancelled.close());
-  const as = (sub: string) => {
-    const fetch: typeof globalThis.fetch = (input, init) => cancelled.fetch(new Request(input, init), { authInfo: { token: "", clientId: "test", scopes: [], extra: { iss: "https://issuer.test", sub } } });
-    return bindApps(about, { app: null }, { app: { endpoint: "http://cancelled.test/mcp", fetch } }).app;
-  };
-  const [ada, eve] = [as("ada"), as("eve")];
-  const startRun = (name: string, run: string) => {
-    [taskBegan, taskRelease] = [Promise.withResolvers(), Promise.withResolvers()];
-    return ada.tools.call({ name, arguments: {}, _meta: { "sh.holon/run": run } });
-  };
-
-  const plainCall = startRun("plainWork", "plain-1");
-  await taskBegan.promise;
-  await assert.rejects(ada.tasks.cancel("plain-1"), { code: -32602, message: /Task not found/ });
-  taskRelease.resolve();
-  assert.partialDeepStrictEqual(await plainCall, { structuredContent: { aborted: false } });
-
-  const taskCall = startRun("taskWork", "run-1");
-  await taskBegan.promise;
-  await assert.rejects(eve.tasks.cancel("run-1"), { code: -32602, message: /Task not found/ });
-  for (const caller of [ada, eve]) await assert.rejects(caller.tools.call({ name: "taskWork", arguments: {}, _meta: { "sh.holon/run": "run-1" } }), { code: -32602, message: /already running/ });
-  await ada.tasks.cancel("run-1");
-  assert.partialDeepStrictEqual(await taskCall, { isError: true, content: [{ text: "taskWork was cancelled." }] });
-  await assert.rejects(ada.tasks.cancel("run-1"), { code: -32602, message: /Task not found/ });
-  taskRelease.resolve();
-  assert.partialDeepStrictEqual(await ada.tools.call({ name: "taskWork", arguments: {}, _meta: { "sh.holon/run": "run-1" } }), { structuredContent: { aborted: false } });
 });
 
 test("an app that cannot run is refused when it is made", async t => {
@@ -647,17 +606,17 @@ const site = new App({
   extensions: [{ id: "com.example/more", setup() {} }],
   setup(server, { page }) {
     server.registerResource("About", "about://page", {}, (_, { http = {} }) => ({ contents: [{ uri: "about://page", text: `${getContext(http).principal?.subject} is on ${page?.meta.ui.resourceUri}.` }] }));
-    server.registerPrompt("greet", {}, ({ http = {} }) => ({ messages: [{ role: "user", content: { type: "text", text: `Greet ${getContext(http).principal?.subject}.` } }] }));
+    server.registerPrompt("greet", {}, ({ http = {} }) => ({ messages: [{ role: "user", content: { type: "text", text: `Greet ${getContext(http).principal?.claims.name}.` } }] }));
   },
 });
 /** Open the page. */
 const open = site.fn.read((): { ok: boolean } => ({ ok: true }), { page: { visibility: ["app"] }, content: () => [{ type: "text", text: "Opened." }] });
 
 test("an app serves the page that its directory, file or Page is, and what setup adds", async t => {
-  const { url } = await openClient(t, createMcpHandler(site.createServer), { principal: { subject: "ada" } });
+  const { url } = await openClient(t, createMcpHandler(site.createServer), { principal: { subject: "ada", claims: { name: "Ada" } } });
   const ada = await connectClient(t, url);
   assert.partialDeepStrictEqual(await ada.readResource({ uri: "about://page" }), { contents: [{ text: "ada is on ui://page." }] });
-  assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet ada." } }] });
+  assert.partialDeepStrictEqual(await ada.getPrompt({ name: "greet" }), { messages: [{ content: { text: "Greet Ada." } }] });
   const served = async (app: App) => {
     const origin = await start(t, { default: app });
     const client = await connectClient(t, `${origin}/mcp`);
