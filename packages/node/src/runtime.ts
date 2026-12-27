@@ -126,8 +126,11 @@ function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Excl
   return destructiveHint === false ? "write" : "destructive";
 }
 
-function cancelEffect({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Exclude<Effect, "read"> | undefined {
-  return readOnlyHint ? undefined : destructiveHint === false ? "write" : "destructive";
+const EFFECT_RANK: Record<Effect, number> = { read: 0, write: 1, destructive: 2 };
+const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
+
+function cancelEffect({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effect {
+  return readOnlyHint ? "read" : destructiveHint === false ? "write" : "destructive";
 }
 
 const HEADER_MISMATCH = -32020;
@@ -186,9 +189,17 @@ function tools(link: Link, contract: Contract | null) {
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
   const cancelTask = (taskId: string, options?: CallOptions, toolName?: string) => {
-    const target = taskId.includes(":") ? taskId.slice(0, taskId.indexOf(":")) : toolName;
-    const effect = cancelEffect(target ? contract?.annotations?.[target] : undefined);
-    if (effect) checkCall(target ? `${name}.${target}` : `${name}.tasks/cancel`, effect);
+    const match = HOLON_TASK_ID.exec(taskId);
+    const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
+    const targets = [encoded, toolName].filter((each): each is string => each !== undefined);
+    const worst = targets.reduce<{ target?: string; effect: Effect }>(
+      (best, target) => {
+        const effect = cancelEffect(contract?.annotations?.[target]);
+        return EFFECT_RANK[effect] > EFFECT_RANK[best.effect] ? { target, effect } : best;
+      },
+      { effect: targets.length ? "read" : "destructive" },
+    );
+    if (worst.effect !== "read") checkCall(worst.target ? `${name}.${worst.target}` : `${name}.tasks/cancel`, worst.effect);
     return withTasks(link as EndpointLink, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({

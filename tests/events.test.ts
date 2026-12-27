@@ -113,12 +113,17 @@ test("breaking early saves a cursor that resumes without skipping events, and ab
   assert.throws(() => roomSaid.subscribe({ room: "a" }, { since: "" }), TypeError);
 });
 
-test("now() forwards request headers, honors timeouts, surfaces server refusals, rejects cursorless events, and retries while server is away", { timeout: 15_000 }, async t => {
+test("now() and subscribe() forward request headers, honor timeouts, surface server refusals, reject cursorless events, and retry while server is away", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
   const gated: typeof fetch = (input, init) => new Headers(init?.headers).get("x-workspace") === "a" ? fetch(input, init) : Promise.resolve(new Response(null, { status: 403 }));
   const guarded = client(defaultContract, { fetch: gated });
   await assert.rejects(guarded.roomSaid.now({ room: "a" }), { status: 403 });
-  assert.ok(await guarded.roomSaid.now({ room: "a" }, { headers: { "x-workspace": "a" } }));
+  const gatedSince = await guarded.roomSaid.now({ room: "a" }, { headers: { "x-workspace": "a" } });
+  assert.ok(gatedSince);
+  await assert.rejects(take(guarded.roomSaid.subscribe({ room: "a" }, { since: gatedSince }), 1), { status: 403 });
+  const gatedEvents = take(guarded.roomSaid.subscribe({ room: "a" }, { since: gatedSince, headers: { "x-workspace": "a" } }), 1);
+  await say("gated");
+  assert.deepEqual((await gatedEvents).map(e => e.id), ["gated"]);
 
   const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
   await assert.rejects(client(defaultContract, { fetch: stalled }).roomSaid.now({ room: "a" }, { timeout: 50 }), { name: "TimeoutError" });

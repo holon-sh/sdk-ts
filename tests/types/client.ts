@@ -42,8 +42,8 @@ export const open: ToolResult<{ open: number }> = await apps.mail.tools.call({ n
 export const started: ToolResult<{ threads: string[] }> | CreateTaskResult = await apps.mail.tasks.start({ name: "search", arguments: { query: "invoices" } });
 export const { count }: { count: number } = await apps.mail.resources["mail://unread"].read();
 
-const since: string = await apps.mail.mailArrived.now({ folder: "inbox" });
-for await (const { id, cursor, data } of apps.mail.mailArrived.subscribe({ folder: "inbox" }, { since })) {
+const since: string = await apps.mail.mailArrived.now({ folder: "inbox" }, { headers: { "x-workspace": "a" } });
+for await (const { id, cursor, data } of apps.mail.mailArrived.subscribe({ folder: "inbox" }, { since, headers: { "x-workspace": "a" } })) {
   id satisfies string;
   cursor satisfies string;
   data.subject satisfies string;

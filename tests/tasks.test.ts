@@ -156,6 +156,16 @@ const endless = slowApp.task.write({
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
 void waitDirect;
 
+let extClient: {
+  scan: { task(id: string): { cancel(): Promise<void> } };
+  exportJob: { task(id: string): { cancel(): Promise<void> } };
+};
+const extCaller = new App({ name: "com.example/ext-caller", version: "1.0.0", description: "External task caller" });
+/** Cancel a read task by opaque external ID or Holon ID. */
+const cancelReadOpaque = extCaller.fn.read(async ({ id }: { id: string }): Promise<void> => extClient.scan.task(id).cancel());
+/** Cancel a read task ID through a write task handle (never downgrades). */
+const cancelDowngraded = extCaller.fn.read(async ({ id }: { id: string }): Promise<void> => extClient.exportJob.task(id).cancel());
+
 const contract = {
   tools: [
     { name: "report", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { rows: { type: "integer" } }, required: ["rows"] } },
@@ -380,6 +390,49 @@ test("an app starts another app's task at that app, as the caller it acts for, a
     ["/mcp", "tasks/get", "ada", "Bearer direct-only"],
     ["/reports/mcp", "events/list", "ada", undefined],
   ]);
+});
+
+test("read-task cancellation allows opaque colon-bearing IDs while enforcing Holon encoded tool effects and never downgrading handle effects", { timeout: 10_000 }, async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const cancelledIds: string[] = [];
+  const params = z.object({ taskId: z.string() });
+  const handler = createMcpHandler(() => {
+    const server = new McpServer({ name: "external", version: "1" });
+    server.server.setRequestHandler("tasks/cancel", { params }, async ({ taskId }) => {
+      cancelledIds.push(taskId);
+      return {};
+    });
+    return server;
+  });
+  t.after(() => handler.close());
+  const extContract = {
+    tools: [
+      { name: "scan", inputSchema: { type: "object" } },
+      { name: "exportJob", inputSchema: { type: "object" } },
+    ],
+    annotations: {
+      scan: { readOnlyHint: true },
+      exportJob: { readOnlyHint: false, destructiveHint: false },
+    },
+    tasks: { scan: true, exportJob: true },
+  } as const;
+  extClient = bindApps(shop, { external: extContract }, {
+    external: { endpoint: "http://external.localhost/mcp", fetch: ((input, init) => handler.fetch(new Request(input, init))) as typeof fetch },
+  }).external as unknown as typeof extClient;
+
+  const caller = await testApp(extCaller);
+  t.after(() => caller.close());
+  // Opaque external ID containing a colon preserves the read handle's effect.
+  await caller.call(cancelReadOpaque, { id: "job:123" });
+  assert.deepEqual(cancelledIds, ["job:123"]);
+  // Genuine Holon write-tool ID passed to a read handle is still refused.
+  await assert.rejects(caller.call(cancelReadOpaque, { id: `exportJob:${Date.now()}:1` }), /cancelReadOpaque failed/);
+  assert.equal(logged.mock.calls[0]!.arguments[0], "cancelReadOpaque is declared read and called external.exportJob, which is not read-only");
+  logged.mock.resetCalls();
+  // Genuine Holon read-tool ID passed to a write handle never downgrades the write handle's effect.
+  await assert.rejects(caller.call(cancelDowngraded, { id: `scan:${Date.now()}:1` }), /cancelDowngraded failed/);
+  assert.equal(logged.mock.calls[0]!.arguments[0], "cancelDowngraded is declared read and called external.exportJob, which is not read-only");
+  assert.deepEqual(cancelledIds, ["job:123"]);
 });
 
 test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }, async t => {

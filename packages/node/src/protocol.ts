@@ -119,6 +119,8 @@ export interface EventSubscribeOptions {
   since: string;
   /** Ends the subscription. */
   signal?: AbortSignal;
+  /** Extra HTTP headers sent with subscription requests. */
+  headers?: CallOptions["headers"];
   /** Forces push or poll delivery instead of the default preference. */
   delivery?: "push" | "poll";
   /** Called when the server skipped events, for example after it restarted. Read the current state again. */
