@@ -145,7 +145,7 @@ test("serve serves pre-built Markdown twins from frontend/web when Accept prefer
   assert.equal((await get(await start(t, { ...noop, frontend: pathToFileURL(`${linked}/`) }), "/")).status, 404);
 });
 
-test("inside Holon only waypoint txn-token and x-holon-caller are trusted; outside Holon x-holon-subject/actor/caller work for local dev while txn-token is ignored", { timeout: 10000 }, async t => {
+test("only inside Holon are waypoint txn-token and x-holon-caller trusted, and identity headers are always stripped", { timeout: 10000 }, async t => {
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("inspect", {}, ctx => ({ content: [{ type: "text", text: JSON.stringify({
@@ -173,9 +173,8 @@ test("inside Holon only waypoint txn-token and x-holon-caller are trusted; outsi
     [inside, { ...sent, "txn-token": token({ sub: "spiffe://cluster.local/ns/holon-system/sa/holon-gateway", scope: "" }) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
     [inside, { "x-holon-subject": "forged-on-platform" }, null],
     [inside, {}, null],
-    [outside, { "txn-token": token(person) }, null],
-    [outside, { "x-holon-subject": "alice", "x-holon-actor": "scheduler" }, { token: "", clientId: "local", scopes: [], extra: { iss: "https://holon.local", sub: "alice", act: { sub: "scheduler" } } }],
-    [outside, { "x-holon-caller": "session/reporter" }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
+    [outside, sent, null],
+    [outside, { "x-holon-subject": "alice", "x-holon-actor": "scheduler", "x-holon-caller": "session/reporter" }, null],
   ] as const) {
     const observed = await inspect(origin, { ...headers, "x-holon-other": "forged" });
     assert.deepEqual(observed.authInfo, authInfo);
@@ -184,24 +183,39 @@ test("inside Holon only waypoint txn-token and x-holon-caller are trusted; outsi
 });
 
 const localPeer = new App({ name: "com.example/local-peer", version: "1.0.0", description: "Local peer" });
-/** Echo owner key. */
-const peerOwner = localPeer.fn.read((): string => context().owner);
+/** Echo owner and caller metadata. */
+const peerWho = localPeer.fn.read((): { owner: string; caller: string | null; actor: string | null } => {
+  const { owner, caller, principal } = context();
+  return { owner, caller: caller?.identifier ?? null, actor: typeof principal?.actor?.sub === "string" ? principal.actor.sub : null };
+});
+const peerContract = { tools: [{ name: "peerWho", inputSchema: { type: "object" }, outputSchema: { type: "object" } }] } as const;
 
-test("actAs and asApp resolve context().owner across local serve and multi-app testApp", { timeout: 10000 }, async t => {
-  void peerOwner;
-  const peerContract = { tools: [{ name: "peerOwner", inputSchema: { type: "object" } }], returns: { peerOwner: "text" } } as const;
-  for (const url of [`${await start(t, { default: localPeer })}/mcp`, (await openApp(t, localPeer, { principal: { subject: "default-user" } })).url]) {
-    environment(t, { PEER_MCP_URL: url });
-    const apps = createApps({ name: "com.example/shop", version: "1.0.0" }, { peer: peerContract }, "shop");
-    const userOwner = await apps.actAs("customer-1").peer.peerOwner();
-    assert.match(String(userOwner), /^user:https:\/\/(holon\.local|issuer\.test):customer-1$/);
-    const appOwner = await apps.asApp().peer.peerOwner();
-    assert.match(String(appOwner), /^dev_shop_local_/);
-    // Plain unauthenticated call to local serve still fails closed!
-    if (url.includes(String(new URL(url).port)) && String(userOwner).includes("holon.local")) {
-      await assert.rejects(apps.peer.peerOwner(), { name: "ToolCallError", text: "Sign in first." });
-    }
+const shopProxy = new App({ name: "com.example/shop-proxy", version: "1.0.0", description: "Shop proxy" });
+const shopApps = createApps({ name: "com.example/shop-proxy", version: "1.0.0" }, { peer: peerContract }, "shop");
+/** Call peer under inherited, actAs, or asApp identity. */
+const callPeer = shopProxy.fn.read(async ({ mode }: { mode: "inherit" | "actAs" | "asApp" }): Promise<{ owner: string; caller: string | null; actor: string | null }> => {
+  const target = mode === "inherit" ? shopApps.peer : mode === "actAs" ? shopApps.actAs("bob", { actor: "scheduler" }).peer : shopApps.asApp().peer;
+  return await target.peerWho() as { owner: string; caller: string | null; actor: string | null };
+});
+
+test("standalone serve rejects forged identity headers, while multi-app testApp propagates inherited, actAs, and asApp identities", { timeout: 10000 }, async t => {
+  void peerWho;
+  const standalone = `${await start(t, { default: localPeer })}/mcp`;
+  environment(t, { PEER_MCP_URL: standalone });
+  for (const target of [shopApps.peer, shopApps.actAs("customer-1").peer, shopApps.asApp().peer]) {
+    await assert.rejects(target.peerWho(), { name: "ToolCallError", text: "Sign in first." });
   }
+  const forged = bindApps(identity, { peer: peerContract }, {
+    peer: { endpoint: standalone, fetch: withHeaders({ "x-holon-subject": "spoof", "x-holon-caller": "production/shop", ...signedIn("spoof") }) },
+  }).peer;
+  await assert.rejects(forged.peerWho(), { name: "ToolCallError", text: "Sign in first." });
+
+  const peer = await openApp(t, localPeer, { caller: { app: "shop", session: "production" } });
+  const shop = await openApp(t, shopProxy, { principal: { subject: "ada" } });
+  environment(t, { PEER_MCP_URL: peer.url });
+  assert.deepEqual(await shop.call(callPeer, { mode: "inherit" }), { owner: "user:https://issuer.test:ada", caller: "app_shop", actor: null });
+  assert.deepEqual(await shop.call(callPeer, { mode: "actAs" }), { owner: "user:https://issuer.test:bob", caller: "app_shop", actor: "scheduler" });
+  assert.deepEqual(await shop.call(callPeer, { mode: "asApp" }), { owner: "app_shop", caller: "app_shop", actor: null });
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {

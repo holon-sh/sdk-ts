@@ -61,6 +61,14 @@ export const placed = app.event({
   now: async ({ store }: { store: string }): Promise<string | null> => (context().principal ? store : null),
   poll: async ({ store }, since): Promise<{ id: string; store: string }[]> => [{ id: since ?? "1", store }],
 });
+export const pollTyped = app.event({
+  now: () => null,
+  poll: ({ store }: { store: string }, since: string | null): { id: string; store: string }[] => [{ id: since ?? "1", store }],
+});
+export const explicitEvent = app.event<{ store: string }, { id: string; store: string }>({
+  now: () => null,
+  poll: ({ store }, since) => [{ id: since ?? "1", store }],
+});
 export const ticked = app.event({
   now: async (): Promise<number | null> => null,
   poll: async (since): Promise<{ id: number }[]> => [{ id: Number(since ?? 0) }],

@@ -75,7 +75,7 @@ export function createApps<const R extends Contracts, O extends string = never>(
       const rawActor = options?.actor?.trim();
       return Object.freeze(clients({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
     },
-    asApp: () => Object.freeze(clients({ kind: "app", callerApp: own ?? identity.name })),
+    asApp: () => Object.freeze(clients({ kind: "app" })),
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
@@ -96,7 +96,10 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
   const boundEvents: Record<string, EventSource<Record<string, unknown>, unknown>> = Object.create(null);
   if (!link.hosted) {
     for (const { name, outputSchema } of contract?.events ?? []) {
-      if (!Object.hasOwn(TAKEN, name) && !(name in functions)) boundEvents[name] = eventSource(link, name, outputSchema);
+      if (Object.hasOwn(TAKEN, name)) continue;
+      const source = eventSource(link, name, outputSchema);
+      if (name in functions) Object.assign(functions[name]!, source);
+      else boundEvents[name] = source;
     }
   }
   return Object.freeze(Object.assign(Object.create(null), functions, boundEvents, link.hosted
@@ -121,6 +124,10 @@ function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run:
 function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Exclude<Effect, "read"> | undefined {
   if (readOnlyHint || (readOnlyHint ?? destructiveHint) === undefined) return undefined;
   return destructiveHint === false ? "write" : "destructive";
+}
+
+function cancelEffect({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Exclude<Effect, "read"> | undefined {
+  return readOnlyHint ? undefined : destructiveHint === false ? "write" : "destructive";
 }
 
 const HEADER_MISMATCH = -32020;
@@ -179,10 +186,9 @@ function tools(link: Link, contract: Contract | null) {
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
   const cancelTask = (taskId: string, options?: CallOptions, toolName?: string) => {
-    const target = toolName ?? taskId.split(":")[0]!;
-    const annotations = contract?.annotations?.[target];
-    const effect = annotations ? effectOf(annotations) : "destructive";
-    if (effect) checkCall(toolName ? `${name}.${toolName}` : `${name}.tasks/cancel`, effect);
+    const target = taskId.includes(":") ? taskId.slice(0, taskId.indexOf(":")) : toolName;
+    const effect = cancelEffect(target ? contract?.annotations?.[target] : undefined);
+    if (effect) checkCall(target ? `${name}.${target}` : `${name}.tasks/cancel`, effect);
     return withTasks(link as EndpointLink, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({

@@ -69,8 +69,11 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
         clientId: principal?.clientId ?? "test",
         ...(actor && { actor: { sub: actor } }),
       })];
-    } else if (!req.headersDistinct["txn-token"] && !req.headersDistinct["x-holon-caller"]) {
-      Object.assign(req.headersDistinct, { ...admitted, ...req.headersDistinct });
+    } else if (!req.headersDistinct["txn-token"] && !req.headersDistinct["x-holon-caller"] && admitted["txn-token"]) {
+      req.headersDistinct["txn-token"] = admitted["txn-token"];
+    }
+    if (!req.headersDistinct["x-holon-caller"] && admitted["x-holon-caller"]) {
+      req.headersDistinct["x-holon-caller"] = admitted["x-holon-caller"];
     }
   });
   http.on("request", handle({ default: app }, { platform: true }));

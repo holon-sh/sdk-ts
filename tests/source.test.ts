@@ -31,7 +31,13 @@ const orderPlaced = shop.event({
 /** Notes on orders, oldest first. */
 const noted = shop.event({
   now: async ({ about }: { about?: File & MaxSize<8> }): Promise<string | null> => (about ? await about.text() : null),
-  poll: (_input, since): { id: string | number }[] => (since !== null ? [] : [{ id: 1 }, { id: "a" }]),
+  poll: async ({ about }, since): Promise<{ id: string | number; note?: string }[]> => (since !== null ? [] : [{ id: 1, ...(about && { note: await about.text() }) }, { id: "a" }]),
+});
+
+/** Orders filtered by store when now ignores its input. */
+const storeFiltered = shop.event({
+  now: (): null => null,
+  poll: ({ store }: { store: string }, since: string | null): Order[] => rows.filter(row => row.store === store && (since === null || row.id > Number(since))),
 });
 
 /** Heartbeat events with no input. */
@@ -50,7 +56,7 @@ const pinged = eventOnly.event({
 
 test("app.event registers only in events/list (never tools/list), advertises holon://changes, handles 0-row start, exact hasMore, and direct-poll per-event cursors", { timeout: 15_000 }, async t => {
   t.mock.method(console, "error", () => {});
-  void [orderPlaced, noted, ticked, pinged];
+  void [orderPlaced, noted, storeFiltered, ticked, pinged];
 
   const eventOnlyClient = await connectClient(t, `${await start(t, { default: eventOnly })}/mcp`);
   assert.deepEqual((await eventOnlyClient.listTools()).tools, []);
@@ -64,7 +70,7 @@ test("app.event registers only in events/list (never tools/list), advertises hol
 
   const any = z.looseObject({});
   const { events } = await client.request({ method: "events/list" }, any) as unknown as ListEventsResult;
-  assert.deepEqual(events.map(({ name, delivery }) => [name, delivery]), [["restarted", ["poll", "push", "webhook"]], ["orderPlaced", ["poll"]], ["noted", ["poll"]], ["ticked", ["poll"]]]);
+  assert.deepEqual(events.map(({ name, delivery }) => [name, delivery]), [["restarted", ["poll", "push", "webhook"]], ["orderPlaced", ["poll"]], ["noted", ["poll"]], ["storeFiltered", ["poll"]], ["ticked", ["poll"]]]);
   const order = { type: "object", properties: { id: { type: "number" }, store: { type: "string" }, note: { type: "string" } }, required: ["id", "store"] };
   assert.deepEqual(events[1], {
     name: "orderPlaced",
@@ -73,6 +79,8 @@ test("app.event registers only in events/list (never tools/list), advertises hol
     inputSchema: { type: "object", properties: { store: { type: "string" } }, required: ["store"], additionalProperties: false },
     payloadSchema: order,
   });
+  assert.deepEqual(events[3]!.inputSchema, { type: "object", properties: { store: { type: "string" } }, required: ["store"], additionalProperties: false });
+  assert.deepEqual(events[4]!.inputSchema, { type: "object", properties: {}, additionalProperties: false });
 
   const poll = async (cursor?: string, { name = "orderPlaced", store = "sf", ...params }: { name?: string; store?: string; arguments?: object; maxEvents?: number } = {}) => {
     const { events, ...rest } = await client.request({ method: "events/poll", params: { name, arguments: name === "orderPlaced" ? { store } : {}, cursor, ...params } }, any) as unknown as PollEventsResult;
@@ -94,11 +102,22 @@ test("app.event registers only in events/list (never tools/list), advertises hol
   assert.deepEqual(await poll("start", { name: "noted" }), [[["1", { id: 1 }], ["a", { id: "a" }]], "a", false]);
   assert.deepEqual(await poll("start", { name: "ticked" }), [[["1", { id: 1 }], ["2", { id: 2 }]], "2", false]);
 
-  // Client direct-poll mode derives per-event cursors from eventId when last.eventId === batchCursor!
-  const contract = { tools: [], events: [{ name: "orderPlaced" }, { name: "ticked" }] } as const;
+  // Client direct-poll mode derives per-event cursors, encodes File inputs, and respects poll-inferred input schemas!
+  const contract = { tools: [], events: [{ name: "orderPlaced" }, { name: "noted" }, { name: "storeFiltered" }, { name: "ticked" }] } as const;
   const typed = bindApps({ name: "client", version: "1" }, { shop: contract }, { shop: { endpoint } }).shop;
   assert.equal(await typed.orderPlaced.now({ store: "sf" }), "8");
   assert.equal(await typed.ticked.now(), "start");
+  assert.equal(await typed.storeFiltered.now({ store: "la" }), "start");
+  for await (const ev of typed.storeFiltered.subscribe({ store: "la" }, { since: "start" })) {
+    assert.deepEqual(ev, { id: "9", cursor: "9", data: { id: 9, store: "la" } });
+    break;
+  }
+  assert.equal(await typed.noted.now({ about: new File(["a"], "note.txt", { type: "text/plain" }) }), "a");
+  for await (const ev of typed.noted.subscribe({ about: new File(["hi"], "note.txt", { type: "text/plain" }) }, { since: "start" })) {
+    assert.deepEqual(ev, { id: "1", cursor: "1", data: { id: 1, note: "hi" } });
+    break;
+  }
+  await assert.rejects(typed.noted.now({ about: new File(["123456789"], "big.txt") }), /over the 8 that the server takes/);
   const seen: [string, string][] = [];
   for await (const ev of typed.orderPlaced.subscribe({ store: "sf" }, { since: "start" })) {
     seen.push([ev.id, ev.cursor]);

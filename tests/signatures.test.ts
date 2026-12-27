@@ -28,13 +28,21 @@ const sent = (properties: object, required = Object.keys(properties)) => ({ type
 const object = (properties: object, required?: string[]) => ({ ...sent(properties, required), additionalProperties: false });
 const value = (result: object) => ({ outputSchema: sent({ result }), value: true });
 
-test("derive reads functions, tasks, and events with every constraint, named type, and NoInfer unwrapping", t => {
+test("derive reads functions, tasks, and events with every constraint, named type, NoInfer unwrapping, union/recursive rows, and aliased declarators", t => {
   const root = project(t, {
-    "app.ts": `import { App } from "holon-sh";\nexport const app = ${made};\nexport const { fn, task, event } = app;\n`,
+    "app.ts": `import { App } from "holon-sh";\nexport const app = ${made};\nexport const { fn, task, event } = app;\nexport const { event: source } = app;\nexport const read = app.fn.read;\n`,
+    "aliased.ts": `import { read, source } from "./app.ts";
+/** Read via alias. */
+export const ping = read((): string => "ok");
+/** Stream via alias. */
+export const updates = source({ now: () => null, poll: ({ store }: { store: string }, since: string | null): { id: string; store: string }[] => [{ id: since ?? "1", store }] });
+`,
     "tools.ts": `
 import type { Caller, TaskState } from "holon-sh";
 import { app, fn, task, event } from "./app.ts";
 interface Row { flags: Record<string, boolean> }
+interface Tree { id: string; next?: Tree }
+type Delta = { id: string; kind: "a" } | { id: number; kind: "b" };
 /** Say when the app was last restarted. */
 export const restarted = app.fn.read(async (): Promise<{ at: Date | null; by: Pick<Caller, "app">; row: Row }> => ({ at: null, by: { app: "web" }, row: { flags: {} } }));
 const timed = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => run(...args);
@@ -58,6 +66,16 @@ export const exporting = task.write({
 export const added = event({
   now: async ({ store }: { store: string }): Promise<number | null> => store.length,
   poll: async ({ store }, since): Promise<{ id: number; store: string }[]> => [{ id: Number(since ?? 0), store }],
+});
+/** Union event rows with now omitting input. */
+export const changed = event({
+  now: () => null,
+  poll: ({ store }: { store: string }, since: string | null): Delta[] => [{ id: since ?? store, kind: "a" }],
+});
+/** Recursive event rows with no input. */
+export const walked = event({
+  now: () => null,
+  poll: (since): Tree[] => [{ id: since ?? "root" }],
 });
 `,
     "server.ts": `${imports}
@@ -106,7 +124,13 @@ export default app;
     hello: { description: "Say hello.", ...value({ type: "string" }) },
     exporting: { description: "Export rows.", task: true, inputSchema: object({ store: { type: "string" } }), outputSchema: sent({ csv: { type: "string" } }) },
     added: { description: "Row added.", event: true, inputSchema: object({ store: { type: "string" } }), outputSchema: sent({ id: { type: "number" }, store: { type: "string" } }) },
+    changed: { description: "Union event rows with now omitting input.", event: true, inputSchema: object({ store: { type: "string" } }), outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" }, kind: { const: "a" } }), sent({ id: { type: "number" }, kind: { const: "b" } })] } },
+    walked: { description: "Recursive event rows with no input.", event: true, outputSchema: { type: "object", $ref: "#/$defs/Tree", $defs: { Tree: sent({ id: { type: "string" }, next: { $ref: "#/$defs/Tree" } }, ["id"]) } } },
   }));
+  assert.deepEqual(derive(join(root, "aliased.ts")), {
+    ping: { description: "Read via alias.", ...value({ type: "string" }) },
+    updates: { description: "Stream via alias.", event: true, inputSchema: object({ store: { type: "string" } }), outputSchema: sent({ id: { type: "string" }, store: { type: "string" } }) },
+  });
   assert.deepEqual(derive(join(root, "app.ts")), {});
   const row = object({ count: { type: "integer" } });
   const filter = { anyOf: [{ $ref: "#/$defs/Group" }, { $ref: "#/$defs/__1" }] };
@@ -407,6 +431,7 @@ test("a function, task, or event that its app cannot run is refused at its line"
     ["it = app.fn.read((_: { a: string }, _ctx: Context): void => {})", /takes at most one parameter|takes one function/],
     ["it = app.event({ now: () => null, poll: (): { id?: string }[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): { id: boolean }[] => [] })", /each row must be an object with a required id/],
+    ["it = app.event({ now: () => null, poll: (): ({ id: string } | { name: string })[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): string[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): { id: string }[] => [], extra: 1 })", /it: app\.event has no option extra/],
     ["it = app.task.read({ start: (): string => '1', status: (): TaskState<void> => ({ status: 'working' }), destructive: false })", /it: app\.task\.read has no option destructive/],

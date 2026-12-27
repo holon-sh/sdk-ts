@@ -1,5 +1,6 @@
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
-import { expect, isPassing, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
+import { inlined } from "./files.client.js";
+import { expect, isPassing, patient, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
 import { ToolError, type CallOptions, type Event, type EventSource, type EventSubscribeOptions } from "../protocol.js";
 
 export function eventSource(link: EndpointLink, event: string, outputSchema?: object): EventSource<Record<string, unknown>, unknown> {
@@ -7,17 +8,17 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
 
   async function open(
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal; cursor?: string; delivery?: "push" | "poll"; onGap?: () => void },
+    options: { signal?: AbortSignal; headers?: CallOptions["headers"]; cursor?: string; delivery?: "push" | "poll"; onGap?: () => void },
     failures = 1,
   ) {
-    const { signal, cursor, delivery, onGap } = options;
+    const { signal, headers, cursor, delivery, onGap } = options;
     signal?.throwIfAborted();
     const expired = new AbortController();
     const { resolved, stopSignal } = scoped(link, signal, true, expired.signal);
     const ext = new EventsClientExtension();
     let connection: Connection;
     try {
-      connection = await link.open(resolved, stopSignal, ext);
+      connection = await link.open(headers ? { ...resolved, headers } : resolved, stopSignal, ext);
     } catch (error) {
       throwIfScopeEnded(resolved.scopeSignal, signal);
       throw error;
@@ -36,6 +37,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
       return result;
     }) as typeof send;
 
+    let encoded = args;
     let sub: Awaited<ReturnType<EventsClientExtension["subscribe"]>>;
     try {
       let failed: unknown;
@@ -43,14 +45,16 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
         if (error.message.includes("is retried")) failed = error.cause;
         if (error instanceof ToolError) expired.abort(error);
       };
-      sub = await untilAborted(ext.subscribe({ name: event, arguments: args, delivery, cursor, onGap: () => onGap?.() }), stopSignal);
+      const files = await inlined(args, { label: `${link.name}.${event}`, connection, options: patient({ signal: stopSignal, ...(headers && { headers }) }), allowDefer: false });
+      encoded = files.args ?? args;
+      sub = await untilAborted(ext.subscribe({ name: event, arguments: encoded, delivery, cursor, onGap: () => onGap?.() }), stopSignal);
       if (failed && sub.cursor === null) throw failed;
     } catch (error) {
       await connection.close();
       throwIfScopeEnded(resolved.scopeSignal, signal);
       if (stopSignal?.aborted || !isPassing(error)) throw error;
       await sleep(retryDelay(failures), stopSignal);
-      return open(args, options, failures + 1);
+      return open(encoded, options, failures + 1);
     }
 
     let closed: Promise<void> | undefined;
@@ -67,7 +71,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
 
   const now = async (input: Record<string, unknown> = {}, options?: CallOptions): Promise<string> => {
     const signal = scopedSignal(options?.signal, options?.timeout === undefined ? undefined : AbortSignal.timeout(Math.max(0, options.timeout)));
-    const opened = await open(input, { signal });
+    const opened = await open(input, { signal, headers: options?.headers });
     try {
       if (opened.sub.cursor === null) throw new Error(`${link.name}.${event} has no cursor.`);
       return opened.sub.cursor;

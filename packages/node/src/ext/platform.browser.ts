@@ -1,4 +1,4 @@
-export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app"; callerApp?: string };
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";

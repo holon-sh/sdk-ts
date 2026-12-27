@@ -126,7 +126,7 @@ const markdownHeaders = { "content-type": "text/markdown; charset=utf-8", "x-con
 async function respond(handler: App["default"], platform: boolean, stopping: AbortSignal | undefined, directory: URL | undefined, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   if (/^\/mcp(\/(?:[^/%]|%(?!2[fF])[0-9a-fA-F]{2})+)?$/.test(url.pathname)) {
-    const admitted = platform ? admit(req) : admitLocal(req);
+    const admitted = platform ? admit(req) : { token: "", authenticated: false };
     if (!admitted) {
       closeUnread(req, res);
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end("Malformed Holon context\n");
@@ -255,19 +255,6 @@ function parseCallerHeader(raw: string): Caller | undefined {
     if (error instanceof RangeError) return undefined;
     throw error;
   }
-}
-
-function admitLocal(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; subject?: string; actor?: string } {
-  const subject = req.headersDistinct["x-holon-subject"]?.[0]?.trim() || undefined;
-  const actor = req.headersDistinct["x-holon-actor"]?.[0]?.trim() || undefined;
-  const rawCaller = req.headersDistinct["x-holon-caller"]?.[0];
-  const caller = rawCaller ? parseCallerHeader(rawCaller) : undefined;
-  if (!subject && !caller) return { token: "", authenticated: false };
-  const extra: Record<string, unknown> = {
-    ...(subject && { iss: "https://holon.local", sub: subject, ...(actor && { act: { sub: actor } }) }),
-    ...(caller && { caller }),
-  };
-  return { token: "", authenticated: subject !== undefined, authInfo: { token: "", clientId: subject ? "local" : `${caller!.session}/${caller!.app}`, scopes: [], extra }, subject, actor };
 }
 
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {

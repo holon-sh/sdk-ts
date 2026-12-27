@@ -129,22 +129,32 @@ export const forget = reports.task.read({
 });
 
 const sigtermApp = new App({ name: "com.example/sigterm-task", version: "1.0.0", description: "SIGTERM task" });
-let sigtermStarted: (() => void) | undefined;
-/** Long task. */
+let sigtermPolling: (() => void) | undefined;
+let sigtermCancelled = 0;
+/** Long task whose status hangs. */
 const longJob = sigtermApp.task.write({
-  start: (): string => { sigtermStarted?.(); return "j1"; },
-  status: (): TaskState<{ ok: boolean }> => ({ status: "working", message: "Still busy" }),
+  start: (): string => "j1",
+  status: (): Promise<TaskState<{ ok: boolean }>> => { sigtermPolling?.(); return new Promise(() => {}); },
+  cancel: (): void => { sigtermCancelled++; },
 });
 void longJob;
 
 const slowApp = new App({ name: "com.example/slow-task", version: "1.0.0", description: "Slow task" });
 let slowTicks = 0;
+let slowCancelled = 0;
+let hangStatus = false;
 /** Endless task. */
 const endless = slowApp.task.write({
   start: (): string => "e1",
-  status: (): TaskState<{ ok: boolean }> => { slowTicks++; return { status: "working" }; },
+  status: (): Promise<TaskState<{ ok: boolean }>> => {
+    slowTicks++;
+    return hangStatus ? new Promise(() => {}) : Promise.resolve({ status: "working" });
+  },
+  cancel: (): void => { slowCancelled++; },
 });
-void endless;
+/** Directly awaits endless task in-process. */
+const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
+void waitDirect;
 
 const contract = {
   tools: [
@@ -275,34 +285,64 @@ test("non-task tools/call holds up to 45s with progress, returns completed/faile
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
-  // 5) 45-second hold timeout (deterministic via fake timers) returns "Still running. It goes on; do not start it again."
+  // 5) 45-second hold timeout (deterministic via fake timers) bounds both polling and a hung status lookup without cancelling the task.
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   syncBuiltinESMExports();
-  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
-  slowTicks = 0;
+  t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });
   const inProc = bindApps(shop, { slow: null }, { slow: { endpoint: "http://slow.localhost/mcp", fetch: ((input, init) => slowApp.fetch(new Request(input, init))) as typeof fetch } }).slow;
-  const timedCall = inProc.tools.call({ name: "endless", arguments: {} });
-  for (let i = 0; i < 200 && slowTicks < 185; i++) {
-    await new Promise(resolve => setImmediate(resolve));
-    t.mock.timers.tick(250);
+  for (const hung of [false, true]) {
+    hangStatus = hung;
+    slowTicks = 0;
+    slowCancelled = 0;
+    const timedCall = inProc.tools.call({ name: "endless", arguments: {} });
+    if (hung) {
+      while (slowTicks < 1) await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(45_000);
+    } else {
+      for (let i = 0; i < 200 && slowTicks < 185; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+        t.mock.timers.tick(250);
+      }
+    }
+    assert.partialDeepStrictEqual(await timedCall, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
+    assert.equal(slowCancelled, 0);
   }
-  assert.partialDeepStrictEqual(await timedCall, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
 });
 
-test("SIGTERM releases an active non-task hold immediately without dropping the connection", { timeout: 10_000 }, async t => {
+test("SIGTERM releases an active non-task hold immediately even while status is pending, without cancelling the task", { timeout: 10_000 }, async t => {
   const exit = new Promise<void>(resolve => t.mock.method(process, "exit", (() => resolve()) as typeof process.exit));
-  const started = Promise.withResolvers<void>();
-  sigtermStarted = started.resolve;
+  const polling = Promise.withResolvers<void>();
+  sigtermPolling = polling.resolve;
+  sigtermCancelled = 0;
   const sigtermOrigin = await start(t, { default: sigtermApp });
   const sigtermClient = await connectClient(t, `${sigtermOrigin}/mcp`);
   const began = performance.now();
   const pending = sigtermClient.callTool({ name: "longJob", arguments: {} });
-  await started.promise;
-  await pause(50);
+  await polling.promise;
   process.emit("SIGTERM");
   assert.partialDeepStrictEqual(await pending, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
+  assert.equal(sigtermCancelled, 0);
   assert.ok(performance.now() - began < 5000, "SIGTERM released hold immediately");
   await exit;
+});
+
+test("direct in-process task waits stop polling when the active request disconnects, without cancelling the task", { timeout: 10_000 }, async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  hangStatus = false;
+  slowTicks = 0;
+  slowCancelled = 0;
+  const client = await testApp(slowApp);
+  t.after(() => client.close());
+  const controller = new AbortController();
+  const call = client.call(waitDirect, {}, { signal: controller.signal });
+  while (slowTicks < 1) await pause(10);
+  controller.abort();
+  await assert.rejects(call);
+  const ticksAtAbort = slowTicks;
+  await pause(250);
+  assert.equal(slowTicks, ticksAtAbort);
+  assert.equal(slowCancelled, 0);
+  assert.equal(logged.mock.callCount(), 0);
 });
 
 test("a wait for a task outlasts a server that is away for a while, and a start needs a task", { timeout: 20_000 }, async t => {

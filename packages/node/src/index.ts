@@ -7,12 +7,12 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec
 import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
-import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
+import { activeSignal, context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import type { FileInput, FileRules } from "./ext/files.shared.js";
 import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js";
 import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
-import { scopedSignal, sleep } from "./link.js";
+import { scopedSignal, sleep, untilAborted } from "./link.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolError, isRecord, type Constraint, type Task, type TaskState } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
@@ -164,7 +164,7 @@ export interface EventDeclarator {
   }): HolonEvent<undefined, Row>;
   <In, Row extends { id: string | number }>(spec: {
     now: (input: In) => Awaitable<string | number | null>;
-    poll: (input: NoInfer<In>, since: string | null) => Awaitable<Row[]>;
+    poll: (input: In, since: string | null) => Awaitable<Row[]>;
   }): HolonEvent<In, Row>;
 }
 
@@ -445,25 +445,40 @@ function tool(
   }
 
   const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
-    const release = scopedSignal(closing, holder.getStore()?.stopping);
-    const wake = scopedSignal(raw.mcpReq.signal, release);
+    const timedOut = new AbortController();
+    const timer = setTimeout(() => timedOut.abort(), HOLD_MS);
+    timer.unref?.();
+    const release = scopedSignal(closing, holder.getStore()?.stopping, timedOut.signal)!;
+    const wake = scopedSignal(raw.mcpReq.signal, release)!;
     const deadline = Date.now() + HOLD_MS;
     const progressToken = raw.mcpReq._meta?.progressToken;
-    for (let progress = 0; ;) {
-      if (raw.mcpReq.signal.aborted) return failure(`${name} was cancelled.`);
-      const state = await pollStatus(id, raw);
-      if (!state) return failure(STILL_RUNNING);
-      if (state.status === "completed") return state.result;
-      if (state.status === "cancelled") return failure(`${name} was cancelled.`);
-      if (release?.aborted || Date.now() >= deadline) return failure(STILL_RUNNING);
-      if (progressToken !== undefined) {
-        await raw.mcpReq.notify({
-          method: "notifications/progress",
-          params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
-        }).catch(() => {});
+    const released = () => raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : release.aborted || Date.now() >= deadline ? failure(STILL_RUNNING) : undefined;
+    try {
+      for (let progress = 0; ;) {
+        const stop = released();
+        if (stop) return stop;
+        const state = await untilAborted(pollStatus(id, raw), wake).catch((error: unknown) => {
+          if (wake.aborted) return undefined;
+          throw error;
+        });
+        if (!state) return released() ?? failure(STILL_RUNNING);
+        if (state.status === "completed") return state.result;
+        if (state.status === "cancelled") return failure(`${name} was cancelled.`);
+        const after = released();
+        if (after) return after;
+        if (progressToken !== undefined) {
+          await untilAborted(
+            raw.mcpReq.notify({
+              method: "notifications/progress",
+              params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
+            }),
+            wake,
+          ).catch(() => {});
+        }
+        await sleep(Math.min(HOLD_POLL_MS, Math.max(0, deadline - Date.now())), wake);
       }
-      await sleep(Math.min(HOLD_POLL_MS, Math.max(0, deadline - Date.now())), wake);
-      if (release?.aborted) return failure(STILL_RUNNING);
+    } finally {
+      clearTimeout(timer);
     }
   };
 
@@ -675,14 +690,17 @@ export class App implements McpHttpHandler {
       const runStatus = (id: string): Promise<TaskState<unknown> | null> => runAs(`${name}'s status`, "read", async () => status(id));
       const runCancel = cancel && ((id: string): Promise<void> => invoke(() => cancel(id)));
       const direct = async (...args: unknown[]): Promise<unknown> => {
+        const signal = activeSignal();
+        signal?.throwIfAborted();
         const id = await runStart(...args);
         for (;;) {
-          const state = await runStatus(id);
+          signal?.throwIfAborted();
+          const state = await untilAborted(runStatus(id), signal);
           if (!state) throw new Error(`${name}: task ${id} not found`);
           if (state.status === "completed") return state.value;
           if (state.status === "failed") throw new ToolError(state.message);
           if (state.status === "cancelled") throw new ToolError(`${name} was cancelled.`);
-          await sleep(100);
+          await sleep(100, signal);
         }
       };
       return Object.defineProperties(direct, {

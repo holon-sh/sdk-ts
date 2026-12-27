@@ -63,21 +63,26 @@ export function refusal(files: [FileInput, FileRules][]): string | undefined {
   }
 }
 
-const UNREAD_METHODS = new Set<string | symbol>(["bytes", "arrayBuffer", "stream", "text", "slice"]);
+const denyRead = (): never => {
+  throw new Error("confirm cannot read a file; it has only its name, type and size");
+};
 
-/** File handle passed to `confirm`: exposes metadata (`name`, `type`, `size`, `lastModified`) and throws on any byte read. */
+/** File handle passed to `confirm`: exposes metadata (`name`, `type`, `size`, `lastModified`) and throws on any direct or indirect byte read. */
 export function unread({ name, mimeType, size }: FileInput): File {
-  const target = new globalThis.File([], baseName(name) ?? "", { type: mimeType });
-  return new Proxy(target, {
-    get(obj, prop) {
-      if (prop === "size") return size;
-      if (UNREAD_METHODS.has(prop)) {
-        return () => { throw new Error("confirm cannot read a file; it has only its name, type and size"); };
-      }
-      const value: unknown = Reflect.get(obj, prop, obj);
-      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(obj) : value;
-    },
-  });
+  const { name: fileName, type, lastModified } = new globalThis.File([], baseName(name) ?? "", { type: mimeType });
+  return Object.freeze(Object.defineProperties(Object.create(globalThis.File.prototype) as File, {
+    name: { value: fileName, enumerable: true },
+    type: { value: type, enumerable: true },
+    size: { value: size, enumerable: true },
+    lastModified: { value: lastModified, enumerable: true },
+    bytes: { value: denyRead },
+    arrayBuffer: { value: denyRead },
+    stream: { value: denyRead },
+    text: { value: denyRead },
+    slice: { value: denyRead },
+    [Symbol.toPrimitive]: { value: denyRead },
+    [Symbol.for("nodejs.util.inspect.custom")]: { value: () => `File { name: ${JSON.stringify(fileName)}, type: ${JSON.stringify(type)}, size: ${size} }` },
+  }));
 }
 
 /** Genuine platform `File` constructed from an inline `FileInput`. */

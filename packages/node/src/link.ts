@@ -12,7 +12,7 @@ export interface Connection {
   close(): Promise<void>;
 }
 
-export type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal };
+export type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal; headers?: CallOptions["headers"] };
 type Session = <T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension) => Promise<T>;
 
 export interface EndpointLink {
@@ -76,7 +76,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
         propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
         return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
       },
-      requestInit: { credentials: "include", redirect: "error" },
+      requestInit: { credentials: "include", redirect: "error", ...(resolved.headers && { headers: resolved.headers }) },
     });
     const ready = client.connect(transport, { prior: peer });
     const close = async () => {

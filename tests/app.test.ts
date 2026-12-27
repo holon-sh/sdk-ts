@@ -503,7 +503,7 @@ const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string)
         scanStock: { readOnlyHint: true },
       },
     },
-    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } },
+    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true }, exportStock: { idempotentHint: true } } },
   },
   { catalog: { endpoint }, vague: { endpoint } },
 );
@@ -515,6 +515,10 @@ const preview = counter.fn.read(async (): Promise<void> => void (await apps.cata
 const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Stop a write task from a read. */
 const stopFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Stop a write task via a read-task handle (foreign prefix still checked). */
+const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Stop a task whose annotations omit readOnly/destructive hints (stays destructive). */
+const stopAmbiguousTask = counter.fn.write(async (): Promise<void> => apps.vague.tasks.cancel(`exportStock:${Date.now()}:exp-1`), { destructive: false });
 /** Stop a read task from a read (allowed). */
 const stopReadTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
 /** Stop a non-destructive write task from a non-destructive write (allowed). */
@@ -554,7 +558,9 @@ test("a function calls only tools and task cancellations of its own effect or we
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
     [stopFromRead, "stopFromRead is declared read and called catalog.exportStock, which is not read-only"],
-    [stopDestructiveTask, "stopDestructiveTask is declared destructive: false and called catalog.tasks/cancel, which may be destructive"],
+    [stopForeignTask, "stopForeignTask is declared read and called catalog.exportStock, which is not read-only"],
+    [stopAmbiguousTask, "stopAmbiguousTask is declared destructive: false and called vague.exportStock, which may be destructive"],
+    [stopDestructiveTask, "stopDestructiveTask is declared destructive: false and called catalog.clear, which may be destructive"],
     [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);

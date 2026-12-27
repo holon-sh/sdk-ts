@@ -1,12 +1,11 @@
 import { createHash } from "node:crypto";
 import type * as undici from "undici";
-import { localAppLabel } from "../context.js";
 import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import { ToolError } from "../protocol.js";
 
 export { checkCall } from "../holder.js";
 
-export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app"; callerApp?: string };
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
 export async function encodeFile(file: Blob): Promise<{ digest?: string; data?: string }> {
   const bytes = Buffer.from(await file.arrayBuffer());
@@ -27,11 +26,10 @@ export function peerCallSignal(identity?: IdentityOverride): AbortSignal | undef
 }
 
 function callerHeaders(identity: IdentityOverride | undefined, request: Answering | undefined): Record<string, string> {
-  if (identity?.kind === "app") return !isServingOnPlatform() && identity.callerApp ? { "x-holon-caller": `local/${localAppLabel(identity.callerApp)}` } : {};
+  if (identity?.kind === "app") return {};
   if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
   if (!request && isServingOnPlatform()) throw new Error("Cannot call an environment-bound dependency outside an active request without actAs(...) or asApp().");
-  if (!request) return {};
-  if (!request.token) return !request.ended && request.subject ? { "x-holon-subject": request.subject, ...(request.actor && { "x-holon-actor": request.actor }) } : {};
+  if (!request || !request.token) return {};
   if (request.ended) {
     if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
     return {};

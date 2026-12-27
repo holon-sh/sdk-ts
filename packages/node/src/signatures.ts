@@ -95,6 +95,14 @@ function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
 }
 
+function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
+  if (typeof schema !== "object" || seen.has(schema)) return false;
+  const next = new Set(seen).add(schema);
+  if (schema.$ref) return hasRowId(defs?.[schema.$ref.slice("#/$defs/".length)], defs, next);
+  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, next));
+  return schema.type === "object" && Boolean(schema.required?.includes("id")) && isTextOrNumber(schema.properties?.id);
+}
+
 const APART = 0, ALIKE = 1, MISTAKEN = 2;
 
 function mistakesFile(branches: NonNullable<JsonSchemaType["anyOf"]>, resolve: (schema: JsonSchemaType) => JsonSchemaType): boolean {
@@ -330,8 +338,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return [{ type: "object", ...whole, ...(byName.size && { $defs: Object.fromEntries(byName) }) }, files, value];
   }
 
-  const brandOf = (type: Api.Type, member: string) => {
-    const brand = checker.getTypeOfPropertyOfType(type, "~holon.fn");
+  const brandOf = (type: Api.Type, member: string, key = "~holon.fn") => {
+    const brand = checker.getTypeOfPropertyOfType(type, key);
     return brand && checker.getTypeOfPropertyOfType(brand, member);
   };
   const effectOf = (type: Api.Type): Effect | undefined => {
@@ -341,6 +349,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const callsIn = (body: Ast.Node): [Ast.CallExpression, Api.Type][] => {
     const calls: Ast.CallExpression[] = [];
     (function visit(node: Ast.Node) { if (ast.isCallExpression(node)) calls.push(node); node.forEachChild(visit); })(body);
+    if (!calls.length) return [];
     const callees = checker.getTypeAtLocation(calls.map(({ expression }) => expression));
     return calls.map((call, index) => [call, callees[index]!]);
   };
@@ -371,11 +380,13 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const expr = propExpr(obj, prop);
     return { sig, expr, body: sig?.declaration?.resolve(project) ?? resolvedDeclaration(expr) };
   };
-  const readInput = (signature: Signature, name: string, sig: Api.Signature, label = "") => {
-    const params = sig.getParameters().flatMap((parameter, index) => {
+  const paramsOf = (sig: Api.Signature): readonly Api.Type[] =>
+    sig.getParameters().flatMap((parameter, index) => {
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(sig, index)];
       return held !== at && checker.isTupleType(held) ? checker.getTypeArguments(held as Api.TypeReference) : [at];
     });
+  const readInput = (signature: Signature, name: string, sig: Api.Signature, label = "") => {
+    const params = paramsOf(sig);
     if (params.length > 1) refuse(name, `${label ? `${label} ` : ""}takes at most one parameter (input); call context() inside the function`);
     if (params[0]) {
       const [inputSchema, maxInlineBytes] = objectOf(params[0], `${name} input`, false);
@@ -402,15 +413,22 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       checkCalls(`${name}'s now`, "read", now.body);
       checkCalls(name, "read", poll.body);
       const signature: Signature = { description: describe(call, poll.expr, poll.body, name), event: true };
-      readInput(signature, name, now.sig, "now");
+      const nowParams = paramsOf(now.sig), pollParams = paramsOf(poll.sig);
+      if (nowParams.length > 1) refuse(name, "now takes at most one parameter (input); call context() inside the function");
+      if (pollParams.length > 2) refuse(name, "poll takes at most two parameters (input, since); call context() inside the function");
+      const declaredInput = brandOf(checker.getTypeAtLocation(call), "input", "~holon.event");
+      const inputType = (declaredInput && present(declaredInput).length ? declaredInput : undefined) ?? nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined);
+      if (inputType) {
+        const [inputSchema, maxInlineBytes] = objectOf(inputType, `${name} input`, false);
+        Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
+      }
       if (!ast.isFunctionLike(poll.body) || !poll.body.type) return refuse(`${name} event`, "write an explicit return type on poll so undeclared fields are never exposed"), signature;
       const pollRet = unwrap(checker.getAwaitedType(poll.sig.getReturnType()) ?? poll.sig.getReturnType());
       if (!pollRet.isTypeReference() || !checker.isArrayType(pollRet)) return refuse(`${name} event`, "poll must return a list of row objects, each with an id"), signature;
       const before = refused.size;
       const [rowSchema, , isValue] = objectOf(checker.getTypeArguments(pollRet)[0]!, `${name} event`, true);
       if (refused.size === before) {
-        const id = rowSchema.required?.includes("id") && rowSchema.properties?.id;
-        if (isValue || !isTextOrNumber(id)) refuse(`${name} event`, "each row must be an object with a required id (string or number)");
+        if (isValue || !hasRowId(rowSchema, rowSchema.$defs)) refuse(`${name} event`, "each row must be an object with a required id (string or number)");
         signature.outputSchema = rowSchema;
       }
       return signature;
@@ -509,7 +527,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
         if (files.has(path)) continue;
         const text = readFileSync(path, "utf8");
         try {
-          const found = /\b(fn|task|event)\b/.test(text) ? [...homes].map(home => read(typescript, project, home, source)) : [];
+          const found = [...homes].map(home => read(typescript, project, home, source));
           files.set(path, { text, signatures: Object.assign({}, ...found) });
         } catch (error) {
           if (failing(path)) throw error;

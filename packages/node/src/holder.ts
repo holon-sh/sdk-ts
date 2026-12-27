@@ -5,10 +5,6 @@ export interface Answering {
   authenticated: boolean;
   ended: boolean;
   expiresAt?: number;
-  /** Local dev forwarded subject when HOLON_PLATFORM !== "1". */
-  subject?: string;
-  /** Local dev forwarded actor when HOLON_PLATFORM !== "1". */
-  actor?: string;
   /** Aborted when the request ends, however it ends. */
   signal?: AbortSignal;
   /** Aborted when the caller hangs up before its answer. */

@@ -1,12 +1,12 @@
 import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskState, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
-  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; exportPdf: { id: string } };
-  outputs: { search: { threads: string[] }; tasks: { open: number } };
+  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; exportPdf: { id: string }; status: { folder: string } };
+  outputs: { search: { threads: string[] }; tasks: { open: number }; status: { unread: number } };
   returns: { refresh: "void"; exportPdf: "file" };
   resources: { "mail://unread": { count: number } };
-  subscriptions: { mailArrived: { folder: string }; heartbeat: {} };
-  occurrences: { mailArrived: { subject: string }; heartbeat: { seq: number } };
+  subscriptions: { mailArrived: { folder: string }; heartbeat: {}; status: { folder: string } };
+  occurrences: { mailArrived: { subject: string }; heartbeat: { seq: number }; status: { unread: number } };
 }
 interface Reports {
   inputs: { exportOrders: { store: string }; tidy: {}; orders: { store?: string }; pack: { id: string } };
@@ -51,6 +51,10 @@ for await (const { id, cursor, data } of apps.mail.mailArrived.subscribe({ folde
 const hbSince: string = await apps.mail.heartbeat.now();
 for await (const { data } of apps.mail.heartbeat.subscribe({ since: hbSince })) data.seq satisfies number;
 for await (const { data } of apps.mail.heartbeat.subscribe({}, { since: hbSince })) data.seq satisfies number;
+const { unread }: { unread: number } = await apps.mail.status({ folder: "inbox" });
+void unread;
+const statusSince: string = await apps.mail.status.now({ folder: "inbox" });
+for await (const { data } of apps.mail.status.subscribe({ folder: "inbox" }, { since: statusSince })) data.unread satisfies number;
 
 await apps.actAs("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });
 await apps.files.tools.call({ name: "save", arguments: { path: "a.txt" } });
@@ -58,7 +62,7 @@ export const same: typeof apps.mail = await apps.mail;
 export const hosted: SessionClient<Mail> = apps.mail;
 const tools: Tools<Mail> = apps.mail;
 export const found: { threads: string[] } = await tools.search({ query: "invoices" });
-export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, exportPdf: true };
+export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, exportPdf: true, status: true };
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
 export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
 const state: TaskState<{ url: string }> = await exporting.status();

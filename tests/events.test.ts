@@ -9,14 +9,18 @@ import { scripted, serve } from "./helpers.ts";
 
 const defaultContract = { tools: [], events: [{ name: "roomSaid" }, { name: "roomLeft" }] } as const;
 
-async function rooms(t: TestContext) {
+async function rooms(t: TestContext, onRequest?: (req: { headers: Record<string, string | string[] | undefined> }) => void) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
   const said = events.registerEvent("roomSaid", {
     emitOnly: true,
     inputSchema: z.object({ room: z.string() }),
     payloadSchema: z.object({ text: z.string() }),
   });
-  const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
+  const { endpoint } = await serve(t, () => {
+    const server = new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] });
+    server.registerTool("roomSaid", { inputSchema: z.object({ room: z.string() }) }, ({ room }) => ({ content: [{ type: "text", text: `history:${room}` }] }));
+    return server;
+  }, onRequest);
   const client = <const C extends Contract = typeof defaultContract>(contract: C = defaultContract as unknown as C, binding?: Partial<EndpointBinding>) =>
     bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app;
   return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };
@@ -57,6 +61,19 @@ test("an event property gets the current cursor via now() and streams occurrence
   await new Promise(resolve => setTimeout(resolve, 100));
   await said.terminate(new EventsError("forbidden", "Access revoked"));
   await assert.rejects(ended, error => ProtocolError.isInstance(error));
+
+  // Same-name tool and event: both remain reachable on the same client property.
+  const shared = client({
+    tools: [{ name: "roomSaid", inputSchema: { type: "object", properties: { room: { type: "string" } }, required: ["room"] } }],
+    returns: { roomSaid: "text" },
+    events: [{ name: "roomSaid" }],
+  });
+  assert.equal(await shared.roomSaid({ room: "a" }), "history:a");
+  assert.deepEqual(shared.roomSaid.prepare({ room: "a" }), { app: "app", name: "roomSaid", arguments: { room: "a" } });
+  const sharedSince = await shared.roomSaid.now({ room: "a" });
+  const sharedGot = take(shared.roomSaid.subscribe({ room: "a" }, { since: sharedSince }), 1);
+  await say("shared");
+  assert.deepEqual((await sharedGot).map(e => e.id), ["shared"]);
 });
 
 test("breaking early saves a cursor that resumes without skipping events, and aborting signal ends cleanly", { timeout: 15_000 }, async t => {
@@ -96,8 +113,13 @@ test("breaking early saves a cursor that resumes without skipping events, and ab
   assert.throws(() => roomSaid.subscribe({ room: "a" }, { since: "" }), TypeError);
 });
 
-test("now() honors timeouts, surfaces server refusals, rejects cursorless events, and retries while server is away", { timeout: 15_000 }, async t => {
+test("now() forwards request headers, honors timeouts, surfaces server refusals, rejects cursorless events, and retries while server is away", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
+  const gated: typeof fetch = (input, init) => new Headers(init?.headers).get("x-workspace") === "a" ? fetch(input, init) : Promise.resolve(new Response(null, { status: 403 }));
+  const guarded = client(defaultContract, { fetch: gated });
+  await assert.rejects(guarded.roomSaid.now({ room: "a" }), { status: 403 });
+  assert.ok(await guarded.roomSaid.now({ room: "a" }, { headers: { "x-workspace": "a" } }));
+
   const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
   await assert.rejects(client(defaultContract, { fetch: stalled }).roomSaid.now({ room: "a" }, { timeout: 50 }), { name: "TimeoutError" });
 
@@ -105,6 +127,7 @@ test("now() honors timeouts, surfaces server refusals, rejects cursorless events
   const refusing = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
   const refusingApp = bindApps({ name: "test", version: "1.0.0" }, { app: defaultContract }, { app: { endpoint: refusing } }).app;
   await assert.rejects(refusingApp.roomSaid.now({}), refusal);
+  await assert.rejects(refusingApp.roomSaid.now({ about: new File(["a"], "a.txt") }), refusal);
   await assert.rejects(take(refusingApp.roomSaid.subscribe({}, { since: "1" }), 1), refusal);
 
   const cursorlessResults: Record<string, object> = {

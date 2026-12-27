@@ -58,11 +58,6 @@ export function callerIdentifier(app: string, session: string): string {
   return `dev_${slug.slice(0, 24)}_${session.replaceAll("-", "_").slice(0, 16)}_${digest}`;
 }
 
-export function localAppLabel(name: string): string {
-  const candidate = (name.split("/").at(-1) ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 49).replace(/-+$/, "");
-  return appName.test(candidate) && !reservedApps.has(candidate) ? candidate : "local-app";
-}
-
 function parseCaller(raw: unknown): Caller | null {
   if (!isRecord(raw) || typeof raw.app !== "string" || typeof raw.session !== "string") return null;
   try {
@@ -111,6 +106,9 @@ export function withContext<T>(raw: ServerContext, run: () => T): T {
     },
   }, run);
 }
+
+/** Returns the active request's abort signal when inside a function, task, or event request. */
+export const activeSignal = (): AbortSignal | undefined => activeContext.getStore()?.signal;
 
 /** Returns the active request's caller, owner, origin, abort signal, and MCP context inside a function, task, or event callback. */
 export function context(): Context {
