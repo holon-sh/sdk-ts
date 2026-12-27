@@ -92,7 +92,7 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
   }
 });
 
-test("tools.list walks every page, and an unfinished SSE response stream rejects", { timeout: 10000 }, async t => {
+test("tools.list walks every page, and an unfinished SSE response stream rejects", { timeout: 10000 }, async () => {
   const page = (name: string, nextCursor?: string) => ({ tools: [{ name, inputSchema: { type: "object" } }], nextCursor, ttlMs: 0, cacheScope: "private" });
   const { orders, svc } = bindApps({ name: "test", version: "1" }, { orders: null, svc: null }, {
     orders: { endpoint: "http://orders.localhost/mcp", fetch: answering(({ cursor }) => cursor ? page("ship") : page("hold", "second")) },

@@ -6,8 +6,7 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToo
 import { z } from "zod";
 import { App, context, ToolError, type TaskState } from "holon-sh";
 import { bindApps, createApps, ToolCallError, type AppClient, type Untyped } from "holon-sh/runtime";
-import { testApp } from "holon-sh/testing";
-import { connectClient, environment, serve, start } from "./helpers.ts";
+import { connectClient, environment, openApp, serve, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -154,7 +153,6 @@ const endless = slowApp.task.write({
 });
 /** Directly awaits endless task in-process. */
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
-void waitDirect;
 
 let extClient: {
   scan: { task(id: string): { cancel(): Promise<void> } };
@@ -341,8 +339,7 @@ test("direct in-process task waits stop polling when the active request disconne
   hangStatus = false;
   slowTicks = 0;
   slowCancelled = 0;
-  const client = await testApp(slowApp);
-  t.after(() => client.close());
+  const client = await openApp(t, slowApp);
   const controller = new AbortController();
   const call = client.call(waitDirect, {}, { signal: controller.signal });
   while (slowTicks < 1) await pause(10);
@@ -420,8 +417,7 @@ test("read-task cancellation allows opaque colon-bearing IDs while enforcing Hol
     external: { endpoint: "http://external.localhost/mcp", fetch: ((input, init) => handler.fetch(new Request(input, init))) as typeof fetch },
   }).external as unknown as typeof extClient;
 
-  const caller = await testApp(extCaller);
-  t.after(() => caller.close());
+  const caller = await openApp(t, extCaller);
   // Opaque external ID containing a colon preserves the read handle's effect.
   await caller.call(cancelReadOpaque, { id: "job:123" });
   assert.deepEqual(cancelledIds, ["job:123"]);
@@ -436,8 +432,8 @@ test("read-task cancellation allows opaque colon-bearing IDs while enforcing Hol
 });
 
 test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }, async t => {
-  const client = await testApp(reports, { principal: { subject: "ada" } });
-  t.after(async () => { jobs.clear(); await client.close(); });
+  const client = await openApp(t, reports, { principal: { subject: "ada" } });
+  t.after(() => jobs.clear());
   assert.deepEqual(await client.call(report, { store: "quick" }), { rows: 1 });
   assert.equal(await client.call(clear, {}, { confirm: "Clear every report?" }), undefined);
   await assert.rejects(client.call(report, { store: "broken" }), { code: -32603, message: /report's status failed/ });
