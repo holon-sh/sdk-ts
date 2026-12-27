@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate, setTimeout as pause } from "node:timers/promises";
-import { App, ToolError } from "holon-sh/app";
+import { App, ToolError } from "holon-sh";
 import { bindApps, createApps, type AppClient, type EndpointBinding, type Untyped } from "holon-sh/runtime";
 import { connectClient, environment, openApp, start } from "./helpers.ts";
 

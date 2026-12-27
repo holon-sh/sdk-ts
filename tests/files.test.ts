@@ -2,8 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
-import { App, type MaxItems } from "holon-sh/app";
-import { downloads, type Accept, type File, type MaxSize } from "holon-sh/files";
+import { App, File as HolonFile, type Accept, type MaxItems, type MaxSize } from "holon-sh";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { press } from "./fixtures/press.ts";
 import { connectClient, environment, openApp, scripted, serve, start } from "./helpers.ts";
@@ -38,47 +37,47 @@ async function files(t: TestContext, settings: Record<string, number>, answer: (
 
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
-const read = (file: File | undefined) => new Response(file?.stream()).text();
 
 type Json = null | string | Json[] | { [key: string]: Json };
-void (({ save, attach, open, tools, tasks }: AppClient<{ inputs: { attach: { receipt: File; more?: Array<{ scan: File }> }; save: { file?: File; more?: Array<string | File>; pair?: [string, File?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, blob: Blob) => {
+void (({ save, attach, open, tools, tasks }: AppClient<{ inputs: { attach: { receipt: File; more?: Array<{ scan: File }> }; save: { file?: File; more?: Array<string | File>; pair?: [string, File?]; note?: Json }; open: { id: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>, file: File) => {
   save();
   // @ts-expect-error
   open();
-  save({ file: blob, more: ["note", blob], pair: ["note", blob], note: [{ key: ["value"] }] });
+  save({ file, more: ["note", file], pair: ["note", file], note: [{ key: ["value"] }] });
   // @ts-expect-error
   save({ file: { id: "empty", mimeType: "text/plain", size: 0 } });
-  tools.call({ name: "save", arguments: { file: blob } });
-  tasks.start({ name: "save", arguments: { file: blob } });
-  attach({ receipt: blob, more: [{ scan: blob }] });
+  tools.call({ name: "save", arguments: { file } });
+  tasks.start({ name: "save", arguments: { file } });
+  attach({ receipt: file, more: [{ scan: file }] });
   const sent = { id: "a", mimeType: "text/plain", size: 4, data: "cGFpZA==" };
   attach.prepare({ receipt: sent, more: [{ scan: sent }] });
   tools.prepare({ name: "attach", arguments: { receipt: sent } });
   // @ts-expect-error
   attach({ receipt: { type: "text/plain", size: 4, stream: "paid" } });
   // @ts-expect-error
-  attach.prepare({ receipt: blob });
+  attach.prepare({ receipt: file });
   // @ts-expect-error
-  attach.prepare({ receipt: sent, more: [{ scan: blob }] });
+  attach.prepare({ receipt: sent, more: [{ scan: file }] });
   // @ts-expect-error
-  tools.prepare({ name: "attach", arguments: { receipt: blob } });
+  tools.prepare({ name: "attach", arguments: { receipt: file } });
   // @ts-expect-error
-  save.prepare({ file: blob });
+  save.prepare({ file });
   // @ts-expect-error
-  tools.prepare({ name: "save", arguments: { file: blob } });
+  tools.prepare({ name: "save", arguments: { file } });
   // @ts-expect-error
   save({ file: "note" });
   // @ts-expect-error
-  save({ pair: [blob, "note"] });
+  save({ pair: [file, "note"] });
   // @ts-expect-error
-  save({ note: blob });
+  save({ note: file });
 });
 
-test("a file is sent wherever the arguments' JSON has one, and one the server cannot take never leaves", { timeout: 10000 }, async t => {
+test("holon-sh exports platform File, sends files inline, and rejects files exceeding server limits", { timeout: 10000 }, async t => {
+  assert.equal(HolonFile, globalThis.File);
   const { calls, save } = await files(t, { maxInlineBytes: 8 }, () => text("saved"));
   const record = (id: string, body: string) => ({ id, mimeType: "application/octet-stream", size: body.length, digest: { algorithm: "sha-256", value: sha256(body) }, ...(body && { data: btoa(body) }) });
-  class Scan { page = new Blob(["ok"]); }
-  await save({ file: new globalThis.File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["c"]) } });
+  class Scan { page = new File(["ok"], ""); }
+  await save({ file: new File(["hello"], "dir\\a.txt", { type: "text/plain" }), more: ["note", new Blob([])], bag: { extra: new Blob(["c"]) } });
   await save({ bag: new Scan() });
   await save({ file: { toJSON: () => new Blob(["ok"]) } });
   assert.deepEqual(calls, [
@@ -90,21 +89,6 @@ test("a file is sent wherever the arguments' JSON has one, and one the server ca
   assert.equal(calls.length, 3);
 });
 
-test("downloads gives the files a result embeds, by the base name in their URI", { timeout: 10000 }, async t => {
-  const content = [
-    { type: "resource" as const, resource: { uri: "https://x.org/%FF/a%2FC:q3%20orders.csv?sig=a/b#c", mimeType: "text/csv", blob: btoa("a,b\n1,2") } },
-    { type: "resource" as const, resource: { uri: "note://hello.md", text: "é" } },
-    { type: "resource" as const, resource: { uri: "file:///%", blob: "" } },
-    { type: "text" as const, text: "Exported." },
-  ];
-  const { save } = await files(t, {}, () => ({ content }));
-  const result = await save({});
-  assert.deepEqual(result.content, content);
-  const found = await Promise.all(downloads(result).map(async file => [file.name, file.type, file.size, await read(file)]));
-  assert.deepEqual(found, [["q3 orders.csv", "text/csv", 7, "a,b\n1,2"], ["hello.md", "text/plain", 2, "é"], [undefined, "application/octet-stream", 0, ""]]);
-  assert.deepEqual(downloads({}), []);
-});
-
 const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
 type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
 interface Page { scan: Photo }
@@ -114,10 +98,23 @@ let ran = 0;
 const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo | string)[] & MaxItems<3>; pages?: Page[] & MaxItems<1>; note?: File & MaxSize<4> | null }): Promise<{ added: string[] }> => {
   ran += 1;
   const all = [...photos, ...pages.map(({ scan }) => scan), ...(note ? [note] : [])];
-  return { added: await Promise.all(all.map(async photo => typeof photo === "string" ? photo : `${photo.name} ${photo.type} ${photo.size} ${await read(photo)}`)) };
+  return { added: await Promise.all(all.map(async photo => {
+    if (typeof photo === "string") return photo;
+    // Genuine platform File: bytes(), new Blob([file]), and structuredClone(file) all preserve bytes.
+    const bytes = await photo.bytes();
+    assert.equal(new Blob([photo]).size, bytes.length);
+    assert.equal((await structuredClone(photo).bytes()).length, bytes.length);
+    return `${photo.name} ${photo.type} ${photo.size} ${Buffer.from(bytes).toString("utf8")}`;
+  })) };
 }, {
   confirm: ({ photos: [first], note }) => {
-    if (note) note.stream();
+    if (note) {
+      assert.equal(typeof note.lastModified, "number");
+      for (const method of ["bytes", "arrayBuffer", "stream", "text", "slice"] as const) {
+        assert.throws(() => (note[method] as () => unknown)(), /confirm cannot read a file/);
+      }
+      note.bytes();
+    }
     return typeof first === "object" ? `Add ${first.name}, ${first.type}, ${first.size} bytes?` : null;
   },
 });
@@ -130,13 +127,13 @@ interface Report { text: string; at?: Spot; screenshot?: File & MaxSize<4>; cove
 interface Search { text: string; like?: File & MaxSize<4> }
 
 /** Report a problem. */
-const report = album.fn.write((input: Report): void => {});
+const report = album.fn.write((_input: Report): void => {});
 
 /** Find a photo. */
-const find = album.fn.read((input: Search | { like: File & MaxSize<4> }): void => {});
+const find = album.fn.read((_input: Search | { like: File & MaxSize<4> }): void => {});
 
 /** Export a page. */
-const print = album.fn.read(({ bytes }: { bytes: number }): File => (bytes ? new Blob([new Uint8Array(bytes)]) : Object.assign(new Blob([]), { stream(): never { throw new Error("no paper"); } })));
+const print = album.fn.read(({ bytes }: { bytes: number }): File => (bytes ? new File([new Uint8Array(bytes)], "") : Object.assign(new File([], "empty"), { arrayBuffer(): never { throw new Error("no paper"); } })));
 
 /** Say how many calls ran. */
 const count = album.fn.read((): { ran: number } => ({ ran }));
@@ -144,14 +141,19 @@ const count = album.fn.read((): { ran: number } => ({ ran }));
 const archive = new App({ name: "com.example/archive", version: "0.1.0", description: "An archive", handler: { maxRequestBodySize: 1_000_000 } });
 
 /** Keep a file. */
-const keep = archive.fn.write((input: { page: { is: "thumbnail"; scan: File & MaxSize<1> } | { is: "original"; scan: File & MaxSize<4> }; padding?: string }): void => {});
+const keep = archive.fn.write((_input: { page: { is: "thumbnail"; scan: File & MaxSize<1> } | { is: "original"; scan: File & MaxSize<4> }; padding?: string }): void => {});
 
 test("an app takes files from the first function declared to, and keeps the subscribers it had", { timeout: 10000 }, async t => {
   const url = `${await start(t, { default: press })}/mcp`;
-  const print = { name: "print", arguments: { padding: "a".repeat(4_194_304) } };
   const before = await connectClient(t, url);
   assert.equal(before.getServerCapabilities()?.extensions, undefined);
-  await assert.rejects(before.callTool(print), /must not exceed 4194304 bytes/);
+  const oversized = await press.fetch(new Request("http://press.test/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "print", arguments: { padding: "a".repeat(4_194_304) } } }),
+  }));
+  assert.equal(oversized.status, 413);
+  assert.match(await oversized.text(), /must not exceed 4194304 bytes/);
   const { closed } = await before.listen({ toolsListChanged: true });
   await import("./fixtures/scan.ts");
   const after = await connectClient(t, url);
@@ -164,27 +166,33 @@ test("an app takes files from the first function declared to, and keeps the subs
   assert.equal(await closed, "graceful");
 });
 
-const jpeg = (name: string, body: string) => new globalThis.File([body], name, { type: "image/jpeg" });
+const jpeg = (name: string, body: string) => new File([body], name, { type: "image/jpeg" });
 
-test("a function takes files at any depth of its input, and its confirm sees only what they are", async t => {
+test("a function receives genuine platform Files at any depth, and confirm sees only Proxy metadata", async t => {
   const logged = t.mock.method(console, "error", () => {});
   const client = await openApp(t, album);
   const asked = { confirm: "Add a.jpg, image/jpeg, 5 bytes?" };
-  const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new globalThis.File([], "c.HEIC")], pages: [{ scan: new globalThis.File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
+  const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new File([], "c.HEIC")], pages: [{ scan: new File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
   assert.deepEqual(added, ["a.jpg image/jpeg 5 alpha", "b", "c.HEIC application/octet-stream 0 ", "d.pdf application/pdf;version=2 5 delta"]);
   await assert.rejects(client.call(add, { photos: ["b"], note: jpeg("n.jpg", "note") }), /add failed/);
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /confirm cannot read a file/);
 });
 
-test("a returned file is embedded in the result, whatever its size", async t => {
+test("a returned file is embedded in the result and unwrapped as a genuine File by runtime clients", async t => {
   const client = await openApp(t, album);
-  const copied = await client.tools.call({ name: "copy", arguments: { file: new globalThis.File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
+  const copied = await client.tools.call({ name: "copy", arguments: { file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
   assert.deepEqual(copied.content, [
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
   ]);
-  const { type, size, stream } = await client.call(print, { bytes: 9_000_000 });
-  assert.deepEqual([type, size, (await new Response(stream()).arrayBuffer()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
+  const typed = bindApps({ name: "shop", version: "1" }, { album: { tools: [{ name: "copy", inputSchema: { type: "object" } }], returns: { copy: "file" } } }, { album: { endpoint: client.url } }).album;
+  const returned = await typed.copy({ file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) }) as File;
+  assert.ok(returned instanceof File);
+  assert.deepEqual([returned.name, returned.type, await returned.text()], ["q3 orders.csv", "text/csv", "a,b"]);
+
+  const printed = await client.call(print, { bytes: 9_000_000 });
+  assert.ok(printed instanceof File);
+  assert.deepEqual([printed.type, printed.size, (await printed.bytes()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
   t.mock.method(console, "error", () => {});
   await assert.rejects(client.call(print, { bytes: 0 }), /print failed\. The app's logs have the cause/);
 });
@@ -200,16 +208,16 @@ test("an app takes the most bytes of files that one of its functions declares, b
     assert.equal((await connected.callTool({ name: "copy", arguments: { ...most, ...over } })).isError, true);
   }
   const limited = await openApp(t, archive);
-  const scan = new Blob(["scan"]);
+  const scan = new File(["scan"], "scan.bin");
   await limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(900_000) });
   await assert.rejects(limited.call(keep, { page: { is: "original", scan }, padding: "a".repeat(1_000_000) }), /1000000/);
   await assert.rejects(limited.call(keep, { page: { is: "thumbnail", scan } }), /keep did nothing: .* is 4 bytes, over the limit of 1/);
 });
 
-test("a function is given a file's name without its folders and drives", async t => {
+test("a function is given a file's safe baseName (and empty string, never 'undefined', when unnamed)", async t => {
   const client = await openApp(t, album);
-  for (const [name, given] of [["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]]) {
-    const { content } = await client.tools.call({ name: "copy", arguments: { file: { id: "a", name, mimeType: "text/plain", size: 0 } } });
+  for (const [name, given] of [[undefined, "file"], ["../../q3.csv", "q3.csv"], ["..\\..\\q3.csv", "q3.csv"], ["C:D:q3.csv", "q3.csv"], ["a/C:..", "file"], ["a/.", "file"], ["a/", "file"], ["9:30 ..é.csv", "9:30 ..é.csv"]] as const) {
+    const { content } = await client.tools.call({ name: "copy", arguments: { file: { id: "a", ...(name !== undefined && { name }), mimeType: "text/plain", size: 0 } } });
     assert.partialDeepStrictEqual(content, [{ text: `${given} (text/plain, 0 bytes)` }]);
   }
 });
@@ -238,15 +246,15 @@ test("a caller that does not declare the files extension is offered each functio
   const tools = await client.tools.list();
   assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
   assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "file", "object"]);
-  const [, , report, find, ...rest] = tools;
-  assert.deepEqual(Object.keys(report!.inputSchema.properties!), ["text", "at", "screenshot", "cover", "pages"]);
+  const [, , rep, fnd, ...rest] = tools;
+  assert.deepEqual(Object.keys(rep!.inputSchema.properties!), ["text", "at", "screenshot", "cover", "pages"]);
   const at = { $ref: "#/$defs/Spot" };
-  const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
+  const textSchema = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
   const $defs = { Spot: { type: "object", properties: { x: { type: "number" }, within: at }, required: ["x"], additionalProperties: false } };
   const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
   assert.deepEqual((await undeclared.listTools()).tools, [
-    { ...report, inputSchema: { ...text, properties: { ...text.properties, at }, $defs } },
-    { ...find, inputSchema: { type: "object", anyOf: [text] } },
+    { ...rep, inputSchema: { ...textSchema, properties: { ...textSchema.properties, at }, $defs } },
+    { ...fnd, inputSchema: { type: "object", anyOf: [textSchema] } },
     ...rest,
   ]);
 });
@@ -265,7 +273,7 @@ test("a server that asks for consent at discovery gets a file's bytes only after
   const { files: client } = createApps({ name: "script", version: "1" }, { files: { tools: [{ name: "save", inputSchema: schema }] } });
   const save = (then: typeof discovery, options?: ToolCallOptions) => {
     discovery = consent;
-    return client.save({ file: new Blob(["hello"]) }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
+    return client.save({ file: new File(["hello"], "hello.txt") }, { elicit: ({ mode }) => { assert.equal(mode, "url"); discovery = then; return { action: "accept" }; }, ...options });
   };
 
   await save(supported);

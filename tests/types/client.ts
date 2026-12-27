@@ -1,26 +1,25 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
-import type { Task } from "holon-sh/tasks";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskState, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
-  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string } };
+  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; exportPdf: { id: string } };
   outputs: { search: { threads: string[] }; tasks: { open: number } };
-  returns: { refresh: "void" };
+  returns: { refresh: "void"; exportPdf: "file" };
   resources: { "mail://unread": { count: number } };
-  subscriptions: { "mail.arrived": { folder: string } };
-  occurrences: { "mail.arrived": { subject: string } };
+  subscriptions: { mailArrived: { folder: string }; heartbeat: {} };
+  occurrences: { mailArrived: { subject: string }; heartbeat: { seq: number } };
 }
 interface Reports {
   inputs: { exportOrders: { store: string }; tidy: {}; orders: { store?: string }; pack: { id: string } };
   outputs: { exportOrders: { url: string }; orders: { ids: string[] }; pack: { ok: boolean } };
   returns: { tidy: "void" };
   resources: {};
-  subscriptions: {};
-  occurrences: {};
+  subscriptions: { orderPlaced: { store: string } };
+  occurrences: { orderPlaced: { id: number; item: string } };
   tasks: { exportOrders: true; tidy: true };
   reads: { orders: true };
 }
 interface Notes {
-  inputs: { remind: { at: string }; events: { since: string } };
+  inputs: { remind: { at: string }; tasks: { since: string } };
   outputs: {};
   returns: {};
   resources: {};
@@ -33,26 +32,37 @@ declare const draft: { query?: string };
 
 export const { threads }: { threads: string[] } = await apps.mail.search({ query: "invoices" });
 export const refreshed: void = await apps.mail.refresh();
+export const pdf: File = await apps.mail.exportPdf({ id: "1" });
 export const archived: CompleteResult<unknown> = await apps.mail.archive({ id: "1" });
 export const search: ToolCall = apps.mail.search.prepare({ query: "invoices" });
 export const reminder: ToolCall = apps.asApp().notes.remind.prepare({ at: "09:00" });
 export const listing: ToolCall = apps.mail.tools.prepare({ name: "tasks", arguments: { list: "inbox" } });
-export const recap: ToolCall = apps.notes.tools.prepare({ name: "events", arguments: { since: "monday" } });
+export const recap: ToolCall = apps.notes.tools.prepare({ name: "tasks", arguments: { since: "monday" } });
 export const open: ToolResult<{ open: number }> = await apps.mail.tools.call({ name: "tasks", arguments: { list: "inbox" } });
 export const started: ToolResult<{ threads: string[] }> | CreateTaskResult = await apps.mail.tasks.start({ name: "search", arguments: { query: "invoices" } });
 export const { count }: { count: number } = await apps.mail.resources["mail://unread"].read();
-for await (const { data } of await apps.mail.events.subscribe("mail.arrived", { folder: "inbox" })) data.subject satisfies string;
+
+const since: string = await apps.mail.mailArrived.now({ folder: "inbox" });
+for await (const { id, cursor, data } of apps.mail.mailArrived.subscribe({ folder: "inbox" }, { since })) {
+  id satisfies string;
+  cursor satisfies string;
+  data.subject satisfies string;
+}
+const hbSince: string = await apps.mail.heartbeat.now();
+for await (const { data } of apps.mail.heartbeat.subscribe({ since: hbSince })) data.seq satisfies number;
+for await (const { data } of apps.mail.heartbeat.subscribe({}, { since: hbSince })) data.seq satisfies number;
+
 await apps.actAs("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });
 await apps.files.tools.call({ name: "save", arguments: { path: "a.txt" } });
 export const same: typeof apps.mail = await apps.mail;
 export const hosted: SessionClient<Mail> = apps.mail;
 const tools: Tools<Mail> = apps.mail;
 export const found: { threads: string[] } = await tools.search({ query: "invoices" });
-export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true };
+export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, exportPdf: true };
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
 export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
-const state = await exporting.status();
-export const progress: string | undefined = state.done ? state.value.url : state.message;
+const state: TaskState<{ url: string }> = await exporting.status();
+export const progress: string | undefined = state.status === "completed" ? state.value.url : state.status === "cancelled" ? undefined : state.message;
 export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();
 for await (const { ids } of apps.reports.orders.watch({}, { signal: AbortSignal.timeout(1000) })) ids.length satisfies number;
@@ -60,6 +70,10 @@ export const awaited: { url: string } = await apps.reports.exportOrders({ store:
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
 
+// @ts-expect-error
+apps.mail.events;
+// @ts-expect-error
+apps.mail.mailArrived.subscribe({ folder: "inbox" }, {});
 // @ts-expect-error
 state.value;
 // @ts-expect-error
@@ -97,7 +111,7 @@ apps.mail.search.prepare(draft);
 // @ts-expect-error
 apps.notes.remind({ at: "09:00" });
 // @ts-expect-error
-apps.notes.events.prepare({ since: "monday" });
+apps.notes.tasks.prepare({ since: "monday" });
 // @ts-expect-error
 apps.notes.tools.call({ name: "remind", arguments: { at: "09:00" } });
 // @ts-expect-error

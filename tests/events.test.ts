@@ -4,113 +4,124 @@ import { ProtocolError } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { bindApps, type Contract, type EndpointBinding, type Subscription } from "holon-sh/runtime";
+import { bindApps, type Contract, type EndpointBinding, type Event } from "holon-sh/runtime";
 import { scripted, serve } from "./helpers.ts";
+
+const defaultContract = { tools: [], events: [{ name: "roomSaid" }, { name: "roomLeft" }] } as const;
 
 async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
-  const said = events.registerEvent("room.said", {
+  const said = events.registerEvent("roomSaid", {
     emitOnly: true,
     inputSchema: z.object({ room: z.string() }),
     payloadSchema: z.object({ text: z.string() }),
   });
   const { endpoint } = await serve(t, () => new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] }));
-  const client = (contract: Contract | null = null, binding?: Partial<EndpointBinding>) =>
-    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app.events;
+  const client = <const C extends Contract = typeof defaultContract>(contract: C = defaultContract as unknown as C, binding?: Partial<EndpointBinding>) =>
+    bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app;
   return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };
 }
 
-async function take(subscription: Subscription, count: number) {
-  const ids: string[] = [];
-  for await (const event of subscription) {
-    ids.push(event.eventId);
-    if (ids.length === count) break;
+async function take(stream: AsyncIterable<Event>, count: number) {
+  const got: Event[] = [];
+  for await (const event of stream) {
+    got.push(event);
+    if (got.length === count) break;
   }
-  return ids;
+  return got;
 }
 
-test("a client lists event types, and gets an event's occurrences by push and by poll until the server ends them", { timeout: 20_000 }, async t => {
+test("an event property gets the current cursor via now() and streams occurrences by push and poll until terminated", { timeout: 20_000 }, async t => {
   const { said, client, say } = await rooms(t);
-  const { list, subscribe } = client();
-  assert.deepEqual((await list()).map(({ name }) => name), ["room.said"]);
+  const app = client();
+  assert.ok(!("events" in app));
 
-  const subscriptions = [await subscribe("room.said", { room: "a" }, { delivery: "push" }), await subscribe("room.said", { room: "a" }, { delivery: "poll" })];
-  assert.deepEqual(subscriptions.map(({ delivery }) => delivery), ["push", "poll"]);
+  const since = await app.roomSaid.now({ room: "a" });
+  assert.ok(since);
+  const pushed = take(app.roomSaid.subscribe({ room: "a" }, { since, delivery: "push" }), 2);
+  const polled = take(app.roomSaid.subscribe({ room: "a" }, { since, delivery: "poll" }), 2);
   await say("one");
   await say("two");
-  for (const subscription of subscriptions) assert.deepEqual(await take(subscription, 2), ["one", "two"]);
+  for (const got of [await pushed, await polled]) {
+    assert.deepEqual(got.map(({ id, data }) => [id, data]), [["one", { text: "one" }], ["two", { text: "two" }]]);
+  }
 
-  await assert.rejects(subscribe("room.left", {}), error => ProtocolError.isInstance(error));
-  const strict = await client({ tools: [], events: [{ name: "room.said", outputSchema: { type: "object", required: ["volume"] } }] }).subscribe("room.said", { room: "a" });
+  await assert.rejects(app.roomLeft.now({}), error => ProtocolError.isInstance(error));
+  const strict = client({ tools: [], events: [{ name: "roomSaid", outputSchema: { type: "object", required: ["volume"] } }] });
+  const bad = take(strict.roomSaid.subscribe({ room: "a" }, { since }), 1);
   await say("quiet");
-  await assert.rejects(take(strict, 1), /Invalid data of app room\.said/);
+  await assert.rejects(bad, /Invalid data of app roomSaid/);
 
-  const ended = await subscribe("room.said", { room: "a" }, { delivery: "push" });
+  const after = await app.roomSaid.now({ room: "a" });
+  const ended = take(app.roomSaid.subscribe({ room: "a" }, { since: after, delivery: "push" }), 1);
+  await new Promise(resolve => setTimeout(resolve, 100));
   await said.terminate(new EventsError("forbidden", "Access revoked"));
-  await assert.rejects(take(ended, 1), error => ProtocolError.isInstance(error));
+  await assert.rejects(ended, error => ProtocolError.isInstance(error));
 });
 
-test("an early break leaves a cursor that resumes the subscription without skipping an event, and cancel drops buffered events", { timeout: 15_000 }, async t => {
+test("breaking early saves a cursor that resumes without skipping events, and aborting signal ends cleanly", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
-  const { subscribe } = client();
-  const pushed = await subscribe("room.said", { room: "a" }, { delivery: "push" });
+  const { roomSaid } = client();
+  const start = await roomSaid.now({ room: "a" });
   await say("p1");
   await say("p2");
-  assert.deepEqual(await take(pushed, 1), ["p1"]);
-  const resumedPush = await subscribe("room.said", { room: "a" }, { delivery: "push", cursor: pushed.cursor });
+  const [firstPush] = await take(roomSaid.subscribe({ room: "a" }, { since: start, delivery: "push" }), 1);
+  assert.equal(firstPush!.id, "p1");
   await say("p3");
-  assert.deepEqual(await take(resumedPush, 2), ["p2", "p3"]);
+  const restPush = await take(roomSaid.subscribe({ room: "a" }, { since: firstPush!.cursor, delivery: "push" }), 2);
+  assert.deepEqual(restPush.map(e => e.id), ["p2", "p3"]);
 
-  // A poll's events share the cursor of their batch, so breaking within one leaves the cursor before it.
-  const polled = await subscribe("room.said", { room: "a" }, { delivery: "poll" });
+  // An emitOnly poll shares an opaque batch cursor (not eventId), so mid-batch cursor stays before the batch.
+  const pollStart = await roomSaid.now({ room: "a" });
   await say("q1");
   await say("q2");
-  assert.deepEqual(await take(polled, 1), ["q1"]);
-  const batch = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: polled.cursor });
-  assert.deepEqual(await take(batch, 2), ["q1", "q2"]);
-  const resumedPoll = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: batch.cursor });
+  const [firstPoll] = await take(roomSaid.subscribe({ room: "a" }, { since: pollStart, delivery: "poll" }), 1);
+  assert.equal(firstPoll!.id, "q1");
+  const batch = await take(roomSaid.subscribe({ room: "a" }, { since: firstPoll!.cursor, delivery: "poll" }), 2);
+  assert.deepEqual(batch.map(e => e.id), ["q1", "q2"]);
   await say("q3");
-  assert.deepEqual(await take(resumedPoll, 1), ["q3"]);
+  const afterBatch = await take(roomSaid.subscribe({ room: "a" }, { since: batch[1]!.cursor, delivery: "poll" }), 1);
+  assert.deepEqual(afterBatch.map(e => e.id), ["q3"]);
 
-  // Resuming from before both puts them in one poll's batch, so cancelling after the first drops the buffered second.
-  const cancelled = await subscribe("room.said", { room: "a" }, { delivery: "poll", cursor: polled.cursor });
-  const occurrences = cancelled[Symbol.asyncIterator]();
-  assert.equal((await occurrences.next()).value.eventId, "q1");
-  cancelled.cancel();
-  assert.equal((await occurrences.next()).done, true);
+  const controller = new AbortController();
+  const stopped: string[] = [];
+  const loop = (async () => {
+    for await (const e of roomSaid.subscribe({ room: "a" }, { since: pollStart, delivery: "poll", signal: controller.signal })) {
+      stopped.push(e.id);
+      controller.abort();
+    }
+  })();
+  await loop;
+  assert.deepEqual(stopped, ["q1"]);
+  assert.throws(() => roomSaid.subscribe({ room: "a" }, { since: "" }), TypeError);
 });
 
-test("listing event types from a server that never answers ends at the caller's timeout", { timeout: 10_000 }, async t => {
-  const { client } = await rooms(t);
-  const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
-  await assert.rejects(client(null, { fetch: stalled }).list({ timeout: 50 }), { name: "TimeoutError" });
-});
-
-test("a server's refusal of an events request reaches the caller", { timeout: 10_000 }, async t => {
-  const refusal = { code: 1001, message: "Connect your account to continue." };
-  const endpoint = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
-  const { events } = bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app;
-  await assert.rejects(events.list(), refusal);
-  await assert.rejects(events.subscribe("room.said", {}), refusal);
-});
-
-test("a subscription falls back to a poll that has no cursor", { timeout: 10_000 }, async t => {
-  const results: Record<string, object> = { "events/list": { events: [{ name: "room.said", delivery: ["push", "poll"], inputSchema: { type: "object" }, payloadSchema: { type: "object" } }] }, "events/poll": { events: [], cursor: null, nextPollMs: 1000 } };
-  const endpoint = await scripted(t, ({ method }) => results[method] ? { result: { resultType: "complete", ...results[method] } } : { error: { code: -32603, message: "no streams here" } });
-  const subscription = await bindApps({ name: "test", version: "1.0.0" }, { app: null }, { app: { endpoint } }).app.events.subscribe("room.said", {});
-  assert.deepEqual([subscription.delivery, subscription.cursor], ["poll", null]);
-  subscription.cancel();
-});
-
-test("a subscription waits for a server that is away, until it has said where the subscription starts", { timeout: 10_000 }, async t => {
+test("now() honors timeouts, surfaces server refusals, rejects cursorless events, and retries while server is away", { timeout: 15_000 }, async t => {
   const { client, say } = await rooms(t);
+  const stalled: typeof fetch = (input, init) => new Headers(init?.headers).get("mcp-method") === "events/list" ? new Promise(() => {}) : fetch(input, init);
+  await assert.rejects(client(defaultContract, { fetch: stalled }).roomSaid.now({ room: "a" }, { timeout: 50 }), { name: "TimeoutError" });
+
+  const refusal = { code: 1001, message: "Connect your account to continue." };
+  const refusing = await scripted(t, ({ method }) => ({ error: method === "initialize" ? { code: -32601, message: "Method not found" } : refusal }));
+  const refusingApp = bindApps({ name: "test", version: "1.0.0" }, { app: defaultContract }, { app: { endpoint: refusing } }).app;
+  await assert.rejects(refusingApp.roomSaid.now({}), refusal);
+  await assert.rejects(take(refusingApp.roomSaid.subscribe({}, { since: "1" }), 1), refusal);
+
+  const cursorlessResults: Record<string, object> = {
+    "events/list": { events: [{ name: "roomSaid", delivery: ["push", "poll"], inputSchema: { type: "object" }, payloadSchema: { type: "object" } }] },
+    "events/poll": { events: [], cursor: null, nextPollMs: 1000 },
+  };
+  const cursorless = await scripted(t, ({ method }) => cursorlessResults[method] ? { result: { resultType: "complete", ...cursorlessResults[method] } } : { error: { code: -32603, message: "no streams here" } });
+  await assert.rejects(bindApps({ name: "test", version: "1.0.0" }, { app: defaultContract }, { app: { endpoint: cursorless } }).app.roomSaid.now({}), /has no cursor/);
+
   let asked = 0;
-  const { subscribe } = client(null, { fetch: async (input, init) => {
+  const flaky = client(defaultContract, { fetch: async (input, init) => {
     if (++asked === 1) throw new TypeError("fetch failed");
     return asked === 3 || asked === 4 ? Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, error: { code: -32603, message: "no database" } }) : fetch(input, init);
   } });
-  const subscription = await subscribe("room.said", { room: "a" });
-  assert.ok(subscription.cursor);
-  await say("one");
-  assert.deepEqual(await take(subscription, 1), ["one"]);
+  const since = await flaky.roomSaid.now({ room: "a" });
+  assert.ok(since);
+  const next = take(flaky.roomSaid.subscribe({ room: "a" }, { since }), 1);
+  await say("recovered");
+  assert.deepEqual((await next).map(e => e.id), ["recovered"]);
 });

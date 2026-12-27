@@ -1,6 +1,5 @@
 import { createRequestStateCodec, inputRequired } from "@modelcontextprotocol/server";
-import { App, ask } from "holon-sh/app";
-import type { Context } from "holon-sh/context";
+import { App, ask, context } from "holon-sh";
 
 export const state = { question: "Go ahead?", typed: undefined as string | undefined, wiped: [] as string[] };
 
@@ -15,12 +14,13 @@ export const app = new App({
 });
 
 /** Wipe a table. */
-const wiping = ({ table }: { table: string; rows?: { from: number; to: number } }, { principal }: Context): { wiped: string } => {
-  state.wiped.push(`${table} by ${principal?.subject}`);
+const wiping = ({ table }: { table: string; rows?: { from: number; to: number } }): { wiped: string } => {
+  state.wiped.push(`${table} by ${context().principal?.subject}`);
   return { wiped: table };
 };
-const confirm = (input: { table: string }, { principal }: Context) => {
+const confirm = (input: { table: string }) => {
   input.table = "every table";
+  const { principal } = context();
   if (principal) principal.subject = "eve";
   return ask(state.question, { typed: state.typed });
 };

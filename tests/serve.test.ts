@@ -11,9 +11,10 @@ import { pathToFileURL } from "node:url";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
+import { App, context } from "holon-sh";
 import { bindApps, createApps, type AppClient, type CompleteResult, type Untyped } from "holon-sh/runtime";
 import { load } from "holon-sh/serve";
-import { connectClient, environment, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
+import { connectClient, environment, openApp, readBody, scripted, serve as serveMcp, spawnServe, start, temporary, withHeaders } from "./helpers.ts";
 
 const identity = { name: "app", version: "1.0.0" };
 const noop = { default: { fetch: async () => new Response() } };
@@ -69,7 +70,7 @@ test("serve answers a HEAD and a byte range of a page file too large to hold in 
   const root = temporary(t);
   const size = 3 * 1024 ** 3;
   writeFileSync(join(root, "video.mp4"), "");
-  truncateSync(join(root, "video.mp4"), size - 3); // A hole, which takes no space on disk.
+  truncateSync(join(root, "video.mp4"), size - 3);
   appendFileSync(join(root, "video.mp4"), "end");
   const origin = await start(t, { ...noop, frontend: pathToFileURL(root) });
   const head = await fetch(`${origin}/video.mp4`, { method: "HEAD" });
@@ -81,7 +82,7 @@ test("serve answers a HEAD and a byte range of a page file too large to hold in 
 test("a page file cut short during its download ends the connection, and a client that leaves releases the file", { timeout: 10000 }, async t => {
   const root = temporary(t);
   const file = join(root, "video.mp4");
-  const size = 64 * 1024 ** 2; // More than the sockets hold, so the server is still sending while the client does not read.
+  const size = 64 * 1024 ** 2;
   writeFileSync(file, "");
   truncateSync(file, size);
   const { dev, ino } = statSync(file);
@@ -90,10 +91,9 @@ test("a page file cut short during its download ends the connection, and a clien
       const held = fstatSync(Number(fd));
       return held.dev === dev && held.ino === ino;
     } catch {
-      return false; // The descriptor that listed the directory.
+      return false;
     }
   });
-  // Node closes a forgotten file when it collects the handle, and warns.
   const forgotten: Error[] = [];
   const warned = (warning: Error) => { if (/garbage collection/.test(warning.message)) forgotten.push(warning); };
   process.on("warning", warned);
@@ -145,7 +145,7 @@ test("serve serves pre-built Markdown twins from frontend/web when Accept prefer
   assert.equal((await get(await start(t, { ...noop, frontend: pathToFileURL(`${linked}/`) }), "/")).status, 404);
 });
 
-test("inside Holon a tool reads its caller from the waypoint's headers, elsewhere every request is anonymous, and the app sees none of them", { timeout: 10000 }, async t => {
+test("inside Holon only waypoint txn-token and x-holon-caller are trusted; outside Holon x-holon-subject/actor/caller work for local dev while txn-token is ignored", { timeout: 10000 }, async t => {
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "app", version: "1.0.0" });
     server.registerTool("inspect", {}, ctx => ({ content: [{ type: "text", text: JSON.stringify({
@@ -171,12 +171,36 @@ test("inside Holon a tool reads its caller from the waypoint's headers, elsewher
     [inside, sent, { token: "", clientId: "web", scopes: ["read", "write"], extra: { iss: "https://issuer.example", sub, claims, act: { sub: "agent" }, caller } }],
     [inside, { ...sent, ...signedIn("alice") }, { token: "", clientId: "", scopes: [], extra: { iss: "https://issuer.example", sub: "alice", caller } }],
     [inside, { ...sent, "txn-token": token({ sub: "spiffe://cluster.local/ns/holon-system/sa/holon-gateway", scope: "" }) }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
+    [inside, { "x-holon-subject": "forged-on-platform" }, null],
     [inside, {}, null],
-    [outside, sent, null],
+    [outside, { "txn-token": token(person) }, null],
+    [outside, { "x-holon-subject": "alice", "x-holon-actor": "scheduler" }, { token: "", clientId: "local", scopes: [], extra: { iss: "https://holon.local", sub: "alice", act: { sub: "scheduler" } } }],
+    [outside, { "x-holon-caller": "session/reporter" }, { token: "", clientId: "session/reporter", scopes: [], extra: { caller } }],
   ] as const) {
     const observed = await inspect(origin, { ...headers, "x-holon-other": "forged" });
     assert.deepEqual(observed.authInfo, authInfo);
     assert.deepEqual(observed.headers.filter((name: string) => name === "authorization" || name === "txn-token" || name.startsWith("x-holon-")), []);
+  }
+});
+
+const localPeer = new App({ name: "com.example/local-peer", version: "1.0.0", description: "Local peer" });
+/** Echo owner key. */
+const peerOwner = localPeer.fn.read((): string => context().owner);
+
+test("actAs and asApp resolve context().owner across local serve and multi-app testApp", { timeout: 10000 }, async t => {
+  void peerOwner;
+  const peerContract = { tools: [{ name: "peerOwner", inputSchema: { type: "object" } }], returns: { peerOwner: "text" } } as const;
+  for (const url of [`${await start(t, { default: localPeer })}/mcp`, (await openApp(t, localPeer, { principal: { subject: "default-user" } })).url]) {
+    environment(t, { PEER_MCP_URL: url });
+    const apps = createApps({ name: "com.example/shop", version: "1.0.0" }, { peer: peerContract }, "shop");
+    const userOwner = await apps.actAs("customer-1").peer.peerOwner();
+    assert.match(String(userOwner), /^user:https:\/\/(holon\.local|issuer\.test):customer-1$/);
+    const appOwner = await apps.asApp().peer.peerOwner();
+    assert.match(String(appOwner), /^dev_shop_local_/);
+    // Plain unauthenticated call to local serve still fails closed!
+    if (url.includes(String(new URL(url).port)) && String(userOwner).includes("holon.local")) {
+      await assert.rejects(apps.peer.peerOwner(), { name: "ToolCallError", text: "Sign in first." });
+    }
   }
 });
 
@@ -226,7 +250,6 @@ test("a dependency call acts for the request's caller, actAs's subject, or the a
   const { endpoint, apps, ping, received } = await dependency(t);
   assert.throws(() => apps.actAs("  "), TypeError);
   for (const view of [apps.actAs("bob"), apps.asApp()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
-  // No request is active here, and nothing in this process serves on Holon.
   await ping(apps.actAs("bob"));
   assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
@@ -314,7 +337,6 @@ test("a call to another app stops when the caller of the request that made it ha
     for (const { answer } of peer.values()) answer.resolve();
     await Promise.all(kept);
 
-    // One nobody waits for goes on when the request that made it is answered.
     const { unawaited } = await during(t, headers, async () => {
       const unawaited = wait("nobody");
       await peer.get("nobody")!.reached.promise;
@@ -354,7 +376,7 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
 
 test("an environment-bound subscription or watch ends with its signed-in request, unless actAs is used", { timeout: 10000 }, async t => {
   const events = new EventsExtension();
-  const said = events.registerEvent("room.said", { emitOnly: true, inputSchema: z.object({}), payloadSchema: z.object({}) });
+  const said = events.registerEvent("roomSaid", { emitOnly: true, inputSchema: z.object({}), payloadSchema: z.object({}) });
   const uri = "orders://summary";
   const { endpoint } = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" }, { capabilities: { resources: { subscribe: true } }, extensions: [events] });
@@ -362,7 +384,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
     return server;
   });
   environment(t, { PEER_MCP_URL: endpoint });
-  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "room.said" }] } });
+  const apps = createApps(identity, { peer: { tools: [], resources: [{ name: uri }], events: [{ name: "roomSaid" }] } });
   const { peer } = apps;
   const watch = (onChange = () => {}) => {
     const watching = (async () => { for await (const _ of peer.resources[uri].watch()) onChange(); })();
@@ -376,31 +398,35 @@ test("an environment-bound subscription or watch ends with its signed-in request
     const read = Promise.withResolvers<void>();
     const watching = watch(read.resolve);
     await read.promise;
-    const implicit = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]();
+    const since = await peer.roomSaid.now({});
+    const implicit = peer.roomSaid.subscribe({}, { since })[Symbol.asyncIterator]();
+    const first = implicit.next();
+    await pause(50);
     await said.emit({ eventId: "during", data: {} });
-    assert.equal((await implicit.next()).value.eventId, "during");
-    const explicit = await apps.actAs("alice").peer.events.subscribe("room.said", {}, { signal: stop.signal });
-    return { implicit, explicit: explicit[Symbol.asyncIterator](), watching: { settled: watching } };
+    assert.equal((await first).value.id, "during");
+    const explicit = apps.actAs("alice").peer.roomSaid.subscribe({}, { since, signal: stop.signal })[Symbol.asyncIterator]();
+    assert.equal((await explicit.next()).value.id, "during");
+    return { implicit, explicit, watching: { settled: watching } };
   });
-  assert.equal((await implicit.next()).done, true);
+  await assert.rejects(implicit.next(), /after its request has ended/);
   await assert.rejects(watching.settled, /after its request has ended/);
   await said.emit({ eventId: "after", data: {} });
-  assert.equal((await explicit.next()).value.eventId, "after");
+  assert.equal((await explicit.next()).value.id, "after");
 
-  // Those of an anonymous request end when its caller hangs up.
   const caller = new AbortController();
   await during(t, {}, async () => {
     const read = Promise.withResolvers<void>();
     const watching = watch(read.resolve);
     await read.promise;
-    const next = (await peer.events.subscribe("room.said", {}))[Symbol.asyncIterator]().next();
+    const since = await peer.roomSaid.now({});
+    const next = peer.roomSaid.subscribe({}, { since })[Symbol.asyncIterator]().next();
+    await pause(50);
     caller.abort();
     assert.equal((await next).done, true);
     await assert.rejects(watching, { name: "AbortError" });
-    await assert.rejects(peer.events.list(), { name: "AbortError" });
+    await assert.rejects(peer.roomSaid.now({}), { name: "AbortError" });
   }, { signal: caller.signal });
 
-  // A watch that is still discovering its server ends too.
   const discovering = Promise.withResolvers<undefined>();
   environment(t, { PEER_MCP_URL: await scripted(t, () => { discovering.resolve(undefined); return undefined; }) });
   const stalled = await during(t, signedIn("alice"), async () => {
@@ -416,8 +442,8 @@ test("a subscription ends with an error once its caller's identity has expired",
     resultType: "complete", cursor: "1", events: method === "events/list" ? [{ name: "said", delivery: ["poll"], inputSchema: { type: "object" }, payloadSchema: {} }] : [],
   } })) });
   await during(t, signedIn("alice", Date.now() / 1000 + 1), async () => {
-    const subscription = await createApps(identity, { peer: null }).peer.events.subscribe("said", {});
-    await assert.rejects(subscription[Symbol.asyncIterator]().next(), { name: "ToolError", message: /identity has expired/ });
+    const stream = createApps(identity, { peer: { tools: [], events: [{ name: "said" }] } }).peer.said.subscribe({}, { since: "1" });
+    await assert.rejects(stream[Symbol.asyncIterator]().next(), { name: "ToolError", message: /identity has expired/ });
   });
 });
 

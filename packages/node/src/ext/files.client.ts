@@ -3,7 +3,6 @@
 import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
 import { encodeFile } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
-import type { File } from "../files.js";
 import type { Connection } from "../link.js";
 import { isRecord, type CallOptions } from "../protocol.js";
 
@@ -13,11 +12,11 @@ export const filesExtension: ClientExtension = {
   setup: ctx => ctx.capability({}),
 };
 
-const isFile = (value: unknown): value is File => isRecord(value) && typeof value.stream === "function";
+const isFile = (value: unknown): value is Blob => isRecord(value) && typeof value.stream === "function";
 
 /** Writes arguments as JSON, which finds the files they hold, with a text of its own in the place of each file. */
-export function written(args: unknown): { json: string; files: Map<string, File> } {
-  const files = new Map<string, File>();
+export function written(args: unknown): { json: string; files: Map<string, Blob> } {
+  const files = new Map<string, Blob>();
   const mark = crypto.getRandomValues(new Uint32Array(4)).join("-");
   const json = JSON.stringify(args, (_key, value: unknown) => {
     if (!isFile(value)) return value;
@@ -50,7 +49,7 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
   }
   const sent = new Map<unknown, FileInput>();
   for (const [place, file] of files) {
-    const name = baseName(file.name);
+    const name = "name" in file && typeof file.name === "string" ? baseName(file.name) : undefined;
     const { digest, data } = ready ? await encodeFile(file) : {};
     sent.set(place, {
       id: `file-${sent.size + 1}`,

@@ -1,6 +1,4 @@
-import type { File } from "../files.js";
-
-export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app"; callerApp?: string };
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -8,8 +6,8 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export async function encodeFile(file: File): Promise<{ digest?: string; data?: string }> {
-  const bytes = new Uint8Array(await new Response(file.stream()).arrayBuffer());
+export async function encodeFile(file: Blob): Promise<{ digest?: string; data?: string }> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
   // Browsers leave it out of a page served over plain HTTP from another machine.
   const digest = (crypto as Partial<typeof crypto>).subtle
     ? toBase64(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_")
