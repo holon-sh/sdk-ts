@@ -15,15 +15,15 @@ export interface Answering {
 
 const SERVING_KEY = Symbol.for("holon.servingOnPlatform");
 const globals = globalThis as unknown as Record<symbol, unknown>;
-const shared = <T>(name: string): AsyncLocalStorage<T> => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
+export const sharedStorage = <T>(name: string): AsyncLocalStorage<T> => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
 
-export const holder: AsyncLocalStorage<Answering> = shared("holon.request");
+export const holder: AsyncLocalStorage<Answering> = sharedStorage("holon.request");
 export const EFFECTS = ["read", "write", "destructive"] as const;
 export type Effect = (typeof EFFECTS)[number];
 
 interface Running { name: string; effect: Effect; ended: boolean; within?: Running }
 
-const running: AsyncLocalStorage<Running> = shared("holon.running");
+const running: AsyncLocalStorage<Running> = sharedStorage("holon.running");
 const live = (call: Running | undefined): Running | undefined => (call?.ended ? live(call.within) : call);
 
 export const refusal = (caller: Pick<Running, "name" | "effect">, called: string, effect: Effect): string | undefined =>
@@ -65,4 +65,3 @@ export function enterPlatformServe(): () => void {
 }
 
 export const isServingOnPlatform = (): boolean => serving() > 0;
-export const sharedStorage: <T>(name: string) => AsyncLocalStorage<T> = shared;

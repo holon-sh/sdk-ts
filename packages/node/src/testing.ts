@@ -63,12 +63,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
     const subject = req.headersDistinct["x-holon-subject"]?.[0]?.trim();
     const actor = req.headersDistinct["x-holon-actor"]?.[0]?.trim();
     if (subject) {
-      req.headersDistinct["txn-token"] = [mintToken({
-        subject,
-        issuer: principal?.issuer ?? "https://issuer.test",
-        clientId: principal?.clientId ?? "test",
-        ...(actor && { actor: { sub: actor } }),
-      })];
+      req.headersDistinct["txn-token"] = [mintToken({ subject, issuer: principal?.issuer, clientId: principal?.clientId, ...(actor && { actor: { sub: actor } }) })];
     } else if (!req.headersDistinct["txn-token"] && !req.headersDistinct["x-holon-caller"] && admitted["txn-token"]) {
       req.headersDistinct["txn-token"] = admitted["txn-token"];
     }

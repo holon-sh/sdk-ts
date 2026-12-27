@@ -58,12 +58,12 @@ export function callerIdentifier(app: string, session: string): string {
   return `dev_${slug.slice(0, 24)}_${session.replaceAll("-", "_").slice(0, 16)}_${digest}`;
 }
 
-function parseCaller(raw: unknown): Caller | null {
-  if (!isRecord(raw) || typeof raw.app !== "string" || typeof raw.session !== "string") return null;
+/** The caller that an app and a session name, or nothing when either is not a name Holon gives. */
+export function callerOf(app: string, session: string): Caller | undefined {
   try {
-    return { app: raw.app, session: raw.session, identifier: callerIdentifier(raw.app, raw.session) };
+    return { app, session, identifier: callerIdentifier(app, session) };
   } catch (error) {
-    if (error instanceof RangeError) return null;
+    if (error instanceof RangeError) return undefined;
     throw error;
   }
 }
@@ -80,7 +80,8 @@ export function getContext({ authInfo, requestInfo, req = requestInfo }: Context
         claims: isRecord(claims) ? structuredClone(claims) as IdentityClaims : {},
         ...(isRecord(act) && { actor: structuredClone(act) }),
       };
-  return { principal, caller: parseCaller(caller), origin: req ? origin(req) : null };
+  const named = isRecord(caller) && typeof caller.app === "string" && typeof caller.session === "string" ? callerOf(caller.app, caller.session) : undefined;
+  return { principal, caller: named ?? null, origin: req ? origin(req) : null };
 }
 
 function origin({ url, headers }: Request): string {

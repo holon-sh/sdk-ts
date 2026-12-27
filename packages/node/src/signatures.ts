@@ -385,13 +385,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(sig, index)];
       return held !== at && checker.isTupleType(held) ? checker.getTypeArguments(held as Api.TypeReference) : [at];
     });
-  const readInput = (signature: Signature, name: string, sig: Api.Signature, label = "") => {
-    const params = paramsOf(sig);
-    if (params.length > 1) refuse(name, `${label ? `${label} ` : ""}takes at most one parameter (input); call context() inside the function`);
-    if (params[0]) {
-      const [inputSchema, maxInlineBytes] = objectOf(params[0], `${name} input`, false);
-      Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
-    }
+  const readInput = (signature: Signature, name: string, type: Api.Type | undefined) => {
+    if (!type) return;
+    const [inputSchema, maxInlineBytes] = objectOf(type, `${name} input`, false);
+    Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
   };
   const describe = (call: Ast.CallExpression, expr: Ast.Expression | undefined, body: Ast.Node | undefined, name: string): string => {
     const description = [call.parent, resolvedDeclaration(expr), body].map(node => docOf(node, true)).find(Boolean);
@@ -417,11 +414,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (nowParams.length > 1) refuse(name, "now takes at most one parameter (input); call context() inside the function");
       if (pollParams.length > 2) refuse(name, "poll takes at most two parameters (input, since); call context() inside the function");
       const declaredInput = brandOf(checker.getTypeAtLocation(call), "input", "~holon.event");
-      const inputType = (declaredInput && present(declaredInput).length ? declaredInput : undefined) ?? nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined);
-      if (inputType) {
-        const [inputSchema, maxInlineBytes] = objectOf(inputType, `${name} input`, false);
-        Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
-      }
+      readInput(signature, name, (declaredInput && present(declaredInput).length ? declaredInput : undefined) ?? nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined));
       if (!ast.isFunctionLike(poll.body) || !poll.body.type) return refuse(`${name} event`, "write an explicit return type on poll so undeclared fields are never exposed"), signature;
       const pollRet = unwrap(checker.getAwaitedType(poll.sig.getReturnType()) ?? poll.sig.getReturnType());
       if (!pollRet.isTypeReference() || !checker.isArrayType(pollRet)) return refuse(`${name} event`, "poll must return a list of row objects, each with an id"), signature;
@@ -454,7 +447,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(opts, optsType, hook).body);
 
     const signature: Signature = { description: describe(call, primaryExpr, primaryBody, name), ...(kind === "task" && { task: true }) };
-    readInput(signature, name, primarySig, kind === "task" ? "start" : "");
+    const params = paramsOf(primarySig);
+    if (params.length > 1) refuse(name, `${kind === "task" ? "start " : ""}takes at most one parameter (input); call context() inside the function`);
+    readInput(signature, name, params[0]);
     const result = unwrap(brandOf(checker.getTypeAtLocation(call), "output")!);
     const given = present(result);
     if (isPlatformFile(result)) signature.file = true;
