@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
-import type { Signature, Signatures } from "./app.js";
+import type { Signature, Signatures } from "./index.js";
 import type { FileRules } from "./ext/files.shared.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
 import { TAKEN, isRecord } from "./protocol.js";
@@ -48,10 +48,11 @@ export function readServerDefaults(file: string): ServerDefaults | undefined {
 
 type TypeScript = { api: typeof Api; ast: typeof Ast };
 
-const HOME = "holon-sh/app";
+const HOME = "holon-sh";
 const VALID_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), "prototype", ...Object.keys(TAKEN)]);
 const DEEPEST = 64;
+const PLATFORM_FILE = /(?:^|[/\\])(?:lib\.(?:dom|webworker)(?:\.[^/\\]+)?\.d\.ts|@types[/\\]node[/\\]buffer\.d\.ts|undici-types[/\\]file\.d\.ts)$/;
 
 const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType & Partial<FileRules> }> = {
   ...Object.fromEntries(([
@@ -63,7 +64,6 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   ] as const).map(([key, on, pick]) => [key, { on, schema: (values: string[]) => ({ [key]: pick(...values.map(Number)) }) }])),
   integer: { on: "number", schema: () => ({ type: "integer" }) },
   accept: { on: "file", schema: accept => ({ accept }) },
-  cursor: { on: "string", schema: () => ({}) },
   format: { on: "string", schema: ([format, ...others]) => { if (others.length) throw new Error(`conflicting string formats: ${[format, ...others].join(", ")}`); return { format }; } },
   pattern: { on: "string", schema: patterns => (patterns.forEach(pattern => new RegExp(pattern, "u")), patterns.length === 1 ? { pattern: patterns[0] } : { allOf: patterns.map(pattern => ({ pattern })) }) },
 };
@@ -87,6 +87,21 @@ const kindsOf = (schema: JsonSchemaType) => literalsOf(schema)?.map(value => typ
 const memberOf = ({ properties = {}, additionalProperties = ANYTHING }: JsonSchemaType, key: string) => (Object.hasOwn(properties, key) ? properties[key]! : additionalProperties);
 const rulesOf = (schema: JsonSchemaType) => ("x-mcp-file" in schema ? schema["x-mcp-file"] as Partial<FileRules> : undefined);
 const isStated = (most: number | undefined): most is number => Number.isSafeInteger(most) && most! > 0;
+
+function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
+  if (typeof schema !== "object") return false;
+  if (schema.anyOf) return schema.anyOf.every(isTextOrNumber);
+  if (schema.type) return ["string", "number", "integer"].includes(String(schema.type));
+  return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
+}
+
+function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
+  if (typeof schema !== "object" || seen.has(schema)) return false;
+  const next = new Set(seen).add(schema);
+  if (schema.$ref) return hasRowId(defs?.[schema.$ref.slice("#/$defs/".length)], defs, next);
+  if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, next));
+  return schema.type === "object" && Boolean(schema.required?.includes("id")) && isTextOrNumber(schema.properties?.id);
+}
 
 const APART = 0, ALIKE = 1, MISTAKEN = 2;
 
@@ -118,30 +133,52 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const { checker, program } = project;
   const { TypeFlags, SymbolFlags, SignatureKind } = api;
   const PRIMITIVES = [[TypeFlags.StringLike, "string"], [TypeFlags.Number, "number"], [TypeFlags.Boolean, "boolean"], [TypeFlags.Null, "null"]] as const;
+  const REFUSED_FLAGS = [
+    [TypeFlags.EnumLike, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`"],
+    [TypeFlags.Any, "any says nothing; name the type"],
+    [TypeFlags.Unknown, "unknown says nothing; use a concrete type or Json"],
+  ] as const;
   const app = checker.getMemberInModuleExports(home, "App");
-  const fn = app && checker.getTypeOfPropertyOfType(checker.getDeclaredTypeOfSymbol(app), "fn");
-  if (!fn) return {};
+  const appType = app && checker.getDeclaredTypeOfSymbol(app);
+  const fn = appType && checker.getTypeOfPropertyOfType(appType, "fn");
+  const task = appType && checker.getTypeOfPropertyOfType(appType, "task");
+  const eventFn = appType && checker.getTypeOfPropertyOfType(appType, "event");
+  if (!fn || !task || !eventFn) return {};
+
   const refused = new Set<string>();
-  const lineOf = (node: Ast.Node) => {
-    const file = node.getSourceFile();
-    return `${file.fileName}:${file.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
-  };
+  const lineOf = (node: Ast.Node) => `${node.getSourceFile().fileName}:${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
   let reading: Ast.Node = source;
   const refuse = (where: string, why: string): JsonSchemaType => (refused.add(`${lineOf(reading)}: ${where}: ${why}`), {});
+  const unwrap = (type: Api.Type): Api.Type => (type.flags & TypeFlags.Substitution ? checker.getBaseConstraintOfType(type) ?? type : type);
   const declarationOf = (symbol: Api.Symbol | undefined): Ast.Node | undefined => (symbol?.valueDeclaration ?? symbol?.declarations[0])?.resolve(project);
-  const partsOf = (type: Api.Type): readonly Api.Type[] => (type.isUnionType() ? type.getTypes() : [type]);
+  const partsOf = (type: Api.Type): readonly Api.Type[] => {
+    const base = unwrap(type);
+    return base.isUnionType() ? base.getTypes().map(unwrap) : [base];
+  };
   const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & (TypeFlags.Undefined | TypeFlags.Void)));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
   const constraintsOf = (type: Api.Type) => {
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     return constraints && membersOf(constraints);
   };
-  const imported = (name: string) => checker.getDeclaredTypeOfSymbol(checker.getAliasedSymbol(checker.resolveName(name, SymbolFlags.Type, home.declarations[0]!.resolve(project), true)!));
-  const contextType = imported("Context");
-  const identityFile = checker.getPropertyOfType(contextType, "caller")?.declarations[0]?.path;
-  const json = partsOf(checker.getDeclaredTypeOfSymbol(checker.getMemberInModuleExports(home, "Json")!));
-  const file = imported("File");
-  const isText = (type: Api.Type): boolean => Boolean(type.flags & TypeFlags.StringLike) || (type.isIntersectionType() && type.getTypes().some(isText));
+  const exported = (name: string) => {
+    const symbol = checker.getMemberInModuleExports(home, name);
+    return symbol && checker.getDeclaredTypeOfSymbol(symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+  };
+  const identityFile = checker.getPropertyOfType(exported("Context")!, "caller")?.declarations[0]?.path;
+  const json = partsOf(exported("Json")!);
+  const isText = (type: Api.Type): boolean => {
+    const base = unwrap(type);
+    return Boolean(base.flags & TypeFlags.StringLike) || (base.isIntersectionType() && base.getTypes().some(isText));
+  };
+  const isPlatformFile = (type: Api.Type): boolean => {
+    const symbol = unwrap(type).getSymbol();
+    return symbol?.name === "File" && symbol.declarations.some(decl => PLATFORM_FILE.test(decl.path));
+  };
+  const isFileType = (type: Api.Type): boolean => {
+    const base = unwrap(type);
+    return isPlatformFile(base) || (base.isIntersectionType() && base.getTypes().some(isPlatformFile));
+  };
 
   function docOf(node: Ast.Node | undefined, climb = false): string {
     if (climb && node) {
@@ -163,7 +200,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     for (const keyword of constraints) {
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
       try {
-        if (keyword.name === "cursor" && !where.endsWith(" input.since")) throw new Error("a Cursor is the parameter since of a read, written since?: Cursor");
         if (on !== kind) throw new Error(`${keyword.name} only applies to ${on}`);
         const values = membersOf(keyword).map(({ name }) => name);
         if (!values.length) throw new Error(`${keyword.name} needs a literal type; add \`as const\` to the value it comes from`);
@@ -188,21 +224,21 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return name;
     };
 
-    function schemaOf(type: Api.Type, where: string, depth: number, optional = false): JsonSchemaType {
+    function schemaOf(rawType: Api.Type, where: string, depth: number, optional = false): JsonSchemaType {
+      const type = unwrap(rawType);
       const { flags } = type, inside = depth + 1, presentParts = present(type);
       if (presentParts.length === json.length && presentParts.every(part => json.includes(part))) return {};
       if (depth > DEEPEST) throw new Error(`${lineOf(reading)}: ${place}: a type in it nests without end; use Json of ${HOME} for free-form JSON`);
-      if (flags & TypeFlags.EnumLike) return refuse(where, "a TypeScript enum does not run in Node.js, which only strips types; use a string literal union or `as const`");
-      if (flags & TypeFlags.Any) return refuse(where, "any says nothing; name the type");
-      if (flags & TypeFlags.Unknown) return refuse(where, "unknown says nothing; use a concrete type or Json");
+      const refusedFlag = REFUSED_FLAGS.find(([flag]) => flags & flag)?.[1];
+      if (refusedFlag) return refuse(where, refusedFlag);
       if (!sending && flags & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) return refuse(where, "template literal type is not checked; use string & Pattern<...>");
       if (type.isStringLiteralType() || type.isNumberLiteralType() || type.isBooleanLiteralType()) return { const: type.value };
       const primitive = PRIMITIVES.find(([flag]) => flags & flag)?.[1];
       if (primitive) return { type: primitive };
 
-      if (type === file || (type.isIntersectionType() && type.getTypes().includes(file))) {
+      if (isFileType(type)) {
         if (sending) return refuse(where, "a function that returns a file returns exactly a File");
-        const others = type.isIntersectionType() ? type.getTypes().filter(part => part !== file) : [];
+        const others = type.isIntersectionType() ? type.getTypes().filter(part => !isPlatformFile(part)) : [];
         if (others.flatMap(part => checker.getPropertiesOfType(part)).some(({ name }) => name !== "~holon.constraints")) return refuse(where, "only Accept and MaxSize narrow a File; check the rest in the function");
         return { type: "object", ...{ "x-mcp-file": constrained({}, type, where, "file") }, ...FILE_INPUT };
       }
@@ -232,16 +268,15 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const known = defs.get(type);
       if (known) return { $ref: `#/$defs/${(known.name ??= claim(type, true)!)}` };
       const properties = checker.getPropertiesOfType(type);
-      if (!sending && properties.some(({ declarations: [declaration] }) => declaration?.path === identityFile))
-        return refuse(where, "a caller cannot say who it is in an argument; take Context as the last parameter");
+      if (!sending && identityFile && properties.some(({ declarations: [declaration] }) => declaration?.path === identityFile))
+        return refuse(where, "a caller cannot say who it is in an argument; call context() inside the function");
       if (!sending && properties.some(property => {
         const node = declarationOf(property);
         return Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
       })) return refuse(where, "comes from a schema, whose rules its type does not carry; write the type out, with constraints such as Minimum<1>, and check the rest in the function");
       if (properties.some(property => property.flags & SymbolFlags.Method)) {
         if (sending && type.getSymbol()?.name === "Date") return { type: "string", format: "date-time" };
-        const global = (type.isIntersectionType() ? type.getTypes() : [type]).map(part => part.getSymbol()?.name).find(name => name === "File" || name === "Blob");
-        return refuse(where, global ? `${global} is the platform's own class; import type { File } from "holon-sh/files"` : `${checker.typeToString(type)} has methods, so it is not JSON`);
+        return refuse(where, `${checker.typeToString(type)} has methods, so it is not JSON`);
       }
       const [index, ...others] = checker.getIndexInfosOfType(type);
       if (others.length || (index && !(index.keyType.flags & TypeFlags.String))) return refuse(where, "index signature keys must be string");
@@ -277,18 +312,18 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const always = present(root).length === partsOf(root).length;
     const value = !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object")) || (sending && !always);
     if (refused.size === before && value && !sending) refuse(place, "must be an object (or union of objects) of named arguments");
-    const resolve = (each: JsonSchemaType) => (each.$ref && byName.get(each.$ref.slice("#/$defs/".length))) || each;
+    const resolveRef = (each: JsonSchemaType) => (each.$ref && byName.get(each.$ref.slice("#/$defs/".length))) || each;
     const totals = new Map<JsonSchemaType, number | undefined>(), nested = new Set<JsonSchemaType>();
 
     function bytesOf(schema: JsonSchemaType | boolean | undefined, where: string): number {
       if (typeof schema !== "object") return 0;
-      const held = resolve(schema), rules = rulesOf(held);
+      const held = resolveRef(schema), rules = rulesOf(held);
       if (rules) return isStated(rules.maxSize) ? rules.maxSize : (refuse(where, "a File needs its largest size in bytes; add & MaxSize<N>"), 1);
       if (totals.has(held)) return totals.get(held) ?? (nested.add(held), 0);
       totals.set(held, undefined);
       const { anyOf = [], items, maxItems, properties = {}, additionalProperties } = held;
       const branches = anyOf.map(branch => bytesOf(branch, where));
-      if (branches.some(Boolean) && mistakesFile(anyOf, resolve)) refuse(where, "a file could be read as another type of this union; wrap each type in an object with a required property that only it has");
+      if (branches.some(Boolean) && mistakesFile(anyOf, resolveRef)) refuse(where, "a file could be read as another type of this union; wrap each type in an object with a required property that only it has");
       const item = bytesOf(items, `${where}[]`);
       if (item && !isStated(maxItems)) refuse(where, "a list of files needs its largest length; add & MaxItems<N>");
       const unlisted = bytesOf(additionalProperties, `${where}[key]`);
@@ -303,8 +338,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return [{ type: "object", ...whole, ...(byName.size && { $defs: Object.fromEntries(byName) }) }, files, value];
   }
 
-  const brandOf = (type: Api.Type, member: string) => {
-    const brand = checker.getTypeOfPropertyOfType(type, "~holon.fn");
+  const brandOf = (type: Api.Type, member: string, key = "~holon.fn") => {
+    const brand = checker.getTypeOfPropertyOfType(type, key);
     return brand && checker.getTypeOfPropertyOfType(brand, member);
   };
   const effectOf = (type: Api.Type): Effect | undefined => {
@@ -314,59 +349,118 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const callsIn = (body: Ast.Node): [Ast.CallExpression, Api.Type][] => {
     const calls: Ast.CallExpression[] = [];
     (function visit(node: Ast.Node) { if (ast.isCallExpression(node)) calls.push(node); node.forEachChild(visit); })(body);
+    if (!calls.length) return [];
     const callees = checker.getTypeAtLocation(calls.map(({ expression }) => expression));
     return calls.map((call, index) => [call, callees[index]!]);
   };
-
-  function signatureOf(name: string, effect: Effect, call: Ast.CallExpression, whole: Ast.CallExpression): Signature | undefined {
-    const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
-    const made = checker.getTypeAtLocation(whole);
-    const run = brandOf(made, "run");
-    const [callable, ...others] = run && !run.isUnionType() ? checker.getSignaturesOfType(run, SignatureKind.Call) : [];
-    if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
-    if (!callable || others.length) return void refuse(name, `${declarator} takes one function of (input: { ... }, ctx: Context), with both types written`);
-
-    const declared = callable.declaration?.resolve(project);
-    for (const [{ expression }, callee] of declared ? callsIn(declared) : []) {
+  const checkCalls = (ownerName: string, effect: Effect, body: Ast.Node | undefined) => {
+    if (!body) return;
+    for (const [{ expression }, callee] of callsIn(body)) {
       const called = effectOf(callee);
-      const why = called && refusal({ name, effect }, expression.getText(), called);
+      const why = called && refusal({ name: ownerName, effect }, expression.getText(), called);
       if (why) refused.add(`${lineOf(expression)}: ${why}`);
     }
-    const argument = call.arguments[0]!;
-    if (effectOf(checker.getTypeAtLocation(argument))) refuse(name, `${argument.getText()} is already declared; pass ${declarator} an ordinary function`);
-    const passed = checker.getSymbolAtLocation(argument);
-    const named = declarationOf(passed && passed.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(passed) : passed);
-    const description = [whole.parent, named, declared].map(node => docOf(node, true)).find(Boolean);
-    if (!description) refuse(name, "needs a doc comment directly above it");
-    const signature: Signature = { description: description ?? "", ...(whole !== call && { task: true }) };
-
-    const parameters = callable.getParameters().flatMap((parameter, index) => {
-      const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(callable, index)];
+  };
+  const callbackOf = (type: Api.Type | undefined): Api.Signature | undefined => {
+    const parts = type ? present(type) : [];
+    const sigs = parts.length === 1 ? checker.getSignaturesOfType(parts[0]!, SignatureKind.Call) : [];
+    return sigs.length === 1 ? sigs[0] : undefined;
+  };
+  const resolvedDeclaration = (expr: Ast.Expression | undefined): Ast.Node | undefined => {
+    const sym = expr && checker.getSymbolAtLocation(expr);
+    return declarationOf(sym && sym.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym);
+  };
+  const propExpr = (obj: Ast.Expression | undefined, name: string): Ast.Expression | undefined => {
+    if (!obj || !ast.isObjectLiteralExpression(obj)) return undefined;
+    const member = obj.properties.find(p => "name" in p && p.name && ast.isIdentifier(p.name) && p.name.text === name);
+    return member && (ast.isPropertyAssignment(member) ? member.initializer : ast.isShorthandPropertyAssignment(member) ? member.name as unknown as Ast.Expression : member as unknown as Ast.Expression);
+  };
+  const memberCallback = (obj: Ast.Expression | undefined, objType: Api.Type | undefined, prop: string) => {
+    const sig = callbackOf(objType && checker.getTypeOfPropertyOfType(objType, prop));
+    const expr = propExpr(obj, prop);
+    return { sig, expr, body: sig?.declaration?.resolve(project) ?? resolvedDeclaration(expr) };
+  };
+  const paramsOf = (sig: Api.Signature): readonly Api.Type[] =>
+    sig.getParameters().flatMap((parameter, index) => {
+      const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(sig, index)];
       return held !== at && checker.isTupleType(held) ? checker.getTypeArguments(held as Api.TypeReference) : [at];
     });
-    const last = parameters.at(-1), bare = last && checker.getNonNullableType(last);
-    if (bare && bare.flags & (TypeFlags.Object | TypeFlags.Intersection) && checker.isTypeAssignableTo(bare, contextType)) {
-      parameters.pop();
-      if (!checker.isTypeAssignableTo(contextType, last)) refuse(name, "context parameter must be Context, not a narrower type");
+  const readInput = (signature: Signature, name: string, sig: Api.Signature, label = "") => {
+    const params = paramsOf(sig);
+    if (params.length > 1) refuse(name, `${label ? `${label} ` : ""}takes at most one parameter (input); call context() inside the function`);
+    if (params[0]) {
+      const [inputSchema, maxInlineBytes] = objectOf(params[0], `${name} input`, false);
+      Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
     }
-    const [input, extra] = parameters;
-    if (extra) refuse(name, "second parameter must be Context");
-    if (input) {
-      const [inputSchema, maxInlineBytes] = objectOf(input, `${name} input`, false);
-      const cursor = present(input).every(part => {
-        const since = checker.getPropertyOfType(part, "since");
-        return since && since.flags & SymbolFlags.Optional && present(checker.getTypeOfSymbol(since)).some(type => constraintsOf(type)?.some(({ name }) => name === "cursor"));
-      });
-      Object.assign(signature, { inputSchema, ...(cursor && { cursor }), ...(maxInlineBytes && { maxInlineBytes }) });
+  };
+  const describe = (call: Ast.CallExpression, expr: Ast.Expression | undefined, body: Ast.Node | undefined, name: string): string => {
+    const description = [call.parent, resolvedDeclaration(expr), body].map(node => docOf(node, true)).find(Boolean);
+    if (!description) refuse(name, "needs a doc comment directly above it");
+    return description ?? "";
+  };
+
+  function declareSignature(name: string, kind: "fn" | "task" | "event", effect: Effect, call: Ast.CallExpression): Signature | undefined {
+    if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
+    const arg0 = call.arguments[0]!;
+    const arg0Type = checker.getTypeAtLocation(arg0);
+    const opts = kind === "fn" ? call.arguments[1] : arg0;
+    const optsType = opts ? checker.getTypeAtLocation(opts) : undefined;
+
+    if (kind === "event") {
+      const now = memberCallback(arg0, arg0Type, "now");
+      const poll = memberCallback(arg0, arg0Type, "poll");
+      if (!now.sig || !poll.sig) return void refuse(name, "app.event requires now and poll functions");
+      checkCalls(`${name}'s now`, "read", now.body);
+      checkCalls(name, "read", poll.body);
+      const signature: Signature = { description: describe(call, poll.expr, poll.body, name), event: true };
+      const nowParams = paramsOf(now.sig), pollParams = paramsOf(poll.sig);
+      if (nowParams.length > 1) refuse(name, "now takes at most one parameter (input); call context() inside the function");
+      if (pollParams.length > 2) refuse(name, "poll takes at most two parameters (input, since); call context() inside the function");
+      const declaredInput = brandOf(checker.getTypeAtLocation(call), "input", "~holon.event");
+      const inputType = (declaredInput && present(declaredInput).length ? declaredInput : undefined) ?? nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined);
+      if (inputType) {
+        const [inputSchema, maxInlineBytes] = objectOf(inputType, `${name} input`, false);
+        Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
+      }
+      if (!ast.isFunctionLike(poll.body) || !poll.body.type) return refuse(`${name} event`, "write an explicit return type on poll so undeclared fields are never exposed"), signature;
+      const pollRet = unwrap(checker.getAwaitedType(poll.sig.getReturnType()) ?? poll.sig.getReturnType());
+      if (!pollRet.isTypeReference() || !checker.isArrayType(pollRet)) return refuse(`${name} event`, "poll must return a list of row objects, each with an id"), signature;
+      const before = refused.size;
+      const [rowSchema, , isValue] = objectOf(checker.getTypeArguments(pollRet)[0]!, `${name} event`, true);
+      if (refused.size === before) {
+        if (isValue || !hasRowId(rowSchema, rowSchema.$defs)) refuse(`${name} event`, "each row must be an object with a required id (string or number)");
+        signature.outputSchema = rowSchema;
+      }
+      return signature;
     }
 
-    const get = whole !== call && checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(whole.arguments[1]!), "get");
-    const answer = get ? checker.getSignaturesOfType(get, SignatureKind.Call)[0]?.declaration?.resolve(project) : declared;
-    const result = brandOf(made, "output")!;
+    let primarySig: Api.Signature | undefined, primaryExpr: Ast.Expression | undefined, primaryBody: Ast.Node | undefined, answerBody: Ast.Node | undefined;
+    if (kind === "fn") {
+      primarySig = callbackOf(arg0Type);
+      if (!primarySig) return void refuse(name, `app.fn.${effect === "read" ? "read" : "write"} takes one function of (input?: { ... }), with its type written`);
+      if (effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass app.fn.${effect === "read" ? "read" : "write"} an ordinary function`);
+      primaryExpr = arg0;
+      primaryBody = answerBody = primarySig.declaration?.resolve(project);
+      checkCalls(name, effect, primaryBody);
+    } else {
+      const start = memberCallback(arg0, arg0Type, "start");
+      const status = memberCallback(arg0, arg0Type, "status");
+      if (!start.sig || !status.sig) return void refuse(name, "app.task requires start and status functions");
+      [primarySig, primaryExpr, primaryBody, answerBody] = [start.sig, start.expr, start.body, status.body];
+      checkCalls(name, effect, primaryBody);
+      checkCalls(`${name}'s status`, "read", status.body);
+      checkCalls(`${name}'s cancel`, effect, memberCallback(arg0, arg0Type, "cancel").body);
+    }
+    for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(opts, optsType, hook).body);
+
+    const signature: Signature = { description: describe(call, primaryExpr, primaryBody, name), ...(kind === "task" && { task: true }) };
+    readInput(signature, name, primarySig, kind === "task" ? "start" : "");
+    const result = unwrap(brandOf(checker.getTypeAtLocation(call), "output")!);
     const given = present(result);
-    if (result === file) signature.file = true;
-    else if (!given.every(isText) && (!ast.isFunctionLike(answer) || !answer.type)) refuse(`${name} result`, `write an explicit return type${get ? " on get" : ""} so undeclared fields are never exposed`);
-    else if (given.length) {
+    if (isPlatformFile(result)) signature.file = true;
+    else if (!given.every(isText) && (!ast.isFunctionLike(answerBody) || !answerBody.type)) {
+      refuse(`${name} result`, `write an explicit return type${kind === "task" ? " on status" : ""} so undeclared fields are never exposed`);
+    } else if (given.length) {
       const [outputSchema, , value] = objectOf(result, `${name} result`, true);
       Object.assign(signature, { outputSchema, ...(value && { value }) });
     }
@@ -374,17 +468,24 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   }
 
   const { strict = true, strictNullChecks = strict } = program.getCompilerOptions();
-  const [reads, writes] = ["read", "write"].map(declarator => checker.getTypeOfPropertyOfType(fn, declarator));
+  const declarators = new Map<Api.Type | undefined, ["fn" | "task" | "event", boolean]>([
+    [checker.getTypeOfPropertyOfType(fn, "read"), ["fn", true]],
+    [checker.getTypeOfPropertyOfType(fn, "write"), ["fn", false]],
+    [checker.getTypeOfPropertyOfType(task, "read"), ["task", true]],
+    [checker.getTypeOfPropertyOfType(task, "write"), ["task", false]],
+    [eventFn, ["event", true]],
+  ]);
   const found: Record<string, Signature> = {};
   for (const [call, callee] of callsIn(source)) {
-    if (![reads, writes, fn].includes(callee)) continue;
+    const matched = declarators.get(callee);
+    if (!matched) continue;
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
-    const effect = callee === reads ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
     reading = call;
-    const whole = ast.isCallExpression(call.parent) && call.parent.arguments[1] && brandOf(checker.getTypeAtLocation(call.parent), "task") ? call.parent : call;
-    const { parent: held } = whole;
+    const [kind, isRead] = matched;
+    const { parent: held } = call;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
-      const signature = signatureOf(held.name.text, effect, call, whole);
+      const effect: Effect = isRead ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
+      const signature = declareSignature(held.name.text, kind, effect, call);
       if (signature) found[held.name.text] = signature;
     } else {
       refused.add(`${lineOf(call)}: a function is named by its const, so write it at the top level of the file as export const name = ${call.expression.getText()}(...)`);
@@ -426,7 +527,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
         if (files.has(path)) continue;
         const text = readFileSync(path, "utf8");
         try {
-          const found = /\bfn\b/.test(text) ? [...homes].map(home => read(typescript, project, home, source)) : [];
+          const found = [...homes].map(home => read(typescript, project, home, source));
           files.set(path, { text, signatures: Object.assign({}, ...found) });
         } catch (error) {
           if (failing(path)) throw error;
@@ -443,7 +544,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
 
 const known: ReturnType<typeof readProjects> = new Map();
 
-/** Reads the signatures of the functions that `file` declares, in the order it declares them. Its nearest tsconfig.json has to include it. */
+/** Reads the signatures of the functions, tasks, and events that `file` declares, in source order. Its nearest tsconfig.json has to include it. */
 export function derive(file: string): Signatures {
   const path = resolve(file);
   const held = known.get(path);

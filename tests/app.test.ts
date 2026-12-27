@@ -9,8 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, relay, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh/app";
-import { getContext, type Context } from "holon-sh/context";
+import { App, ask, context, getContext, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskState } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -38,9 +37,9 @@ const mcpHeaders = { "content-type": "application/json", accept: "application/js
 const lamp = { id: "ada-1", item: "a desk lamp", totalCents: 4500, placedAt: new Date("2026-01-15T10:00:00.000Z") };
 const orders = new Map<string, StoredOrder>();
 
-function own(id: string, principal: Context["principal"]): StoredOrder {
+function own(id: string): StoredOrder {
   const order = orders.get(id);
-  if (order?.owner !== principal?.subject || !order) throw new ToolError(`You have no order ${id}.`, { data: { code: "not_found" } });
+  if (order?.owner !== context().principal?.subject || !order) throw new ToolError(`You have no order ${id}.`, { data: { code: "not_found" } });
   return order;
 }
 
@@ -48,16 +47,16 @@ const shop = new App(about);
 
 /** List the caller's open orders. */
 const mine = shop.fn.read(
-  ({ limit = 20 }: { /** How many to return. */ limit?: number & Integer & Maximum<50> } = {}, { principal }: Context): { orders: Order[] } => ({
-    orders: [...orders.values()].filter(({ owner }) => owner === principal?.subject).slice(0, limit),
+  ({ limit = 20 }: { /** How many to return. */ limit?: number & Integer & Maximum<50> } = {}): { orders: Order[] } => ({
+    orders: [...orders.values()].filter(({ owner }) => owner === context().principal?.subject).slice(0, limit),
   }),
   { content: ({ orders }) => `first placed ${orders.shift()?.placedAt.slice(0, 10)}` },
 );
 
 /** Look up one order. */
-const lookup = shop.fn.read(({ id }: { id: string }, ctx?: Context): { found: true; order: Order } | { found: false; id: string } => {
+const lookup = shop.fn.read(({ id }: { id: string }): { found: true; order: Order } | { found: false; id: string } => {
   const order = orders.get(id);
-  return order && order.owner === ctx?.principal?.subject ? { found: true, order } : { found: false, id };
+  return order && order.owner === context().principal?.subject ? { found: true, order } : { found: false, id };
 });
 
 /** Place a new order. */
@@ -69,27 +68,27 @@ const create = shop.fn.write((
     receipt?: (string & Format<"email">) | null;
     meta?: Record<string, Json[]>;
   },
-  { principal, caller }: Context,
 ): { order: Order; from: string | null } => {
+  const { principal, caller } = context();
   const order = { ...lamp, id: "ada-2", item, totalCents, owner: principal?.subject ?? "", passwordHash: "hash", ledger: 1n };
   orders.set(order.id, order);
   return { order, from: caller?.app ?? null };
 });
 
 /** Cancel one of the caller's orders. */
-const remove = shop.fn.write(({ id }: { id: string }, { principal }: Context): { removed: string } => {
-  orders.delete(own(id, principal).id);
+const remove = shop.fn.write(({ id }: { id: string }): { removed: string } => {
+  orders.delete(own(id).id);
   return { removed: id };
 }, {
   title: "Cancel order",
-  confirm: ({ id }, { principal }) => `Cancel the order for ${own(id, principal).item}?`,
+  confirm: ({ id }) => `Cancel the order for ${own(id).item}?`,
 });
 
 /** Clear the read cache. */
-const clearCache = shop.fn((): { cleared: number } => ({ cleared: 7 }), { idempotent: true });
+const clearCache = shop.fn.write((): { cleared: number } => ({ cleared: 7 }), { idempotent: true });
 
 /** Say who is calling. */
-const whoami = shop.fn.read(async ({ principal }: Context): Promise<string | undefined> => principal?.subject);
+const whoami = shop.fn.read(async (): Promise<string | undefined> => context().principal?.subject);
 
 const recorded: () => void = () => orders.size;
 /** Record a visit. */
@@ -101,7 +100,7 @@ const crash = shop.fn.read((): { ok: boolean } => {
 });
 
 /** Say what the caller's token is. */
-const token = shop.fn.read(({ mcp }: Context): string => `token: ${mcp.http?.authInfo?.token}`);
+const token = shop.fn.read((): string => `token: ${context().mcp.http?.authInfo?.token}`);
 
 test("an app's functions are MCP tools that their types describe", async t => {
   const logged = t.mock.method(console, "error", () => {});
@@ -461,7 +460,7 @@ test("a function calls only functions of its own effect or weaker", async t => {
   while (rounds >= 0) await setTimeout(1);
   await left;
   assert.deepEqual(changed, ["price", "price"]);
-  const unawaited = `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
+  const unawaited = `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh"))};
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "[eval1]": { go: { description: "Go." } } } };
 new App(${JSON.stringify(about)}).fn.write(async () => { throw new Error("no database"); })();`;
   assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "-e", unawaited], { stdio: "pipe" }), /no database/);
@@ -473,16 +472,38 @@ const stockroom = new App(about);
 const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void => {
   if (quantity > stock) throw new ToolError(`Only ${stock} left.`, { data: { left: stock } });
   stock -= quantity;
-});
+}, { destructive: false });
 /** Clear the stock. */
 const clear = stockroom.fn.write((): void => { stock = 0; });
+/** Export stock asynchronously. */
+const exportStock = stockroom.task.write({
+  destructive: false,
+  start: (): string => "exp-1",
+  status: (): TaskState<void> => ({ status: "working" }),
+  cancel: (): void => {},
+});
+/** Read-only scan task. */
+const scanStock = stockroom.task.read({
+  start: (): string => "scan-1",
+  status: (): TaskState<void> => ({ status: "working" }),
+  cancel: (): void => {},
+});
 
-const stocked = (["reserve", "clear", "events"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
+const stocked = (["reserve", "clear", "exportStock", "scanStock"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
 const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
   about,
   {
-    catalog: { tools: stocked, annotations: { reserve: { destructiveHint: false }, clear: { readOnlyHint: false }, events: { readOnlyHint: false } } },
-    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true } } },
+    catalog: {
+      tools: stocked,
+      tasks: { exportStock: true, scanStock: true },
+      annotations: {
+        reserve: { readOnlyHint: false, destructiveHint: false },
+        clear: { readOnlyHint: false },
+        exportStock: { readOnlyHint: false, destructiveHint: false },
+        scanStock: { readOnlyHint: true },
+      },
+    },
+    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true }, exportStock: { idempotentHint: true } } },
   },
   { catalog: { endpoint }, vague: { endpoint } },
 );
@@ -490,16 +511,24 @@ let apps: ReturnType<typeof bind>;
 const counter = new App(about);
 /** Say what an order would be. */
 const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
-/** Say what happened to the stock. */
-const history = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "events", arguments: {} })));
 /** Start an order. */
 const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
-/** Stop an order. */
-const stop = counter.fn.read(async (): Promise<void> => apps.catalog.tasks.cancel("reserve:1:lamp"));
+/** Stop a write task from a read. */
+const stopFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Stop a write task via a read-task handle (foreign prefix still checked). */
+const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Stop a task whose annotations omit readOnly/destructive hints (stays destructive). */
+const stopAmbiguousTask = counter.fn.write(async (): Promise<void> => apps.vague.tasks.cancel(`exportStock:${Date.now()}:exp-1`), { destructive: false });
+/** Stop a read task from a read (allowed). */
+const stopReadTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
+/** Stop a non-destructive write task from a non-destructive write (allowed). */
+const stopWriteTask = counter.fn.write(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel(), { destructive: false });
+/** Stop a destructive task from a non-destructive write (refused). */
+const stopDestructiveTask = counter.fn.write(async (): Promise<void> => apps.catalog.tasks.cancel(`clear:${Date.now()}:1`), { destructive: false });
 /** Order everything. */
 const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
 /** Order lamps. */
-const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity }).catch(relay)), { destructive: false });
+const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity })), { destructive: false });
 /** Say why each way to order is refused. */
 const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
   const heard: string[] = [];
@@ -515,8 +544,9 @@ const trust = counter.fn.read(async (): Promise<void> => {
   await apps.vague.clear();
 });
 
-test("a function calls only tools of its own effect or weaker, by any way of calling one, and relay passes on what another app says", async t => {
+test("a function calls only tools and task cancellations of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
+  void [reserve, clear, exportStock, scanStock];
   const endpoint = `${await start(t, { default: stockroom })}/mcp`;
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
@@ -526,9 +556,11 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
 
   for (const [refused, refusal] of [
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
-    [history, "history is declared read and called catalog.events, which may be destructive"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
-    [stop, "stop is declared read and called catalog.tasks/cancel, which may be destructive"],
+    [stopFromRead, "stopFromRead is declared read and called catalog.exportStock, which is not read-only"],
+    [stopForeignTask, "stopForeignTask is declared read and called catalog.exportStock, which is not read-only"],
+    [stopAmbiguousTask, "stopAmbiguousTask is declared destructive: false and called vague.exportStock, which may be destructive"],
+    [stopDestructiveTask, "stopDestructiveTask is declared destructive: false and called catalog.clear, which may be destructive"],
     [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
   ] as const) {
     await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);
@@ -537,10 +569,10 @@ test("a function calls only tools of its own effect or weaker, by any way of cal
   }
   const why = "refusals is declared read and called catalog.reserve, which is not read-only";
   assert.deepEqual(await call(refusals), { heard: [why, why, why] });
+  // Cancelling a read task from a read, and a non-destructive write task from a non-destructive write, both succeed!
+  await call(stopReadTask);
+  await call(stopWriteTask);
   assert.equal(stock, 2);
-  await assert.rejects(call(order, { quantity: 3 }), { text: "Only 2 left.", data: { left: 2 } });
-  const offline = Object.assign(new Error("offline"), { text: "SELECT" });
-  assert.throws(() => relay(offline), thrown => thrown === offline);
   await call(order, { quantity: 1 });
   assert.equal(stock, 1);
   await call(trust);
@@ -553,7 +585,8 @@ let ran = false;
 const cancelled = new App(about);
 /** Reset everything. */
 const reset = cancelled.fn.write((): void => void (ran = true), {
-  async confirm({ signal, mcp }) {
+  async confirm() {
+    const { signal, mcp } = context();
     if (mcp.mcpReq.inputResponses) {
       waiting.resolve();
       await once(signal, "abort");
@@ -682,7 +715,7 @@ test("an app reads omitted metadata from the nearest server.json and rejects mis
     mkdirSync(join(root, directory), { recursive: true });
     writeFileSync(join(root, directory.split("/")[0]!, "server.json"), JSON.stringify(written));
     const module = join(root, directory, "server.mjs");
-    writeFileSync(module, `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh/app"))}; export default new App({ ${options} setup() {} });`);
+    writeFileSync(module, `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh"))}; export default new App({ ${options} setup() {} });`);
     const { default: app } = (await import(pathToFileURL(module).href)) as { default: App };
     const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
     return client.getServerVersion();
@@ -702,11 +735,16 @@ import { syncBuiltinESMExports } from "node:module";
 import util from "node:util";
 import { SourceTextModule, SyntheticModule } from "node:vm";
 import { pathToFileURL } from "node:url";
-import * as app from ${JSON.stringify(import.meta.resolve("holon-sh/app"))};
+import * as holon from ${JSON.stringify(import.meta.resolve("holon-sh"))};
 const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
-const since = { type: "object", properties: { since: { type: "string" } }, additionalProperties: false };
-const rings = { type: "object", properties: { rings: { type: "array", items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } } }, required: ["rings"] };
-const signatures = { ping: { description: "Ping.", outputSchema }, pong: { description: "Pong.", outputSchema }, drop: { description: "Drop." }, rang: { description: "Rang.", cursor: true, inputSchema: since, outputSchema: rings } };
+const rowSchema = { type: "object", properties: { id: { type: "string" } }, required: ["id"] };
+const signatures = {
+  ping: { description: "Ping.", outputSchema },
+  pong: { description: "Pong.", outputSchema },
+  drop: { description: "Drop." },
+  runJob: { description: "Run job.", task: true, outputSchema },
+  rang: { description: "Rang.", event: true, outputSchema: rowSchema },
+};
 const about = { name: "a", version: "1", description: "a" };
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
 delete globalThis.crypto;
@@ -715,17 +753,18 @@ for (const name in fs) if (typeof fs[name] === "function") Object.defineProperty
 syncBuiltinESMExports();
 async function evaluate(file) {
   const server = new SourceTextModule(\`
-    import { App } from "holon-sh/app";
+    import { App } from "holon-sh";
     const app = new App();
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
     export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
-    export const rang = app.fn.read(() => ({ rings: [] }), { now: () => null });
+    export const runJob = app.task.write({ start: () => "1", status: () => ({ status: "completed", value: { ok: true } }) });
+    export const rang = app.event({ now: () => null, poll: () => [] });
   \`, { identifier: pathToFileURL(file).href });
-  await server.link(() => new SyntheticModule(Object.keys(app), function () { for (const name in app) this.setExport(name, app[name]); }));
+  await server.link(() => new SyntheticModule(Object.keys(holon), function () { for (const name in holon) this.setExport(name, holon[name]); }));
   await server.evaluate();
   await server.namespace.default.createServer().close();
-  assert.deepEqual(["ping", "pong", "drop", "rang"].map(name => server.namespace[name].name), ["ping", "pong", "drop", "rang"]);
+  assert.deepEqual(["ping", "pong", "drop", "runJob", "rang"].map(name => server.namespace[name].name), ["ping", "pong", "drop", "runJob", "rang"]);
 }
 await evaluate("server.ts");
 const { getCallSites } = util;

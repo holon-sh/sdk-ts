@@ -1,10 +1,10 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { HolonFn, Sent } from "./app.js";
-import { taskHandle } from "./ext/tasks.client.js";
-import { downloads } from "./files.js";
+import type { HolonFn, Sent } from "./index.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
+import { fileFromResult } from "./ext/files.shared.js";
+import { taskHandle } from "./ext/tasks.client.js";
 import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type ToolResult, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
@@ -34,28 +34,48 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
 export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, AsyncDisposable {
   /** The app's MCP endpoint, for any MCP client. An app that requires this one as `reports` calls it there once the test sets `process.env.REPORTS_MCP_URL`. */
   readonly url: string;
-  /** Calls one of the app's functions over MCP: returns what the function sent, and throws a `ToolCallError` when it refused. For one that starts a task it waits for the task. */
+  /** Calls one of the app's functions or tasks over MCP: returns what it sent, and throws `ToolCallError` when it refused. */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Stops serving the app. */
   close(): Promise<void>;
 }
 
-/** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
-export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
-  if (caller) callerIdentifier(caller.app, caller.session);
+const mintToken = (principal: Pick<Principal, "subject"> & Partial<Principal>): string => {
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const body = principal && {
+  const body = {
     sub_id: { format: "iss_sub", iss: principal.issuer ?? "https://issuer.test", sub: principal.subject },
     client_id: principal.clientId ?? "test",
     scope: principal.scopes?.join(" ") ?? "",
     act: principal.actor,
     tctx: { claims: principal.claims },
   };
+  return `${part({ alg: "none" })}.${part(body)}.test`;
+};
+
+/** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
+export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
+  if (caller) callerIdentifier(caller.app, caller.session);
   const admitted = {
-    ...(body && { "txn-token": [`${part({ alg: "none" })}.${part(body)}.test`] }),
+    ...(principal && { "txn-token": [mintToken(principal)] }),
     ...(caller && { "x-holon-caller": [`${caller.session}/${caller.app}`] }),
   };
-  const http = createServer({ maxHeaderSize: 65536 }, req => Object.assign(req.headersDistinct, { ...admitted, ...req.headersDistinct }));
+  const http = createServer({ maxHeaderSize: 65536 }, req => {
+    const subject = req.headersDistinct["x-holon-subject"]?.[0]?.trim();
+    const actor = req.headersDistinct["x-holon-actor"]?.[0]?.trim();
+    if (subject) {
+      req.headersDistinct["txn-token"] = [mintToken({
+        subject,
+        issuer: principal?.issuer ?? "https://issuer.test",
+        clientId: principal?.clientId ?? "test",
+        ...(actor && { actor: { sub: actor } }),
+      })];
+    } else if (!req.headersDistinct["txn-token"] && !req.headersDistinct["x-holon-caller"] && admitted["txn-token"]) {
+      req.headersDistinct["txn-token"] = admitted["txn-token"];
+    }
+    if (!req.headersDistinct["x-holon-caller"] && admitted["x-holon-caller"]) {
+      req.headersDistinct["x-holon-caller"] = admitted["x-holon-caller"];
+    }
+  });
   http.on("request", handle({ default: app }, { platform: true }));
   http.listen(0, "127.0.0.1").unref();
   await once(http, "listening");
@@ -73,14 +93,19 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
         },
       }),
     });
-    const result = started.resultType === "task" ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, result => result, 0).result(options) as ToolResult<unknown> : started;
+    const result = started.resultType === "task"
+      ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, done => done, 0).result(options).catch((error: unknown) => {
+          if (error instanceof ToolCallError) return error.result;
+          throw error;
+        }) as ToolResult<unknown>
+      : started;
     const unexpected = asked !== confirm && `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`;
     if (result.resultType === "input_required" || result.isError) {
       const failed = new ToolCallError("app", name, result);
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? downloads(result)[0];
+    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? fileFromResult(result);
   };
   const close = async () => {
     http.closeAllConnections();

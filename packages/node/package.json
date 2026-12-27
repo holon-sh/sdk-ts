@@ -16,21 +16,13 @@
     "holon-serve": "./dist/holon-serve.js"
   },
   "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.js"
-    },
-    "./binding": {
-      "types": "./dist/binding.d.ts",
-      "import": "./dist/binding.js"
-    },
-    "./context": {
-      "types": "./dist/context.d.ts",
-      "import": "./dist/context.js"
-    },
-    "./files": {
-      "types": "./dist/files.d.ts",
-      "import": "./dist/files.js"
     },
     "./serve": {
       "types": "./dist/serve.d.ts",
@@ -40,17 +32,9 @@
       "types": "./dist/page.d.ts",
       "import": "./dist/page.js"
     },
-    "./app": {
-      "types": "./dist/app.d.ts",
-      "import": "./dist/app.js"
-    },
     "./signatures": {
       "types": "./dist/signatures.d.ts",
       "import": "./dist/signatures.js"
-    },
-    "./tasks": {
-      "types": "./dist/tasks.d.ts",
-      "import": "./dist/tasks.js"
     },
     "./testing": {
       "types": "./dist/testing.d.ts",

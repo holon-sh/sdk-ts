@@ -18,7 +18,6 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
   const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "orders", version: "1" });
     server.registerTool("get_order", { inputSchema: input }, async (args, ctx) => {
-      // The SDK leaves the request envelope untyped.
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
       if (args.id === "conflict") return { isError: true, content: [{ type: "text", text: '{"status":409}' }] };
@@ -39,8 +38,8 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
   }
 });
 
-test("a typed call returns what its function returned, and the complete result of a tool that is no function", async () => {
-  type Shop = SessionClient<{ inputs: Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value" }; resources: {}; subscriptions: {}; occurrences: {} }>;
+test("a typed call unwraps text, void, value, and file outputs, and returns complete results for raw tools", async () => {
+  type Shop = SessionClient<{ inputs: Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "receipt" | "missingFile" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value"; receipt: "file"; missingFile: "file" }; resources: {}; subscriptions: {}; occurrences: {} }>;
   const text = (text: string) => ({ type: "text" as const, text });
   const sent = {
     summary: { content: [text("2 items"), text("1 order")] },
@@ -49,32 +48,38 @@ test("a typed call returns what its function returned, and the complete result o
     refresh: { content: [] },
     list: { content: [text('["lamp"]')], structuredContent: { result: ["lamp"] } },
     price: { content: [text('{"cents":5}')], structuredContent: { cents: 5 } },
+    receipt: { content: [text("q3 orders.csv (text/csv, 7 bytes)"), { type: "resource" as const, resource: { uri: "file:///a%2FC:q3%20orders.csv?sig=1", mimeType: "text/csv", blob: btoa("a,b\n1,2") } }] },
+    missingFile: { content: [text("nothing")] },
     search: { content: [text("lamp")] },
   };
   const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
   const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
-  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
+  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value", receipt: "file", missingFile: "file" } } }, { shop: { session } }).shop as Shop;
   const summary: string = await shop.summary();
   const texts: string[] = [await shop.blank(), await shop.note()];
   const refreshed: void = await shop.refresh();
   const list: string[] = await shop.list();
   const price: { cents: number } = await shop.price();
+  const receipt: File = await shop.receipt();
   const searched: CompleteResult<unknown> = await shop.search();
+  assert.ok(receipt instanceof File);
+  assert.deepEqual([receipt.name, receipt.type, receipt.size, await receipt.text()], ["q3 orders.csv", "text/csv", 7, "a,b\n1,2"]);
+  await assert.rejects(shop.missingFile(), /Invalid file output from shop\.missingFile/);
   assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
   assert.deepEqual(await shop.tools.call({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
 });
 
 test("a tool named as a namespace or as a method JavaScript calls has no function and is called and prepared by name, and a client without a contract has no functions", async () => {
-  const namespaces = ["tools", "tasks", "resources", "events"];
+  const namespaces = ["tools", "tasks", "resources"];
   const language = ["then", "toJSON", "toString", "valueOf", "toLocaleString"];
   const contract = { tools: [...namespaces, ...language, "constructor", "ship"].map(name => ({ name, inputSchema: { type: "object" } })) };
-  const named = (name: string) => ({ content: [{ type: "text" as const, text: name }] });
+  const named = (name: string) => ({ content: [{ type: "text", text: name }] });
   const session = { callTool: async ({ name }: { name: string }) => named(name) } as ToolSession;
   const endpoint = { endpoint: "http://orders.localhost/mcp", fetch: answering(({ name }) => named(name)) };
   const { orders, hosted, bare } = bindApps({ name: "test", version: "1" }, { orders: contract, hosted: contract, bare: null }, { orders: endpoint, hosted: { session }, bare: endpoint });
-  assert.deepEqual(Object.keys(orders).sort(), ["constructor", "events", "resources", "ship", "tasks", "tools"]);
+  assert.deepEqual(Object.keys(orders).sort(), ["constructor", "resources", "ship", "tasks", "tools"]);
   assert.deepEqual(Object.keys(hosted).sort(), ["constructor", "resources", "ship", "tools"]);
-  assert.deepEqual([Object.keys(bare).sort(), Reflect.get(bare, "ship")], [["events", "resources", "tasks", "tools"], undefined]);
+  assert.deepEqual([Object.keys(bare).sort(), Reflect.get(bare, "ship")], [["resources", "tasks", "tools"], undefined]);
   assert.deepEqual([Object.keys(orders.tools).sort(), Object.keys(hosted.tools).sort()], [["call", "list", "prepare"], ["call", "prepare"]]);
   for (const [app, client] of Object.entries({ orders, hosted })) {
     assert.deepEqual(Object.entries(client).filter(([, value]) => typeof value === "function").map(([name]) => name), ["constructor", "ship"]);
@@ -87,7 +92,7 @@ test("a tool named as a namespace or as a method JavaScript calls has no functio
   }
 });
 
-test("tools.list walks every page, and an unfinished SSE response stream rejects", { timeout: 10000 }, async () => {
+test("tools.list walks every page, and an unfinished SSE response stream rejects", { timeout: 10000 }, async t => {
   const page = (name: string, nextCursor?: string) => ({ tools: [{ name, inputSchema: { type: "object" } }], nextCursor, ttlMs: 0, cacheScope: "private" });
   const { orders, svc } = bindApps({ name: "test", version: "1" }, { orders: null, svc: null }, {
     orders: { endpoint: "http://orders.localhost/mcp", fetch: answering(({ cursor }) => cursor ? page("ship") : page("hold", "second")) },
@@ -120,7 +125,6 @@ test("an endpoint binding reads a resource, and an environment-bound client watc
   }
   assert.deepEqual(seen, [{ total: 1 }, { total: 2 }]);
 
-  // A server that gives no notices is read once a minute.
   for await (const value of bindApps(identity, { orders: contract }, { orders: { endpoint: plain.endpoint } }).orders.resources[uri].watch()) {
     assert.deepEqual(value, { total: 2 });
     break;
@@ -150,14 +154,14 @@ test("a prepared call reaches the tool it is handed to as the tool-call object, 
   };
   const identity = { name: "com.example/checkout", version: "1" };
   const { orders } = bindApps(identity, { orders: { tools: [{ name: "hold", inputSchema: { type: "object" } }, { name: "get_order", inputSchema: { type: "object" } }] } }, { orders: { session } });
-  type Checkout = OwnApp<{ inputs: { reorder: { orderId: string; pages?: unknown[] }; events: { since: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>;
+  type Checkout = OwnApp<{ inputs: { reorder: { orderId: string; pages?: unknown[] }; tasks: { since: string } }; outputs: {}; returns: {}; resources: {}; subscriptions: {}; occurrences: {} }>;
   const { checkout } = createApps(identity, {}, "checkout") as unknown as { checkout: Checkout };
-  await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "events", arguments: { since: "o1" } })] });
-  assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "events", arguments: { since: "o1" } }] }]);
-  class Page { scan = new Blob([]); }
+  await orders.hold({ calls: [orders.get_order.prepare({ id: "o1" }), checkout.reorder.prepare({ orderId: "o2" }), checkout.tools.prepare({ name: "tasks", arguments: { since: "o1" } })] });
+  assert.deepEqual(sent, [{ calls: [{ app: "orders", name: "get_order", arguments: { id: "o1" } }, { app: "checkout", name: "reorder", arguments: { orderId: "o2" } }, { app: "checkout", name: "tasks", arguments: { since: "o1" } }] }]);
+  class Page { scan = new File([], "a.txt"); }
   const filed = { orderId: "o1", pages: [new Page()] };
   for (const prepare of [() => orders.hold.prepare(filed), () => orders.tools.prepare({ name: "hold", arguments: filed }), () => checkout.reorder.prepare(filed)]) assert.throws(prepare, /a prepared call is data and cannot carry a file; call the tool directly/);
-  assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["events", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
+  assert.deepEqual([typeof checkout.reorder, Object.keys(checkout.tools), ...["tasks", "then"].map(name => Reflect.get(checkout, name))], ["object", ["prepare"], undefined, undefined]);
 });
 
 test("a typed call validates its output where code generation is disallowed, as in a view", { timeout: 10000 }, async t => {

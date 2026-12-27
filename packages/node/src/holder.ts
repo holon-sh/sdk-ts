@@ -9,11 +9,13 @@ export interface Answering {
   signal?: AbortSignal;
   /** Aborted when the caller hangs up before its answer. */
   abandoned?: AbortSignal;
+  /** Aborted when the server starts shutting down (SIGTERM). */
+  stopping?: AbortSignal;
 }
 
 const SERVING_KEY = Symbol.for("holon.servingOnPlatform");
 const globals = globalThis as unknown as Record<symbol, unknown>;
-const shared = <T>(name: string) => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
+const shared = <T>(name: string): AsyncLocalStorage<T> => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
 
 export const holder: AsyncLocalStorage<Answering> = shared("holon.request");
 export const EFFECTS = ["read", "write", "destructive"] as const;
@@ -55,7 +57,7 @@ export function runAs<T>(name: string, effect: Effect, run: () => T): T {
   return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); });
 }
 
-const serving = () => (globals[SERVING_KEY] as number | undefined) ?? 0;
+const serving = (): number => (globals[SERVING_KEY] as number | undefined) ?? 0;
 
 export function enterPlatformServe(): () => void {
   globals[SERVING_KEY] = serving() + 1;
@@ -63,3 +65,4 @@ export function enterPlatformServe(): () => void {
 }
 
 export const isServingOnPlatform = (): boolean => serving() > 0;
+export const sharedStorage: <T>(name: string) => AsyncLocalStorage<T> = shared;

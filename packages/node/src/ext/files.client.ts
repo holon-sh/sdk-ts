@@ -3,7 +3,6 @@
 import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
 import { encodeFile } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
-import type { File } from "../files.js";
 import type { Connection } from "../link.js";
 import { isRecord, type CallOptions } from "../protocol.js";
 
@@ -13,11 +12,11 @@ export const filesExtension: ClientExtension = {
   setup: ctx => ctx.capability({}),
 };
 
-const isFile = (value: unknown): value is File => isRecord(value) && typeof value.stream === "function";
+const isFile = (value: unknown): value is Blob => isRecord(value) && typeof value.stream === "function";
 
 /** Writes arguments as JSON, which finds the files they hold, with a text of its own in the place of each file. */
-export function written(args: unknown): { json: string; files: Map<string, File> } {
-  const files = new Map<string, File>();
+export function written(args: unknown): { json: string; files: Map<string, Blob> } {
+  const files = new Map<string, Blob>();
   const mark = crypto.getRandomValues(new Uint32Array(4)).join("-");
   const json = JSON.stringify(args, (_key, value: unknown) => {
     if (!isFile(value)) return value;
@@ -32,7 +31,7 @@ export function written(args: unknown): { json: string; files: Map<string, File>
  * Returns arguments with their files, and whether those have their bytes. They go without while Holon's gateway still
  * wants an account connected or an app allowed (codes 1001 and 1002), because it asks the person only in answer to a tool call.
  */
-export async function inlined(args: Record<string, unknown> | undefined, { label, connection, options }: { label: string; connection: Connection | undefined; options: CallOptions }): Promise<{ args: Record<string, unknown> | undefined; ready: boolean }> {
+export async function inlined(args: Record<string, unknown> | undefined, { label, connection, options, allowDefer = true }: { label: string; connection: Connection | undefined; options: CallOptions; allowDefer?: boolean }): Promise<{ args: Record<string, unknown> | undefined; ready: boolean }> {
   const { json, files } = written(args);
   if (!files.size) return { args, ready: true };
   const refuse = (reason: string): never => { throw new Error(`${label}: ${reason}; the tool was not called.`); };
@@ -45,12 +44,12 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
     const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
     if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);
   } catch (error) {
-    if (!ProtocolError.isInstance(error) || (error.code !== 1001 && error.code !== 1002)) throw error;
+    if (!allowDefer || !ProtocolError.isInstance(error) || (error.code !== 1001 && error.code !== 1002)) throw error;
     ready = false;
   }
   const sent = new Map<unknown, FileInput>();
   for (const [place, file] of files) {
-    const name = baseName(file.name);
+    const name = "name" in file && typeof file.name === "string" ? baseName(file.name) : undefined;
     const { digest, data } = ready ? await encodeFile(file) : {};
     sent.set(place, {
       id: `file-${sent.size + 1}`,

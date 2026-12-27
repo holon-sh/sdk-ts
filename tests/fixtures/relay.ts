@@ -1,4 +1,4 @@
-import { App } from "holon-sh/app";
+import { App } from "holon-sh";
 import { createApps } from "holon-sh/runtime";
 
 const { peer } = createApps({ name: "relay-app", version: "1.0.0" }, { peer: null });

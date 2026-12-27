@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { callerIdentifier, getContext, requireCaller } from "holon-sh/context";
+import { App, context, getContext } from "holon-sh";
+import { openApp } from "./helpers.ts";
 
 const reservedApps = [
   "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
@@ -34,9 +35,7 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     ["my-app", "pr-42", "dev_my_app_pr_42_83a9c06f"],
     [maxApp, maxSession, `dev_${"b".repeat(24)}_${"a".repeat(16)}_596c9750`],
   ] as const) {
-    assert.equal(callerIdentifier(app, session), expected);
     assert.deepEqual(getContext(withCaller({ app, session, identifier: "forged" })).caller, { app, session, identifier: expected });
-    assert.deepEqual(requireCaller(withCaller({ app, session })), { app, session, identifier: expected });
   }
 
   for (const [app, session] of [
@@ -46,11 +45,8 @@ test("getContext maps the caller Holon admitted and rejects empty iss/sub or mal
     ...reservedApps.map(app => [app, "production"] as const),
     ...reservedSessions.map(session => ["digest", session] as const),
   ] as const) {
-    assert.throws(() => callerIdentifier(app, session), RangeError);
     assert.equal(getContext(withCaller({ app, session })).caller, null);
-    assert.throws(() => requireCaller(withCaller({ app, session })), { name: "ToolError", message: "Request has no Holon app caller." });
   }
-  assert.throws(() => requireCaller({}), { name: "ToolError", message: "Request has no Holon app caller." });
 });
 
 test("getContext reads the first forwarded origin, or else the request origin", () => {
@@ -72,4 +68,24 @@ test("changing what getContext returned leaves the request's authInfo as it was"
   (principal!.actor!.act as Record<string, unknown>).sub = "evil";
   caller!.app = "evil";
   assert.deepEqual(authInfo, before);
+});
+
+const owned = new App({ name: "com.example/owned", version: "1.0.0", description: "Ownership" });
+
+/** Return the caller's owner key. */
+const whoOwns = owned.fn.read((): string => context().owner);
+
+/** Return the caller's subject or guest without touching owner. */
+const maybe = owned.fn.read((): string => context().principal?.subject ?? "guest");
+
+test("context().owner identifies signed-in users and apps, refuses anonymous callers, and context() throws outside a request", async t => {
+  assert.throws(() => context(), /only be called during a function, task, or event request/);
+  const user = await openApp(t, owned, { principal: { issuer: "https://auth.example", subject: "ada" }, caller: { app: "shop", session: "production" } });
+  const appOnly = await openApp(t, owned, { caller: { app: "shop", session: "production" } });
+  const anon = await openApp(t, owned);
+
+  assert.equal(await user.call(whoOwns), "user:https://auth.example:ada");
+  assert.equal(await appOnly.call(whoOwns), "app_shop");
+  await assert.rejects(anon.call(whoOwns), { name: "ToolCallError", text: "Sign in first." });
+  assert.equal(await anon.call(maybe), "guest");
 });

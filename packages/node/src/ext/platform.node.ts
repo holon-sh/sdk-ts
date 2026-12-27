@@ -2,14 +2,13 @@ import { createHash } from "node:crypto";
 import type * as undici from "undici";
 import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import { ToolError } from "../protocol.js";
-import type { File } from "../files.js";
 
 export { checkCall } from "../holder.js";
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 
-export async function encodeFile(file: File): Promise<{ digest?: string; data?: string }> {
-  const bytes = Buffer.from(await new Response(file.stream()).arrayBuffer());
+export async function encodeFile(file: Blob): Promise<{ digest?: string; data?: string }> {
+  const bytes = Buffer.from(await file.arrayBuffer());
   return { digest: createHash("sha256").update(bytes).digest("base64url"), ...(bytes.length && { data: bytes.toString("base64") }) };
 }
 
@@ -30,7 +29,7 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
   if (identity?.kind === "app") return {};
   if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
   if (!request && isServingOnPlatform()) throw new Error("Cannot call an environment-bound dependency outside an active request without actAs(...) or asApp().");
-  if (!request?.token) return {};
+  if (!request || !request.token) return {};
   if (request.ended) {
     if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
     return {};

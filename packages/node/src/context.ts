@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import type { ServerContext } from "@modelcontextprotocol/server";
+import { sharedStorage } from "./holder.js";
 import { isRecord, ToolError } from "./protocol.js";
 
 /** Standard OpenID Connect address claims. */
@@ -22,8 +23,10 @@ export interface Principal { issuer: string; subject: string; clientId: string; 
 export interface Caller { app: string; session: string; identifier: string }
 /** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
 export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
-/** The caller and request context passed to an app function. */
+/** The caller and request context of an active app function, task, or event request. */
 export interface Context extends Readonly<RequestContext> {
+  /** Stable key for data owned by the caller (`user:<issuer>:<subject>` or the calling app's identifier). Throws `ToolError("Sign in first.")` when the caller is anonymous. */
+  readonly owner: string;
   /** Aborted when the caller cancels the call or goes away. */
   readonly signal: AbortSignal;
   /** The MCP SDK's own context of the request. */
@@ -80,15 +83,36 @@ export function getContext({ authInfo, requestInfo, req = requestInfo }: Context
   return { principal, caller: parseCaller(caller), origin: req ? origin(req) : null };
 }
 
-/** Return the calling app from an MCP request context, or throw when the request was not made by a Holon app. */
-export function requireCaller(context: ContextSource | undefined): Caller {
-  const caller = parseCaller(context?.authInfo?.extra?.caller);
-  if (!caller) throw new ToolError("Request has no Holon app caller.");
-  return caller;
-}
-
 function origin({ url, headers }: Request): string {
   const { protocol, host } = new URL(url);
   const first = (name: string) => headers.get(name)?.split(",")[0]?.trim() || undefined;
   return `${first("x-forwarded-proto") ?? protocol.slice(0, -1)}://${first("x-forwarded-host") ?? host}`;
+}
+
+const activeContext = sharedStorage<Context>("holon.context");
+
+export function withContext<T>(raw: ServerContext, run: () => T): T {
+  const { principal, caller, origin } = getContext(raw.http ?? {});
+  return activeContext.run({
+    principal,
+    caller,
+    origin,
+    signal: raw.mcpReq.signal,
+    mcp: raw,
+    get owner(): string {
+      if (principal) return `user:${principal.issuer}:${principal.subject}`;
+      if (caller) return caller.identifier;
+      throw new ToolError("Sign in first.");
+    },
+  }, run);
+}
+
+/** Returns the active request's abort signal when inside a function, task, or event request. */
+export const activeSignal = (): AbortSignal | undefined => activeContext.getStore()?.signal;
+
+/** Returns the active request's caller, owner, origin, abort signal, and MCP context inside a function, task, or event callback. */
+export function context(): Context {
+  const current = activeContext.getStore();
+  if (!current) throw new Error("context() can only be called during a function, task, or event request.");
+  return current;
 }
