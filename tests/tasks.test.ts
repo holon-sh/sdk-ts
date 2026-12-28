@@ -1,8 +1,9 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { syncBuiltinESMExports } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as pause } from "node:timers/promises";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, inputRequired, McpServer, type CallToolResult, type ClientCapabilities, type InputResponses } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, context, ToolError, type TaskState } from "holon-sh";
 import { bindApps, createApps, ToolCallError, type AppClient, type Untyped } from "holon-sh/runtime";
@@ -155,6 +156,37 @@ const endless = slowApp.task.write({
 /** Directly awaits endless task in-process. */
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
 
+const runner = new App({ name: "com.example/runner", version: "1.0.0", description: "Runs" });
+interface WorkflowRun { runId: string; status: "running" | "waiting" | "completed" | "cancelled"; approved?: boolean }
+const runs = new Map<string, WorkflowRun>();
+const approval = { approve: inputRequired.elicit({ message: "Ship it?", requestedSchema: { type: "object", properties: { approved: { type: "boolean" } }, required: ["approved"] } }) };
+const approve: InputResponses = { approve: { action: "accept", content: { approved: true } } };
+
+/** Run a workflow. */
+const runWorkflow = runner.task.write({
+  destructive: false,
+  start: ({ workflow }: { workflow: string }): string => {
+    runs.set(workflow, { runId: workflow, status: workflow === "gated" ? "waiting" : "running" });
+    return workflow;
+  },
+  status: (id): TaskState<WorkflowRun> | null => {
+    const run = runs.get(id);
+    if (!run) return null;
+    if (run.status === "running") return { status: "working", message: "Step 1 of 2", value: run };
+    if (run.status === "waiting") return { status: "input_required", inputRequests: approval, message: "Waiting for approval", value: run };
+    return run.status === "completed" ? { status: "completed", value: run } : { status: "cancelled" };
+  },
+  update: (id, inputResponses) => {
+    const answer = inputResponses.approve as { content?: { approved?: boolean } };
+    runs.set(id, { runId: id, status: "completed", approved: answer.content?.approved === true });
+  },
+  cancel: id => void runs.set(id, { runId: id, status: "cancelled" }),
+});
+void runWorkflow;
+
+/** Read a run. */
+export const getRun = runner.fn.read(({ runId }: { runId: string }): WorkflowRun => runs.get(runId)!);
+
 const contract = {
   tools: [
     { name: "report", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { rows: { type: "integer" } }, required: ["rows"] } },
@@ -254,7 +286,7 @@ test("a task's status() returns failed and cancelled states, result() throws Too
   assert.ok(logged.mock.callCount() >= 4);
 });
 
-test("non-task tools/call holds up to 45s with progress, returns completed/failed/cancelled, and releases immediately on SIGTERM/close", { timeout: 20_000 }, async t => {
+test("non-task tools/call holds with progress for as long as the caller keeps it open, and returns completed/failed/cancelled", { timeout: 20_000 }, async t => {
   t.mock.method(console, "error", () => {});
   const { client, endpoint } = await serving(t);
 
@@ -285,26 +317,32 @@ test("non-task tools/call holds up to 45s with progress, returns completed/faile
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
-  // 5) 45-second hold timeout (deterministic via fake timers) bounds both polling and a hung status lookup without cancelling the task.
+  // 5) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, and that does not cancel the task.
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   syncBuiltinESMExports();
   t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });
   const inProc = bindApps(shop, { slow: null }, { slow: { endpoint: "http://slow.localhost/mcp", fetch: ((input, init) => slowApp.fetch(new Request(input, init))) as typeof fetch } }).slow;
+  const tenMinutes = async () => {
+    for (let second = 0; second < 600; second++) {
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(1000);
+    }
+  };
   for (const hung of [false, true]) {
     hangStatus = hung;
     slowTicks = 0;
     slowCancelled = 0;
-    const timedCall = inProc.tools.call({ name: "endless", arguments: {} });
-    if (hung) {
-      while (slowTicks < 1) await new Promise(resolve => setImmediate(resolve));
-      t.mock.timers.tick(45_000);
-    } else {
-      for (let i = 0; i < 200 && slowTicks < 185; i++) {
-        await new Promise(resolve => setImmediate(resolve));
-        t.mock.timers.tick(250);
-      }
-    }
-    assert.partialDeepStrictEqual(await timedCall, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
+    const caller = new AbortController();
+    let answered = false;
+    const held = inProc.tools.call({ name: "endless", arguments: {} }, { signal: caller.signal }).finally(() => { answered = true; });
+    await tenMinutes();
+    assert.equal(answered, false);
+    assert.ok(hung ? slowTicks === 1 : slowTicks > 60, `asked ${slowTicks} times`);
+    caller.abort();
+    await assert.rejects(held, /aborted/);
+    const asked = slowTicks;
+    await tenMinutes();
+    assert.equal(slowTicks, asked);
     assert.equal(slowCancelled, 0);
   }
 });
@@ -388,4 +426,37 @@ test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }
   assert.equal(await client.call(clear, {}, { confirm: "Clear every report?" }), undefined);
   await assert.rejects(client.call(report, { store: "broken" }), { code: -32603, message: /report's status failed/ });
   await assert.rejects(client.tasks.get(`report:${Date.now()}:locked`), { message: /ada may not see it\./ });
+});
+
+test("a client without tasks gets at once the value of a task that is not at its end, and asks again through a plain function", { timeout: 20_000 }, async t => {
+  t.after(() => runs.clear());
+  const plain = await connectClient(t, `${await start(t, { default: runner })}/mcp`);
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "runWorkflow", arguments: { workflow: "nightly" } }), { structuredContent: { runId: "nightly", status: "running" } });
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "runWorkflow", arguments: { workflow: "gated" } }), { structuredContent: { runId: "gated", status: "waiting" } });
+  runs.set("nightly", { runId: "nightly", status: "completed" });
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "getRun", arguments: { runId: "nightly" } }), { structuredContent: { runId: "nightly", status: "completed" } });
+});
+
+test("a task that waits for a person says what it asks, takes the answers, and can be cancelled while it waits", { timeout: 20_000 }, async t => {
+  t.after(() => runs.clear());
+  const endpoint = `${await start(t, { default: runner })}/mcp`;
+  const tools = [{ name: "runWorkflow", inputSchema: { type: "object" }, outputSchema: { type: "object" } }] as const;
+  const { runner: client } = bindApps(shop, { runner: { tools, tasks: { runWorkflow: true } } }, { runner: { endpoint } });
+
+  const run = await client.runWorkflow.start({ workflow: "release" });
+  assert.deepEqual(await run.status(), { status: "working", message: "Step 1 of 2" });
+  await client.tasks.update(run.id, approve);
+  assert.equal(runs.get("release")!.status, "running");
+
+  runs.set("release", { runId: "release", status: "waiting" });
+  assert.deepEqual(await run.status(), { status: "input_required", inputRequests: approval, message: "Waiting for approval" });
+  assert.partialDeepStrictEqual(await client.tasks.get(run.id), { status: "input_required", statusMessage: "Waiting for approval", inputRequests: approval });
+  await assert.rejects(run.result(), (error: unknown) => error instanceof ToolCallError && error.result.resultType === "input_required" && isDeepStrictEqual(error.result.inputRequests, approval));
+
+  await client.tasks.update(run.id, approve);
+  assert.deepEqual(await run.result(), { runId: "release", status: "completed", approved: true });
+
+  const waiting = await client.runWorkflow.start({ workflow: "gated" });
+  await waiting.cancel();
+  assert.deepEqual(await waiting.status(), { status: "cancelled" });
 });
