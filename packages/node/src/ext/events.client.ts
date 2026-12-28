@@ -6,12 +6,8 @@ import { ToolError, type CallOptions, type Event, type EventSource, type EventSu
 export function eventSource(link: EndpointLink, event: string, outputSchema?: object): EventSource<Record<string, unknown>, unknown> {
   const check = expect(outputSchema, `data of ${link.name} ${event}`);
 
-  async function open(
-    args: Record<string, unknown>,
-    options: { signal?: AbortSignal; headers?: CallOptions["headers"]; cursor?: string; delivery?: "push" | "poll"; onGap?: () => void },
-    failures = 1,
-  ) {
-    const { signal, headers, cursor, delivery, onGap } = options;
+  async function open(args: Record<string, unknown>, options: Partial<EventSubscribeOptions>, failures = 1) {
+    const { signal, headers, since: cursor, delivery, onGap } = options;
     signal?.throwIfAborted();
     const expired = new AbortController();
     const { resolved, stopSignal } = scoped(link, signal, true, expired.signal);
@@ -89,7 +85,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
       let opened: Awaited<ReturnType<typeof open>> | undefined;
       let lastCursor = since;
       try {
-        opened = await open(args, { cursor: since, signal, headers, delivery, onGap });
+        opened = await open(args, { since, signal, headers, delivery, onGap });
         const { sub, cursors, isClosed } = opened;
         const iter = sub[Symbol.asyncIterator]();
         for (let next = iter.next(); !isClosed();) {
