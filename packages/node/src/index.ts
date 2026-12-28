@@ -39,7 +39,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
+import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, InputResponses, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { activeSignal, context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
@@ -313,8 +313,10 @@ interface TaskBase<F extends StartFunction, Out> extends Options<Out> {
    * the task can ask about any id, so compare {@link Context.owner}. It runs often, so it should only look.
    */
   status: (id: string) => Awaitable<TaskState<Out> | null>;
-  /** Stops the work. It runs only while `status` says that the caller's task is working. */
+  /** Stops the work. It runs only while `status` says that the caller's task is not at its end. */
   cancel?: (id: string) => Awaitable<void>;
+  /** Gets the answers to what a task with the status `input_required` asked. It runs only while `status` says that the caller's task waits for them. */
+  update?: (id: string, inputResponses: InputResponses) => Awaitable<void>;
 }
 
 interface WriteFn {
@@ -404,6 +406,10 @@ export interface FnDeclarator extends WriteFn {
  *   cancel: async (id) => stopExport(id),
  * });
  * ```
+ *
+ * A task that needs a person says so with the status `input_required` and its `inputRequests`, and gets the answers
+ * through `update`. A client without MCP's tasks cannot answer. Its call ends with the `value` that goes with the status,
+ * or with an error that says what the task waits for.
  *
  * The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or
  * ends it, so keep what must survive in a database.
@@ -514,11 +520,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 
 type Run = (...args: unknown[]) => unknown;
 type Declaration = WriteOptions<unknown, boolean> & { confirm?: (...args: unknown[]) => Asked };
-type TaskDeclaration = Declaration & {
-  start: (...args: unknown[]) => Awaitable<string>;
-  status: (id: string) => Awaitable<TaskState<unknown> | null>;
-  cancel?: (id: string) => Awaitable<void>;
-};
+type TaskDeclaration = Declaration & TaskBase<(...args: unknown[]) => Awaitable<string>, unknown>;
 type EventDeclaration = {
   now: (...args: unknown[]) => Awaitable<string | number | null>;
   poll: (...args: unknown[]) => Awaitable<unknown[]>;
@@ -721,7 +723,7 @@ function tool(
   page: Page | undefined,
   confirmed: ReturnType<typeof confirmations>,
   closing: AbortSignal,
-  taskSpec?: { status: TaskDeclaration["status"]; cancel?: TaskDeclaration["cancel"]; changing: (run: Run) => Run; tasks: Map<string, TaskSource> },
+  taskSpec?: Pick<TaskDeclaration, "status" | "cancel" | "update"> & { changing: (run: Run) => Run; tasks: Map<string, TaskSource> },
 ): (server: McpServer) => void {
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   const bad = [...Object.keys(unknown), ...(effect === "read" ? (["destructive", "idempotent", "confirm"] as const).filter(k => options[k] !== undefined) : [])];
@@ -745,6 +747,12 @@ function tool(
       const state = await taskSpec!.status(id);
       if (!state) return null;
       if (state.status === "completed") return { status: "completed", result: await render(state.value) };
+      if (state.status === "input_required") {
+        const { inputRequests, message, value } = state;
+        if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, ...(message !== undefined && { statusMessage: message }) };
+        if (value !== undefined) return { status: "completed", result: await render(value) };
+        return { status: "completed", result: failure(`Waiting for an answer that this client cannot give${message ? `: ${message}` : "."}\nIt goes on; do not start it again.`) };
+      }
       if (state.status === "failed") return { status: "completed", result: failure(state.message) };
       if (state.status === "cancelled") return { status: "cancelled" };
       if (state.status === "working") return { status: "working", ...(state.message !== undefined && { statusMessage: state.message }) };
@@ -760,6 +768,10 @@ function tool(
       cancel: (id, raw) => asking("cancel", () => withContext(raw, () => runAs(`${name}'s cancel`, effect, async () => {
         if (!taskSpec.cancel) return;
         await (effect === "read" ? taskSpec.cancel(id) : taskSpec.changing(async () => taskSpec.cancel!(id))());
+      }))),
+      update: (id, inputResponses, raw) => asking("update", () => withContext(raw, () => runAs(`${name}'s update`, effect, async () => {
+        if (!taskSpec.update) throw new ToolError(`${name} takes no answers.`);
+        await (effect === "read" ? taskSpec.update(id, inputResponses) : taskSpec.changing(async () => taskSpec.update!(id, inputResponses))());
       }))),
     });
   }
@@ -986,7 +998,7 @@ export class App implements McpHttpHandler {
     };
 
     /** Adds the tool of the function or task whose `run` is being declared, and returns the ways to call it from the app's own code. */
-    const declareTool = <R>(read: boolean, run: (...args: unknown[]) => R, options: Declaration, task?: Pick<TaskDeclaration, "status" | "cancel">) => {
+    const declareTool = <R>(read: boolean, run: (...args: unknown[]) => R, options: Declaration, task?: Pick<TaskDeclaration, "status" | "cancel" | "update">) => {
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
       const register = tool(name, effect, read ? run : changing(async (...args: unknown[]) => run(...args)), options, signature, page, confirmed, closing.signal, task && { ...task, changing, tasks });
@@ -1011,9 +1023,9 @@ export class App implements McpHttpHandler {
       return Object.defineProperties(direct, named);
     };
 
-    const declareTask = (read: boolean, { start, status, cancel, ...options }: TaskDeclaration): Run => {
+    const declareTask = (read: boolean, { start, status, cancel, update, ...options }: TaskDeclaration): Run => {
       if (typeof start !== "function" || typeof status !== "function") throw new TypeError("app.task requires start and status functions");
-      const { name, invoke, direct, named } = declareTool(read, async (...args) => start(...args), options, { status, cancel });
+      const { name, invoke, direct, named } = declareTool(read, async (...args) => start(...args), options, { status, cancel, update });
       const runStatus = (id: string): Promise<TaskState<unknown> | null> => runAs(`${name}'s status`, "read", async () => status(id));
       const whole = async (...args: unknown[]): Promise<unknown> => {
         const signal = activeSignal();

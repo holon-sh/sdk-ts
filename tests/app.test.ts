@@ -515,6 +515,8 @@ const preview = counter.fn.read(async (): Promise<void> => void (await apps.cata
 const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
 /** Stop a write task from a read. */
 const stopFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Answer a write task from a read. */
+const answerFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.tasks.update(`exportStock:${Date.now()}:exp-1`, {}));
 /** Stop a write task via a read-task handle (foreign prefix still checked). */
 const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
 /** Stop a write task by the id of a read task (never downgrades). */
@@ -562,6 +564,7 @@ test("a function calls only tools and task cancellations of its own effect or we
     [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
     [stopFromRead, "stopFromRead is declared read and called catalog.exportStock, which is not read-only"],
+    [answerFromRead, "answerFromRead is declared read and called catalog.exportStock, which is not read-only"],
     [stopForeignTask, "stopForeignTask is declared read and called catalog.exportStock, which is not read-only"],
     [stopDowngradedTask, "stopDowngradedTask is declared read and called catalog.exportStock, which is not read-only"],
     [stopAmbiguousTask, "stopAmbiguousTask is declared destructive: false and called vague.exportStock, which may be destructive"],
