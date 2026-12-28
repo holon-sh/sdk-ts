@@ -9,9 +9,10 @@ const failedCall = (app: string, tool: string, message: string, data?: unknown):
   new ToolCallError(app, tool, { resultType: "complete", isError: true, content: [{ type: "text", text: message }], ...(data !== undefined && { structuredContent: data }) });
 
 /** What `elicit` answers to the questions, or undefined when it can't answer all of them. */
-export async function answersTo(questions: InputRequests, elicit: ElicitHandler): Promise<InputResponses | undefined> {
+export async function answersTo(questions: InputRequests, elicit: ElicitHandler, signal?: AbortSignal): Promise<InputResponses | undefined> {
   const answers: InputResponses = {};
   for (const [key, question] of Object.entries(questions)) {
+    signal?.throwIfAborted();
     const answer = question.method === "elicitation/create" ? await elicit(question.params) : undefined;
     if (!answer) return undefined;
     answers[key] = answer;
@@ -60,7 +61,7 @@ export function taskHandle(
           const { state, error } = read(asked);
           if (state.status === "input_required" && elicit) {
             const open = Object.fromEntries(Object.entries(state.inputRequests).filter(([key]) => !answered.has(key)));
-            const answers = await untilAborted(answersTo(open, elicit), stopSignal);
+            const answers = await untilAborted(answersTo(open, elicit, stopSignal), stopSignal);
             if (!answers || Object.values(answers).some(answer => "action" in answer && answer.action === "cancel")) throw error;
             for (const key of Object.keys(answers)) answered.add(key);
             if (Object.keys(answers).length) {
