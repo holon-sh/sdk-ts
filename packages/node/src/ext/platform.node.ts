@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import type * as undici from "undici";
 import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import type { Endpoint, IdentityOverride } from "../link.js";
+import type { FileInput } from "./files.shared.js";
 import { ToolError } from "../protocol.js";
 
 export { checkCall } from "../holder.js";
 
-export async function encodeFile(file: Blob): Promise<{ digest?: string; data?: string }> {
+export async function encodeFile(file: Blob): Promise<Pick<FileInput, "digest" | "data">> {
   const bytes = Buffer.from(await file.arrayBuffer());
-  return { digest: createHash("sha256").update(bytes).digest("base64url"), ...(bytes.length && { data: bytes.toString("base64") }) };
+  return { digest: { algorithm: "sha-256", value: createHash("sha256").update(bytes).digest("base64url") }, data: bytes.toString("base64") || undefined };
 }
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
