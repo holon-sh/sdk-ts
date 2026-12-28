@@ -138,22 +138,25 @@ interface TaskBase<F extends StartFunction, Out> extends Options<Out> {
   cancel?: (id: string) => Awaitable<void>;
 }
 
+interface WriteFn {
+  <F extends AppFunction, D extends boolean = true>(run: F, options: WriteOptions<FunctionOutput<F>, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
+  <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<FunctionOutput<F>, D>): F & Declared<F, Writes<D>>;
+}
+interface WriteTask {
+  <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D> & { confirm: ConfirmCallback<F> }): HolonTask<FunctionInput<F>, Out, Writes<D>>;
+  <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D>): CallableTask<F, Out, Writes<D>>;
+}
+
 /** Declares functions on an `App`. */
-export interface FnDeclarator {
+export interface FnDeclarator extends WriteFn {
   readonly read: <F extends AppFunction>(run: F, options?: Options<FunctionOutput<F>>) => F & Declared<F, "read">;
-  readonly write: {
-    <F extends AppFunction, D extends boolean = true>(run: F, options: WriteOptions<FunctionOutput<F>, D> & { confirm: ConfirmCallback<F> }): Declared<F, Writes<D>>;
-    <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<FunctionOutput<F>, D>): F & Declared<F, Writes<D>>;
-  };
+  readonly write: WriteFn;
 }
 
 /** Declares app-owned tasks on an `App`. */
-export interface TaskDeclarator {
+export interface TaskDeclarator extends WriteTask {
   readonly read: <F extends StartFunction, Out>(spec: TaskBase<F, Out>) => CallableTask<F, Out, "read">;
-  readonly write: {
-    <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D> & { confirm: ConfirmCallback<F> }): HolonTask<FunctionInput<F>, Out, Writes<D>>;
-    <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D>): CallableTask<F, Out, Writes<D>>;
-  };
+  readonly write: WriteTask;
 }
 
 /** Declares event sources on an `App`. */
@@ -577,9 +580,9 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
  * `holon-serve` and Holon to run, or pass it to `testApp`.
  */
 export class App implements McpHttpHandler {
-  /** Declares read and write functions (`app.fn.read`, `app.fn.write`). */
+  /** Declares read and write functions (`app.fn.read`, `app.fn.write`). `app.fn(...)` is short for `app.fn.write(...)`. */
   readonly fn: FnDeclarator;
-  /** Declares app-owned read and write tasks (`app.task.read`, `app.task.write`). */
+  /** Declares app-owned read and write tasks (`app.task.read`, `app.task.write`). `app.task(...)` is short for `app.task.write(...)`. */
   readonly task: TaskDeclarator;
   /** Declares event sources (`app.event`). Events are listed only in `events/list`, never `tools/list`. */
   readonly event: EventDeclarator;
@@ -721,8 +724,8 @@ export class App implements McpHttpHandler {
       return Object.freeze({ name, "~holon.event": {} as HolonEvent["~holon.event"] });
     };
 
-    this.fn = Object.freeze({ read: declareFn.bind(undefined, true), write: declareFn.bind(undefined, false) }) as FnDeclarator;
-    this.task = Object.freeze({ read: declareTask.bind(undefined, true), write: declareTask.bind(undefined, false) }) as TaskDeclarator;
+    this.fn = Object.freeze(Object.assign(declareFn.bind(undefined, false), { read: declareFn.bind(undefined, true), write: declareFn.bind(undefined, false) })) as FnDeclarator;
+    this.task = Object.freeze(Object.assign(declareTask.bind(undefined, false), { read: declareTask.bind(undefined, true), write: declareTask.bind(undefined, false) })) as TaskDeclarator;
     this.event = declareEvent as EventDeclarator;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
     const handlers: [McpHttpHandler, ...McpHttpHandler[]] = [served()];
