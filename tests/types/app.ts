@@ -19,8 +19,6 @@ const app = new App({ name: "com.example/orders", version: "0.1.0", description:
 declare const order: Order;
 
 // @ts-expect-error
-app.fn(remove);
-// @ts-expect-error
 app.fn.read(count, { confirm: () => "Sure?" });
 // @ts-expect-error
 app.fn.read(count, { idempotent: true });
@@ -86,7 +84,7 @@ export const asking = app.task.read({
   status: (): TaskState<void> => ({ status: "cancelled" }),
   cancel: async (id) => { void id.trim(); },
 });
-export const confirming = app.task.write({
+export const confirming = app.task({
   start: begin,
   status: getStatus,
   confirm: ({ id }) => `Export ${id}?`,
@@ -99,9 +97,9 @@ export const directState: Promise<TaskState<Order> | null> = exporting.status("1
 app.changed();
 const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.placedAt.slice(0, 10) ?? "none" });
 const removing = app.fn.write(remove, { confirm: ({ id }) => (context().principal ? ask(`Remove ${id} of ${context().principal!.subject}?`, { typed: id }) : null) });
-const purging = app.fn.write(purge, { title: "Purge", confirm: () => `Purge everything of ${context().principal?.subject}?` });
+const purging = app.fn(purge, { title: "Purge", confirm: () => `Purge everything of ${context().principal?.subject}?` });
 const renaming = app.fn.write(remove, { title: "Rename", confirm: ({ id }) => `Rename ${id}?`, content: ({ removed }: { removed: string }) => removed });
-export const clearing: { "~holon.fn": { effect: "destructive" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
+export const clearing: { "~holon.fn": { effect: "destructive" } } = app.fn(count, { destructive: order.totalCents > 0 });
 // @ts-expect-error
 export const destroying: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
 

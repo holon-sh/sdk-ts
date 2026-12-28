@@ -95,7 +95,7 @@ await apps.chat.resources["chat://messages"].read();
 
 ## Functions, files, and caller identity
 
-Import server declarations from `"holon-sh"`. Every function declares `.read` or `.write`, reads caller identity with `context()`, and uses platform `File` with `Accept` and `MaxSize`:
+Import server declarations from `"holon-sh"`. Every function declares `.read` or `.write` (`app.fn(...)` is short for `app.fn.write(...)`), reads caller identity with `context()`, and uses platform `File` with `Accept` and `MaxSize`:
 
 ```ts
 // reports/server.ts
@@ -119,7 +119,7 @@ export const attachReceipt = app.fn.write(
 );
 
 /** Cancel one of the caller's orders. */
-export const cancelOrder = app.fn.write(
+export const cancelOrder = app.fn(
   async ({ id }: { id: number }): Promise<void> => {
     await deleteOrder(id, context().owner);
   },

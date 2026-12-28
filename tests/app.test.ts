@@ -76,7 +76,7 @@ const create = shop.fn.write((
 });
 
 /** Cancel one of the caller's orders. */
-const remove = shop.fn.write(({ id }: { id: string }): { removed: string } => {
+const remove = shop.fn(({ id }: { id: string }): { removed: string } => {
   orders.delete(own(id).id);
   return { removed: id };
 }, {
@@ -92,7 +92,7 @@ const whoami = shop.fn.read(async (): Promise<string | undefined> => context().p
 
 const recorded: () => void = () => orders.size;
 /** Record a visit. */
-const visit = shop.fn.write(recorded, { destructive: false });
+const visit = shop.fn(recorded, { destructive: false });
 
 /** Fail without saying why. */
 const crash = shop.fn.read((): { ok: boolean } => {
