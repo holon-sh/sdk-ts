@@ -53,7 +53,9 @@ export const tasksExtension = (sources: ReadonlyMap<string, TaskSource>): Server
       if (dropped.length) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `inputResponses entries must be bare results; refused: ${dropped.join(", ")}`);
       if (!inputResponses) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "tasks/update requires inputResponses");
       const { source, state, id } = await find(taskId, raw);
-      if (state.status === "input_required") await source.update(id, inputResponses as InputResponses, raw);
+      if (state.status !== "input_required") return {};
+      const outstanding = Object.entries(inputResponses).filter(([key]) => Object.hasOwn(state.inputRequests, key));
+      if (outstanding.length) await source.update(id, Object.fromEntries(outstanding) as InputResponses, raw);
       return {};
     });
   },

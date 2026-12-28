@@ -234,18 +234,24 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const cancelTask = (link: EndpointLink, taskId: string, options?: CallOptions, toolName?: string) => {
+  const checkTask = (method: "update" | "cancel", taskId: string, toolName?: string) => {
     const match = HOLON_TASK_ID.exec(taskId);
     const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
     const targets = [encoded, toolName].filter(each => each !== undefined);
-    if (!targets.length) checkCall(`${name}.tasks/cancel`, "destructive");
+    if (!targets.length) checkCall(`${name}.tasks/${method}`, "destructive");
     for (const target of targets) checkCall(`${name}.${target}`, effectOf(contract?.annotations?.[target]));
+  };
+  const cancelTask = (link: EndpointLink, taskId: string, options?: CallOptions, toolName?: string) => {
+    checkTask("cancel", taskId, toolName);
     return withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
-    update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
+    update: (taskId, inputResponses, options) => {
+      checkTask("update", taskId);
+      return withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts));
+    },
     cancel: (taskId, options) => cancelTask(link, taskId, options),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);

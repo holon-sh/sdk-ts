@@ -98,7 +98,7 @@ const report = reports.task.write({
   destructive: false,
   start: async ({ store }: { store: string }): Promise<string> => {
     if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
-    jobs.set(store, store === "quick" ? { status: "completed", value: { rows: 1 } } : { status: "working", message: "Queued" });
+    jobs.set(store, store === "quick" ? { status: "completed", value: { rows: 1 } } : store === "asks" ? { status: "input_required", inputRequests: approval, message: "Which year?" } : { status: "working", message: "Queued" });
     return store;
   },
   status: async (id): Promise<TaskState<{ rows: number }> | null> => {
@@ -317,7 +317,11 @@ test("non-task tools/call holds with progress for as long as the caller keeps it
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
-  // 5) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, and that does not cancel the task.
+  // 5) A task that waits for a person and gives no value so far ends the hold, and takes no answers without an update function.
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "report", arguments: { store: "asks" } }), { isError: true, content: [{ type: "text", text: "Waiting for an answer that this client cannot give: Which year?\nIt goes on; do not start it again." }] });
+  await assert.rejects(client.tasks.update(`report:${Date.now()}:asks`, approve), { code: -32602, message: /report takes no answers\./ });
+
+  // 6) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, and that does not cancel the task.
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   syncBuiltinESMExports();
   t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });
@@ -451,6 +455,8 @@ test("a task that waits for a person says what it asks, takes the answers, and c
   runs.set("release", { runId: "release", status: "waiting" });
   assert.deepEqual(await run.status(), { status: "input_required", inputRequests: approval, message: "Waiting for approval" });
   assert.partialDeepStrictEqual(await client.tasks.get(run.id), { status: "input_required", statusMessage: "Waiting for approval", inputRequests: approval });
+  await client.tasks.update(run.id, { earlier: approve.approve! });
+  assert.equal(runs.get("release")!.status, "waiting");
   await assert.rejects(run.result(), (error: unknown) => error instanceof ToolCallError && error.result.resultType === "input_required" && isDeepStrictEqual(error.result.inputRequests, approval));
 
   await client.tasks.update(run.id, approve);

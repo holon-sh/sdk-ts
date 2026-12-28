@@ -412,7 +412,8 @@ export interface FnDeclarator extends WriteFn {
  *
  * A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of
  * a slow function does. For work that outlasts a call, let `status` return the job so far as the `value` of a task that
- * is not at its end: such a client then gets it at once, and asks again through a function that the app declares.
+ * is not at its end: such a client then gets it at once, and asks again through a function that the app declares. Without
+ * that value, its call of a task that waits for a person ends with an error that says so.
  *
  * A task that needs a person says so with the status `input_required` and its `inputRequests`, and gets the answers
  * through `update`.
@@ -532,7 +533,9 @@ type EventDeclaration = {
 
 const HOLD_POLL_MS = 250;
 const HOLD_POLL_MAX_MS = 1000;
-const STILL_RUNNING = "Still running. It goes on; do not start it again.";
+const GOES_ON = "It goes on; do not start it again.";
+const STILL_RUNNING = `Still running. ${GOES_ON}`;
+const WAITING = "Waiting for an answer that this client cannot give";
 const START = "start";
 
 function calledFrom() {
@@ -769,7 +772,7 @@ function tool(
         await (effect === "read" ? taskSpec.cancel(id) : taskSpec.changing(async () => taskSpec.cancel!(id))());
       }))),
       update: (id, inputResponses, raw) => asking("update", () => withContext(raw, () => runAs(`${name}'s update`, effect, async () => {
-        if (!taskSpec.update) return;
+        if (!taskSpec.update) throw new ToolError(`${name} takes no answers.`);
         await (effect === "read" ? taskSpec.update(id, inputResponses) : taskSpec.changing(async () => taskSpec.update!(id, inputResponses))());
       }))),
     });
@@ -790,6 +793,7 @@ function tool(
       if (!state) return released() ?? failure(STILL_RUNNING);
       if (state.status === "completed") return state.result;
       if (state.status === "cancelled") return failure(`${name} was cancelled.`);
+      if (state.status === "input_required") return failure(`${WAITING}${state.statusMessage ? `: ${state.statusMessage}` : "."}\n${GOES_ON}`);
       const after = released();
       if (after) return after;
       if (progressToken !== undefined) {
