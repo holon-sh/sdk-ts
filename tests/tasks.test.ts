@@ -212,12 +212,12 @@ test("app.task starts work followed by id, runs in-process on direct calls, and 
 
   const plain = await connectClient(t, endpoint);
   assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
-  assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema, _meta }) => [name, outputSchema?.required, _meta]), [
-    ["drop", undefined, { "sh.holon/fn": { output: "void" } }],
-    ["destroyAll", undefined, { "sh.holon/fn": { output: "void" } }],
-    ["report", ["rows"], { "sh.holon/fn": { output: "object", task: true } }],
-    ["clear", undefined, { "sh.holon/fn": { output: "void", task: true } }],
-    ["forget", ["result"], { "sh.holon/fn": { output: "value", task: true } }],
+  assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema }) => [name, outputSchema?.required]), [
+    ["drop", ["result"]],
+    ["destroyAll", ["result"]],
+    ["report", ["rows"]],
+    ["clear", ["result"]],
+    ["forget", ["result"]],
   ]);
 });
 

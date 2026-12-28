@@ -44,7 +44,7 @@ import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/e
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { activeSignal, context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
-import type { FileInput, FileRules } from "./ext/files.shared.js";
+import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js";
 import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { scopedSignal, sleep, untilAborted } from "./link.js";
@@ -53,7 +53,7 @@ import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint, type Task
 import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 
-export { context, getContext, ToolError };
+export { context, downloads, getContext, ToolError };
 export type { AddressClaims, Caller, Context, IdentityClaims, Principal, RequestContext, Task, TaskState };
 
 /**
@@ -673,6 +673,8 @@ function withFiles(value: unknown, schema: JsonSchemaType, take: (file: FileInpu
   return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, within(member, propOf(schema, key))]));
 }
 
+const NOTHING: JsonSchemaType = { type: "object", properties: { result: { type: "null" } }, required: ["result"] };
+
 const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value === "string" ? [{ type: "text", text: value }] : value);
 const failure = (message: string): ToolErrorResult => ({ isError: true, content: blocks(message) });
 const indented = (text: string): string =>
@@ -732,10 +734,11 @@ function tool(
   const { description, inputSchema, outputSchema, value, file } = signature;
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
   const { given, checkFiles } = fileSupport(name, signature);
-  const output = outputSchema && fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
+  const output = file ? undefined : fromJsonSchema<Record<string, unknown>>(outputSchema ?? NOTHING, explaining);
   const render = async (returned: unknown): Promise<CallToolResult> => {
-    if (!output) return file ? embedded(returned as File) : { content: [] };
-    const wired = await output["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema!) ?? null));
+    if (file) return embedded(returned as File);
+    if (!outputSchema) return { structuredContent: { result: null }, content: [] };
+    const wired = await output!["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema) ?? null));
     if (wired.issues) throw new Error(`${name} returned a value its signature does not describe: ${wired.issues[0]?.message}`);
     const sent = value ? wired.value.result : wired.value;
     const told = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
@@ -807,10 +810,7 @@ function tool(
     inputSchema: fromJsonSchema(inputSchema ?? { type: "object", properties: {}, additionalProperties: false }, explaining),
     ...(output ? { outputSchema: output } : {}),
     annotations: { readOnlyHint: effect === "read", ...(effect !== "read" && { destructiveHint: effect === "destructive" }), ...(idempotent !== undefined && { idempotentHint: idempotent }) },
-    _meta: {
-      ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", ...(taskSpec && { task: true }) },
-    },
+    ...(shown && page && { _meta: { ui: { ...page.meta.ui, ...(shown !== true && shown) } } }),
   };
   return (server: McpServer) => void server.registerTool(name, config, async (input: unknown, raw: ServerContext) => {
     try {
@@ -1002,7 +1002,7 @@ export class App implements McpHttpHandler {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         return invoke(run)(...args);
       };
-      return { name, invoke, direct, named: { name: { value: name }, "~holon.value": { value: signature.value } } };
+      return { name, invoke, direct, named: { name: { value: name }, "~holon.returns": { value: signature.file ? "file" : !signature.outputSchema ? "void" : signature.value ? "value" : "object" } } };
     };
 
     const declareFn = (read: boolean, given: Run, options: Declaration = {}): Run => {

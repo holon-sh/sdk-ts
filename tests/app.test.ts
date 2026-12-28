@@ -139,15 +139,16 @@ test("an app's functions are MCP tools that their types describe", async t => {
     receipt: { anyOf: [{ type: "null" }, { type: "string", format: "email" }] },
     meta: { type: "object", properties: {}, additionalProperties: { type: "array", items: {} } },
   });
-  for (const [name, description, hints, holon] of [
-    ["mine", "List the caller's open orders.", { readOnlyHint: true }, { output: "object" }],
-    ["whoami", "Say who is calling.", { readOnlyHint: true }, { output: "value" }],
-    ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { output: "void" }],
-    ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { output: "object" }],
-    ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { output: "object" }],
+  for (const [name, description, hints] of [
+    ["mine", "List the caller's open orders.", { readOnlyHint: true }],
+    ["whoami", "Say who is calling.", { readOnlyHint: true }],
+    ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }],
+    ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }],
+    ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }],
   ] as const) {
-    assert.deepEqual([tools[name]!.description, tools[name]!.annotations, tools[name]!._meta], [description, hints, { "sh.holon/fn": holon }], name);
+    assert.deepEqual([tools[name]!.description, tools[name]!.annotations, tools[name]!._meta], [description, hints, undefined], name);
   }
+  assert.deepEqual(tools.visit!.outputSchema, { type: "object", properties: { result: { type: "null" } }, required: ["result"] });
   assert.equal(tools.remove!.title, "Cancel order");
 
   const sent = { ...lamp, placedAt: "2026-01-15T10:00:00.000Z" };

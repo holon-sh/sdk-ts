@@ -18,7 +18,7 @@ import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
-import { fileFromResult } from "./ext/files.shared.js";
+import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
@@ -263,7 +263,11 @@ function tools(link: Link, contract: Contract | null) {
         case "text": return result.content.length ? textOf(result.content) : undefined;
         case "void": return undefined;
         case "value": return (result.structuredContent as { result: unknown }).result;
-        case "file": return fileFromResult(result, `${name}.${toolName}`);
+        case "file": {
+          const [file] = downloads(result);
+          if (!file) throw new Error(`Invalid file output from ${name}.${toolName}: missing embedded resource`);
+          return file;
+        }
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };

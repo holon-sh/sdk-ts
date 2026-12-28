@@ -26,9 +26,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { HolonFn, Sent } from "./index.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
-import { fileFromResult } from "./ext/files.shared.js";
+import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
-import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type ToolResult, type Untyped } from "./runtime.js";
+import { bindApps, ToolCallError, type AppClient, type Returns, type ToolCallOptions, type ToolResult, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
 
 /** Whose calls a test makes. */
@@ -99,7 +99,7 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
   const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
   const client = bindApps({ name: "holon-sh/testing", version: "0" }, { app: null }, { app: { endpoint: url } }).app;
 
-  const call = async ({ name, "~holon.value": value }: HolonFn & { "~holon.value"?: boolean }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
+  const call = async ({ name, "~holon.returns": returns }: HolonFn & { "~holon.returns"?: Returns | "object" }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
     const started = await client.tasks.start({ name, arguments: input }, {
       ...options,
@@ -122,7 +122,12 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
     }
     if (unexpected) throw new Error(unexpected);
-    return value ? (result.structuredContent as { result?: unknown }).result : result.structuredContent ?? fileFromResult(result);
+    switch (returns) {
+      case "void": return undefined;
+      case "value": return (result.structuredContent as { result?: unknown }).result;
+      case "file": return downloads(result)[0];
+      default: return result.structuredContent;
+    }
   };
   const close = async () => {
     http.closeAllConnections();

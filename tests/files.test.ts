@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { fromJsonSchema, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
-import { App, File as HolonFile, type Accept, type MaxItems, type MaxSize } from "holon-sh";
+import { App, downloads, File as HolonFile, type Accept, type MaxItems, type MaxSize } from "holon-sh";
 import { bindApps, createApps, type AppClient, type CompleteResult, type ToolCallOptions } from "holon-sh/runtime";
 import { press } from "./fixtures/press.ts";
 import { connectClient, environment, openApp, scripted, serve, start } from "./helpers.ts";
@@ -187,15 +187,15 @@ test("a function receives genuine platform Files at any depth, and confirm sees 
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /\bError: confirm cannot read a file/);
 });
 
-test("a returned file is embedded in the result and unwrapped as a genuine File by runtime clients", async t => {
+test("a returned file is embedded in the result, and its caller takes it out as a genuine File", async t => {
   const client = await openApp(t, album);
   const copied = await client.tools.call({ name: "copy", arguments: { file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
   assert.deepEqual(copied.content, [
     { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
     { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
   ]);
-  const typed = bindApps({ name: "shop", version: "1" }, { album: { tools: [{ name: "copy", inputSchema: { type: "object" } }], returns: { copy: "file" } } }, { album: { endpoint: client.url } }).album;
-  const returned = await typed.copy({ file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) }) as File;
+  const typed = bindApps({ name: "shop", version: "1" }, { album: { tools: [{ name: "copy", inputSchema: { type: "object" } }] } }, { album: { endpoint: client.url } }).album;
+  const [returned] = downloads(await typed.copy({ file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) }) as CallToolResult);
   assert.ok(returned instanceof File);
   assert.deepEqual([returned.name, returned.type, await returned.text()], ["q3 orders.csv", "text/csv", "a,b"]);
 
@@ -254,7 +254,7 @@ test("a caller that does not declare the files extension is offered each functio
   const client = await openApp(t, album);
   const tools = await client.tools.list();
   assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
-  assert.deepEqual(tools.map(({ _meta }) => (_meta?.["sh.holon/fn"] as { output: string }).output), ["object", "file", "void", "void", "file", "object"]);
+  assert.deepEqual(tools.filter(tool => !tool.outputSchema).map(({ name }) => name), ["copy", "print"]);
   const [, , rep, fnd, ...rest] = tools;
   assert.deepEqual(Object.keys(rep!.inputSchema.properties!), ["text", "at", "screenshot", "cover", "pages"]);
   const at = { $ref: "#/$defs/Spot" };
