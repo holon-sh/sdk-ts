@@ -482,8 +482,6 @@ const job = (): Job => ({ job_id: newTaskId("app_shop"), state: { status: "worki
 const findJob = stockroom.fn.read((_: { job_id: TaskId }): Job | null => null);
 /** Export stock asynchronously. */
 const exportStock = stockroom.task(stockroom.fn.write(job, { destructive: false }), { get: findJob });
-/** Read-only scan task. */
-const scanStock = stockroom.task(stockroom.fn.read(job), { get: findJob });
 
 const stocked = (["reserve", "clear", "exportStock", "scanStock"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
 const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
@@ -550,7 +548,7 @@ const trust = counter.fn.read(async (): Promise<void> => {
 
 test("a function calls only tools and task cancellations of its own effect or weaker", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  void [reserve, clear, exportStock, scanStock];
+  void [reserve, clear, exportStock];
   const endpoint = `${await start(t, { default: stockroom })}/mcp`;
   const root = temporary(t);
   cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });

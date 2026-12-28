@@ -79,7 +79,6 @@ function wipe(input?: { all: boolean }): void {}
 /** Wipe every row. */
 export const wiping = app.fn.write(wipe), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
 interface Export { export_id: TaskId; store: string; state: TaskState }
-type Drive = "c" | "d";
 interface Size { /** How wide. */ width: number & Integer & Maximum<9>; unit?: "cm" | "in" }
 /** Look at an export. */
 export const get_export = fn.read(({ export_id }: { export_id: TaskId }): Export | null => null);
@@ -87,10 +86,8 @@ export const get_export = fn.read(({ export_id }: { export_id: TaskId }): Export
 export const exporting = task(fn.write(async ({ store }: { store: NoInfer<string> }): Promise<Export> => { throw store; }, { destructive: false }), { get: get_export });
 /** Approve an export. */
 export const approving = exporting.update((_job, { ok }: { ok: boolean }): void => void ok);
-/** Pick a drive. */
-export const picking = exporting.update((_job, { drive }: { /** Where to. */ drive: Drive | null }): void => void drive);
 /** Say when. */
-export const timing = exporting.update((_job, { day }: { day: (string & Format<"date"> & MaxLength<10>) | null }): void => void day);
+export const timing = exporting.update((_job, { day }: { /** Which. */ day: (string & Format<"date"> & MaxLength<10>) | null }): void => void day);
 /** Measure it. */
 export const sizing = exporting.update((_job, { size }: { size: Size | null }): void => void size);
 /** Stop an export. */
@@ -160,8 +157,7 @@ export default app;
     get_export: { description: "Look at an export.", inputSchema: object({ export_id: taskId }), outputSchema: { ...sent({ result: { anyOf: [{ type: "null" }, { $ref: "#/$defs/Export" }] } }), $defs: { Export: job } }, value: true },
     exporting: { description: "Export rows.", inputSchema: object({ store: { type: "string" } }), outputSchema: job },
     approving: { description: "Approve an export.", inputSchema: object({ ...asked, ok: { type: "boolean" } }), ...value({ type: "string" }), answer: { name: "ok", whole: false, form: { type: "object", properties: {} } } },
-    picking: { description: "Pick a drive.", inputSchema: object({ ...asked, drive: { description: "Where to.", anyOf: [{ type: "string", enum: ["c", "d"] }, { type: "null" }] } }), ...value({ type: "string" }), answer: { name: "drive", whole: false, form: { type: "object", properties: { drive: { description: "Where to.", type: "string", enum: ["c", "d"] } }, required: ["drive"] } } },
-    timing: { description: "Say when.", inputSchema: object({ ...asked, day: { anyOf: [{ type: "null" }, { type: "string", format: "date", maxLength: 10 }] } }), ...value({ type: "string" }), answer: { name: "day", whole: false, form: sent({ day: { type: "string", format: "date", maxLength: 10 } }) } },
+    timing: { description: "Say when.", inputSchema: object({ ...asked, day: { description: "Which.", anyOf: [{ type: "null" }, { type: "string", format: "date", maxLength: 10 }] } }), ...value({ type: "string" }), answer: { name: "day", whole: false, form: sent({ day: { description: "Which.", type: "string", format: "date", maxLength: 10 } }) } },
     sizing: { description: "Measure it.", inputSchema: { ...object({ ...asked, size: { anyOf: [{ type: "null" }, { $ref: "#/$defs/Size" }] } }), $defs: { Size: object(size, ["width"]) } }, ...value({ type: "string" }), answer: { name: "size", whole: true, form: sent(size, ["width"]) } },
     stopping: { description: "Stop an export.", inputSchema: object({ export_id: taskId }), ...value({ type: "string" }) },
     collecting: { description: "Get an export's rows.", inputSchema: object({ export_id: taskId }), outputSchema: sent({ csv: { type: "string" } }) },
@@ -334,8 +330,6 @@ export const look = app.fn.read((_: { job_id: TaskId }): Job | null => null);
 export const badTask = app.task(app.fn.write((): Job => { change(); throw 0; }, { destructive: false }), { get: look });
 /** Bad update effects. */
 export const badUpdate = badTask.update((_job, { ok }: { ok: boolean }): void => { if (ok) change(); });
-/** Bad cancel effects. */
-export const badCancel = badTask.cancel((): void => { change(); });
 /** Bad result effects. */
 export const badResult = badTask.result((): string => { add(); return ""; });
 /** Bad event effects. */
@@ -400,6 +394,8 @@ const nesting = job.update((_job, { at }: { at: { code: string & Pattern<"^a">; 
 const either = job.update((_job, { it }: { it: string | number | null }): void => void it);
 /** Take an answer without its type. */
 const untyped = job.update((_job, { it }) => void it);
+/** Take an answer that nobody may have given. */
+const skipping = job.update((_job, { ok }: { ok?: boolean }): void => void ok);
 /** Return an untyped event poll. */
 const looseEvent = app.event({ now: () => null, poll: () => [{ id: 1 }] });
 ${reserved.map(name => `/** Have a name that a client gives another meaning. */\nconst ${name} = app.fn.read((): void => {});`).join("\n")}
@@ -414,10 +410,9 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
       `${join(root, "tools.ts")}:17: badTask is declared destructive: false and called change, which may be destructive`,
       `${join(root, "tools.ts")}:19: badUpdate is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:21: badCancel is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:23: badResult is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:26: badEvent's now is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:27: badEvent is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:21: badResult is declared read and called add, which is not read-only`,
+      `${join(root, "tools.ts")}:24: badEvent's now is declared read and called add, which is not read-only`,
+      `${join(root, "tools.ts")}:25: badEvent is declared read and called change, which may be destructive`,
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
@@ -432,9 +427,10 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       "34: nesting input.at.code: a form can't ask for it",
       "36: either input.it: an answer is a boolean, or a type or null, which it is when the person declines",
       "38: untyped: takes the job and one named answer, with its type written",
-      "40: looseEvent event: write an explicit return type on poll",
-      ...reserved.map((name, index) => `${42 + 2 * index}: ${name}: is not a name a function can have`),
-      ...refusals.flatMap(([, ...why], index) => why.map(line => `${42 + 2 * (reserved.length + index)}: r${index} ${line}`)),
+      "40: skipping: the job's id, question_id, question and ok need four names, and ok can't be optional",
+      "42: looseEvent event: write an explicit return type on poll",
+      ...reserved.map((name, index) => `${44 + 2 * index}: ${name}: is not a name a function can have`),
+      ...refusals.flatMap(([, ...why], index) => why.map(line => `${44 + 2 * (reserved.length + index)}: r${index} ${line}`)),
     ].map(line => `${join(root, "server.ts")}:${line}`)],
   ] as const) {
     assert.throws(() => derive(join(root, file)), ({ message }: Error) => {

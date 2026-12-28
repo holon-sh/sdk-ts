@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { JsonSchemaType } from "@modelcontextprotocol/server";
+import { specTypeSchemas, type JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./index.js";
@@ -108,12 +108,7 @@ function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchema
 }
 
 // https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#requested-schema
-const FORM_TYPES = ["string", "number", "integer", "boolean"];
-const FORM_KEYWORDS = ["type", "description", "enum", "minLength", "maxLength", "format", "minimum", "maximum"];
-const FORM_FORMATS = ["email", "uri", "date", "date-time"];
-const fitsForm = (field: JsonSchemaType | boolean) =>
-  typeof field === "object" && FORM_TYPES.includes(String(field.type)) && Object.keys(field).every(key => FORM_KEYWORDS.includes(key))
-  && (!field.enum || field.type === "string") && (!field.format || FORM_FORMATS.includes(field.format));
+const fitsForm = (field: JsonSchemaType | boolean) => isDeepStrictEqual(specTypeSchemas.PrimitiveSchemaDefinition["~standard"].validate(field), { value: field });
 
 const APART = 0, ALIKE = 1, MISTAKEN = 2;
 
@@ -463,6 +458,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const [answer, ...others] = kind === "update" && params[1] ? checker.getPropertiesOfType(params[1]) : [];
     if (kind === "update" && (!answer || others.length)) return void refuse(name, "takes the job and one named answer, with its type written");
     readInput(signature, name, kind === "fn" ? params[0] : brandOf(type, "input"));
+    if (answer && signature.inputSchema?.required?.length !== 4) return void refuse(name, `the job's id, question_id, question and ${answer.name} need four names, and ${answer.name} can't be optional`);
     if (answer && signature.inputSchema?.properties?.[answer.name]) signature.answer = answerOf(name, answer.name, signature.inputSchema);
     const get = outer === call ? type : checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(outer.arguments[1] ?? outer), "get");
     const made = get && brandOf(get, "output");

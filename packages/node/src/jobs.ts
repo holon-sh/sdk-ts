@@ -27,7 +27,7 @@ const marked = (random: string, owner: string) => random + createHash("sha256").
  *
  * @category Tasks
  */
-export const newTaskId = (owner: string = context().owner): TaskId => marked(randomBytes(12).toString("hex"), owner) as TaskId;
+export const newTaskId = (owner: string = context().owner): TaskId => marked(`${Date.now()}:${randomBytes(12).toString("hex")}`, owner) as TaskId;
 
 /** What a job asks a person. {@link inputRequired} makes one. */
 interface Asking {
@@ -67,10 +67,7 @@ export type TaskState =
  */
 export type Waits = Extract<TaskState, { status: "input_required" }>;
 
-/** The name of the `get` that runs. */
 export const finding: AsyncLocalStorage<string> = new AsyncLocalStorage();
-/** The question that a person said no to, for the function that then cancels the job. */
-export const declining: AsyncLocalStorage<Waits> = new AsyncLocalStorage();
 
 /**
  * Makes the state of a job that waits for a person. Call it when the work starts to wait, and store what it returns with
@@ -92,9 +89,7 @@ export function inputRequired(question: string, { update, url }: { update?: stri
 
 export const keyOf = ({ id, question, url }: Waits): string => createHash("sha256").update(JSON.stringify([id, question, url ?? null])).digest("hex").slice(0, 16);
 
-type Awaitable<T> = T | Promise<T>;
-type IsUnion<T, U = T> = [T] extends [never] ? false : T extends unknown ? ([U] extends [T] ? false : true) : never;
-export type IsOne<T> = [T] extends [never] ? false : IsUnion<T> extends true ? false : true;
+export type Awaitable<T> = T | Promise<T>;
 
 export interface Asked {
   /** The ID of the question, from the job's state. */
@@ -102,18 +97,6 @@ export interface Asked {
   /** The question, word for word. A person answers it, not you. */
   question: string;
 }
-
-type Answers<F extends (...args: never[]) => unknown, Id, A = Parameters<F>[1]> =
-  Parameters<F>["length"] extends 2
-    ? [A] extends [never] ? unknown
-    : [IsOne<A>, IsOne<keyof A>] extends [true, true]
-      ? keyof Id extends keyof Asked ? "the id of the job needs another name, which the question has"
-      : keyof A extends keyof (Id & Asked) ? "the function already takes something of that name"
-      : [A[keyof A]] extends [boolean] ? unknown
-      : null extends A[keyof A] ? unknown
-      : "an answer is a boolean, or a type or null, which it is when the person declines"
-    : "take one named answer"
-    : "take the job and the answer";
 
 /**
  * What {@link App.task} adds to the function that starts a task: ways to declare the functions that belong to it. Each gets
@@ -128,7 +111,7 @@ export interface TaskFn<Job, Id, E extends Effect = Effect> {
    * `boolean`, or a type or `null`, which it is when the person declines. Where the client can show a form, the person
    * fills in the answer, and the agent can't. A task may have several, for questions of several kinds.
    */
-  update<F extends (job: Readonly<Job> & { readonly state: Waits }, answer: never) => Awaitable<void>>(run: F & Answers<F, Id>): F & HolonFn<Id & Asked & Parameters<F>[1], string, E>;
+  update<F extends (job: Readonly<Job> & { readonly state: Waits }, answer: never) => Awaitable<void>>(run: F): F & HolonFn<Id & Asked & Parameters<F>[1], string, E>;
   /** Declares the function that stops the work of a job. It runs only for a job that has not ended. */
   cancel<F extends (job: Readonly<Job>) => Awaitable<void>>(run: F): F & HolonFn<Id, string, E>;
   /** Declares the function that returns what a completed job made, where that is not the job itself. */
@@ -143,24 +126,19 @@ export interface Offered {
   readonly jobs?: Jobs;
   /** What its callers get for what the function returned. */
   render(returned: unknown): Promise<CallToolResult>;
-  /** Calls it as a client does, but throws what stops it. */
-  call(input: unknown, raw: ServerContext): Promise<CallToolResult>;
+  /** Calls it as a client does, with a job that is already found, but throws what stops it. */
+  call(input: unknown, raw: ServerContext, job: Job): Promise<CallToolResult>;
   register(server: McpServer): void;
 }
 
 export type Job = { state: TaskState } & Record<string, unknown>;
 
-/** The caller has no such job. */
 export class NoJob extends ToolError {}
-/** The job is no longer where its caller believed it to be. */
-export class MovedOn extends ToolError {}
 
-/** Refuses the id of a task that was made for someone else. */
 export function checkTaskId(id: string): void {
-  if (id !== marked(id.slice(0, 24), context().owner)) throw new NoJob("You have none with this id.");
+  if (id !== marked(id.slice(0, -16), context().owner)) throw new NoJob("You have none with this id.");
 }
 
-/** A kind of job: the read that finds one by its id, and the functions that belong to its tasks. */
 export class Jobs {
   readonly updates: Map<string, Offered> = new Map();
   cancel?: Offered;
@@ -174,28 +152,20 @@ export class Jobs {
     [this.get, this.id, this.#read] = [get, id, read];
   }
 
-  /** The caller's job with an id, and how it is. */
-  async find(id: string): Promise<{ job: Job; state: TaskState }> {
+  async find(id: string): Promise<Job> {
     checkTaskId(id);
-    const job = await this.#read({ [this.id]: id });
-    return { job, state: this.stateOf(job) };
+    return this.checked(await this.#read({ [this.id]: id }));
   }
 
-  /** The job, if it still waits for `update` to take the answer to this question. */
-  async asked(update: string, { question_id, question, ...ref }: Asked): Promise<Job> {
-    const { job, state } = await this.find((ref as Record<string, string>)[this.id]!);
-    if (state.status !== "input_required" || state.url !== undefined) throw new MovedOn("It waits for no answer.");
-    if (this.updateFor(state).name !== update || state.id !== question_id || state.question !== question) throw new MovedOn(`It asks another question now. Look at it with ${this.get}.`);
+  checked(job: Job): Job {
+    const { question, url } = job.state as Waits;
+    if (url !== undefined && !(this.cancel && URL.canParse(url))) throw new Error(`${JSON.stringify(question)} has the url ${JSON.stringify(url)}, which needs to be a valid one, and a task with a cancel for a person who says no`);
     return job;
   }
 
-  /** How a job is, once it is clear who takes the answer if it waits for one. */
-  stateOf({ state }: Job): TaskState {
-    if (state.status !== "input_required") return state;
-    if (state.url === undefined) this.updateFor(state);
-    else if (!URL.canParse(state.url)) throw new Error(`${JSON.stringify(state.question)} has the url ${JSON.stringify(state.url)}, which is not valid`);
-    else if (!this.cancel) throw new Error(`${JSON.stringify(state.question)} has a url, and nothing runs when the person says no: the task needs a cancel`);
-    return state;
+  asked(update: string, { question_id, question }: Asked, { state }: Job): void {
+    if (state.status !== "input_required" || state.url !== undefined) throw new ToolError("It waits for no answer.");
+    if (this.updateFor(state).name !== update || state.id !== question_id || state.question !== question) throw new ToolError(`It asks another question now. Look at it with ${this.get}.`);
   }
 
   updateFor({ question, update }: Waits): Offered {
@@ -210,7 +180,6 @@ export class Jobs {
     return url === undefined ? ask.elicit({ message, requestedSchema: this.updateFor(state).signature.answer!.form }) : ask.elicitUrl({ message, url });
   }
 
-  /** What a client reads that can't show its person what a job asks. */
   waits(state: TaskState): string | undefined {
     if (state.status !== "input_required") return undefined;
     if (state.url !== undefined) return `It waits for a person: ${state.question} They do that at ${state.url}`;
@@ -218,7 +187,7 @@ export class Jobs {
   }
 
   told(job: Job, result: CallToolResult): CallToolResult {
-    const waits = this.waits(this.stateOf(job));
+    const waits = this.waits(this.checked(job).state);
     return waits ? { ...result, content: [...result.content, { type: "text", text: waits }] } : result;
   }
 

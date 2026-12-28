@@ -9,8 +9,6 @@ export interface Answering {
   signal?: AbortSignal;
   /** Aborted when the caller hangs up before its answer. */
   abandoned?: AbortSignal;
-  /** Aborted when the server starts shutting down (SIGTERM). */
-  stopping?: AbortSignal;
 }
 
 const SERVING_KEY = Symbol.for("holon.servingOnPlatform");

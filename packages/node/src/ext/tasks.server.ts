@@ -5,44 +5,38 @@ import { declaresTasksExtension, TASKS_EXTENSION_ID, type TaskToolResult } from 
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 import { withContext } from "../context.js";
 import { crashed, failure } from "../failures.js";
-import { answered, declining, keyOf, MovedOn, NoJob, shows, type Jobs, type Offered } from "../jobs.js";
+import { answered, keyOf, NoJob, shows, type Job, type Jobs, type Offered } from "../jobs.js";
 import { ToolCallError, ToolError } from "../protocol.js";
 
 const params = fromJsonSchema<{ taskId: string }>({ type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }, new CfWorkerJsonSchemaValidator());
 
-const fields = (taskId: string, began: number) => ({ taskId, createdAt: new Date(began).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
+const taskOf = (name: string, id: string) => ({ taskId: `${name}:${id}`, createdAt: new Date(parseInt(id)).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
 
-/** The answer to a call that started a task. Its id carries the tool name (for access rules) and creation timestamp. */
-export function created(name: string, id: string): TaskToolResult {
-  const began = Date.now();
-  return { resultType: "task", content: [], status: "working", ...fields(`${name}:${began}:${id}`, began) };
-}
+export const created = (name: string, id: string): TaskToolResult => ({ resultType: "task", content: [], status: "working", ...taskOf(name, id) });
 
-type Found = Awaited<ReturnType<Jobs["find"]>> & { jobs: Jobs; start: Offered; id: string; raw: ServerContext };
+type Asked = { jobs: Jobs; start: Offered; job: Job; ref: Record<string, string>; raw: ServerContext };
 
 export const tasksExtension = (tools: ReadonlyMap<string, Offered>): ServerExtension => ({
   id: TASKS_EXTENSION_ID,
   setup(ctx) {
-    const handle = (method: string, run: (found: Found) => Promise<Result>) => ctx.setRequestHandler(method, { params }, async ({ taskId }, raw) => {
+    const handle = (method: string, run: (asked: Asked) => Promise<Result>) => ctx.setRequestHandler(method, { params }, async ({ taskId }, raw) => {
       if (!declaresTasksExtension(raw)) throw new MissingRequiredClientCapabilityError({ requiredCapabilities: { extensions: { [TASKS_EXTENSION_ID]: {} } } });
-      const [, name = "", beganRaw, id = ""] = /^([^:]+):(\d{1,15}):(.+)$/s.exec(taskId) ?? [];
-      const began = Number(beganRaw);
-      const start = began > 0 && began <= Date.now() + 60_000 ? tools.get(name) : undefined;
+      const [, name = "", id = ""] = /^([^:]+):(.+)$/s.exec(taskId) ?? [];
+      const start = tools.get(name);
       const unknown = () => new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
       if (!start?.jobs) throw unknown();
       const { jobs } = start;
       try {
-        const told = await withContext(raw, async () => run({ ...await jobs.find(id), jobs, start, id, raw }));
-        return method === "tasks/get" ? { ...fields(taskId, began), ...told } : {};
+        const told = await withContext(raw, async () => run({ jobs, start, job: await jobs.find(id), ref: { [jobs.id]: id }, raw }));
+        return method === "tasks/get" ? { ...taskOf(name, id), ...told } : {};
       } catch (error) {
-        if (error instanceof MovedOn) return {};
         if (error instanceof NoJob) throw unknown();
         if (error instanceof ToolError || error instanceof ToolCallError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
         throw crashed(`${name}'s task`, error);
       }
     });
 
-    handle("tasks/get", async ({ jobs, job, state, start, id, raw }) => {
+    handle("tasks/get", async ({ jobs, start, job, job: { state }, ref, raw }) => {
       switch (state.status) {
         case "working": return { status: "working", ...(state.message && { statusMessage: state.message }) };
         case "input_required":
@@ -50,7 +44,7 @@ export const tasksExtension = (tools: ReadonlyMap<string, Offered>): ServerExten
           return { status: "input_required", inputRequests: { [keyOf(state)]: jobs.asks(state) }, statusMessage: state.question };
         case "completed": return {
           status: "completed",
-          result: await (jobs.result?.call({ [jobs.id]: id }, raw) ?? start.render(job)).catch((error: unknown) => {
+          result: await (jobs.result?.call(ref, raw, job) ?? start.render(job)).catch((error: unknown) => {
             if (error instanceof ToolError) return failure(error.message, error.data);
             if (error instanceof ToolCallError) return failure(error.message);
             throw error;
@@ -62,12 +56,12 @@ export const tasksExtension = (tools: ReadonlyMap<string, Offered>): ServerExten
       }
     });
 
-    handle("tasks/cancel", async ({ jobs, id, raw }) => {
-      await jobs.cancel?.call({ [jobs.id]: id }, raw);
+    handle("tasks/cancel", async ({ jobs, job, job: { state }, ref, raw }) => {
+      if (state.status === "working" || state.status === "input_required") await jobs.cancel?.call(ref, raw, job);
       return {};
     });
 
-    handle("tasks/update", async ({ jobs, state, id, raw }) => {
+    handle("tasks/update", async ({ jobs, job, job: { state }, ref, raw }) => {
       const { inputResponses, droppedInputResponseKeys: dropped = [] } = raw.mcpReq;
       if (dropped.length) throw new ToolError(`inputResponses entries must be bare results; refused: ${dropped.join(", ")}`);
       if (!inputResponses) throw new ToolError("tasks/update requires inputResponses");
@@ -75,22 +69,21 @@ export const tasksExtension = (tools: ReadonlyMap<string, Offered>): ServerExten
       const given = inputResponse(inputResponses, keyOf(state));
       if (given.kind !== "elicit") return {};
       if (state.url !== undefined) {
-        if (given.action === "decline") await declining.run(state, async () => jobs.cancel?.call({ [jobs.id]: id }, raw));
+        if (given.action === "decline") await jobs.cancel?.call(ref, raw, job);
         return {};
       }
       const update = jobs.updateFor(state);
       const answer = answered(update.signature.answer!, given);
-      if (answer) await update.call({ [jobs.id]: id, question_id: state.id, question: state.question, ...answer }, raw);
+      if (answer) await update.call({ ...ref, question_id: state.id, question: state.question, ...answer }, raw, job);
       return {};
     });
 
     ctx.use("tools/list", async (request, raw, next) => {
       const listed = await next(request, raw) as ListToolsResult;
-      const outputs = new Map(listed.tools.map(({ name, outputSchema }) => [name, outputSchema]));
       const asks = shows("form", raw, ctx.mcp), starts = declaresTasksExtension(raw);
       const fitted = (tool: Tool): Tool => {
         const { jobs, signature } = tools.get(tool.name) ?? {};
-        if (starts && jobs?.result) return { ...tool, outputSchema: outputs.get(jobs.result.name) };
+        if (starts && jobs?.result) return { ...tool, outputSchema: listed.tools.find(({ name }) => name === jobs.result!.name)?.outputSchema };
         const answer = signature?.answer?.name;
         if (!asks || !answer) return tool;
         const { [answer]: _, ...properties } = tool.inputSchema.properties ?? {};

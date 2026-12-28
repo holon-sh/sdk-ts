@@ -97,25 +97,6 @@ app.task(app.fn(begin), { get: app.fn.read(async ({ run_id }: { run_id: TaskId }
 app.task(app.fn(count), { get: get_run });
 // @ts-expect-error
 app.task(app.fn(async (_: { workflow: string }): Promise<Run & { queue: string }> => ({ ...await begin(_), queue: "q" })), { get: get_run });
-interface Survey { question: TaskId; state: TaskState }
-declare const survey: Survey;
-const surveying = app.task(app.fn((): Survey => survey), { get: app.fn.read((_: { question: TaskId }): Survey => survey) });
-// @ts-expect-error
-surveying.update((_, answer: { yes: boolean }) => void answer);
-// @ts-expect-error
-running.update(run => save(run));
-// @ts-expect-error
-running.update((run, _: { size: number }) => save(run));
-// @ts-expect-error
-running.update((run, _: { yes?: boolean }) => save(run));
-// @ts-expect-error
-running.update((run, _: { a: boolean; b: boolean }) => save(run));
-// @ts-expect-error
-running.update((run, _: { a: boolean } | { b: boolean }) => save(run));
-// @ts-expect-error
-running.update((run, _: { question: string | null }) => save(run));
-// @ts-expect-error
-running.update((run, _: { run_id: TaskId | null }) => save(run));
 // @ts-expect-error
 running.update((run, { yes }: { yes: boolean }) => ({ ...run, workflow: String(yes) }));
 running.update((run, _: { yes: boolean }) => {
@@ -147,7 +128,5 @@ export const nothing: void = await client.call(purging, {}, { confirm: "Purge ev
 const run_id: string = await client.call(running, { workflow: "deploy" }).then(({ run_id }) => run_id);
 export const found: { run_id: string; workflow: string } | null = await client.call(get_run, { run_id });
 await client.call(shipping, { run_id, question_id: "1", question: "Ship it?", yes: true });
-// @ts-expect-error
-await client.call(shipping, { run_id, yes: true });
 export const { placedAt }: { placedAt: string } = await client.call(reporting, { run_id });
 export const json: Json = [1, "x", null, { a: true }] as Sent<Json>;

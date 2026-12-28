@@ -47,8 +47,8 @@ import { embedded, filesExtension, received, refusal, unread } from "./ext/files
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { created, tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
-import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
-import { answered, checkTaskId, declining, finding, inputRequired, Jobs, MovedOn, newTaskId, NoJob, shows, type Asked, type IsOne, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
+import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { answered, checkTaskId, finding, inputRequired, Jobs, newTaskId, NoJob, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, readServerDefaults, TASK_ID, type DerivedBundle } from "./signatures.js";
@@ -104,8 +104,6 @@ export interface EgressDestination { host: string; ports: number[] }
  * @category Bindings
  */
 export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
-
-type Awaitable<T> = T | Promise<T>;
 
 /**
  * Constrains a `number` to whole numbers (`"type": "integer"`).
@@ -304,12 +302,6 @@ interface WriteFn {
    */
   <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<FunctionOutput<F>, D>): F & Declared<F, Writes<D>>;
 }
-type InputOf<F> = F extends HolonFn<infer In> ? In : never;
-type JobOf<G> = G extends HolonFn<unknown, infer Out> ? NonNullable<Out> : never;
-type Finds<G, Id = InputOf<G>> =
-  [Id, IsOne<keyof Id>] extends [Record<keyof Id, TaskId>, true]
-    ? [JobOf<G>] extends [Id & { state: TaskState }] ? unknown : "a job has its id, under the name that get takes it by, and state: TaskState"
-    : "get takes only a TaskId";
 
 /**
  * Declares the functions of an {@link App}, as `app.fn`. Each is a tool that agents, pages and other apps call.
@@ -396,7 +388,7 @@ export interface TaskDeclarator {
    * `cancel` and `result`.
    * @returns The function, with the ways to declare those that belong to the task.
    */
-  <F extends HolonFn<unknown, NoInfer<JobOf<G>>>, G extends HolonFn<unknown, unknown, "read">>(start: F, options: { get: G & Finds<G> & ([JobOf<G>] extends [JobOf<F>] ? unknown : "get returns what the function returns, or null") }): F & TaskFn<JobOf<G>, InputOf<G>, F["~holon.fn"]["effect"]>;
+  <F, Id extends Record<string, TaskId>, Job extends Id & { state: TaskState }, E extends Effect>(start: F & HolonFn<unknown, Job, E>, options: { get: HolonFn<Id, NoInfer<Job> | null, "read"> }): F & TaskFn<Job, Id, E>;
 }
 
 /**
@@ -698,9 +690,9 @@ function tool({ name, effect, run, options, signature, jobs, told, asked }: Made
     if (!isCallToolResult({ content: said })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
     return { structuredContent: wired.value, content: said };
   };
-  const answers = async (input: unknown, raw: ServerContext): Promise<CallToolResult> => {
+  const answers = async (input: unknown, raw: ServerContext, ...found: Job[]): Promise<CallToolResult> => {
     raw.mcpReq.signal.throwIfAborted();
-    const args = given(input, received);
+    const args = [...given(input, received), ...found];
     const returned = await withContext(raw, () => runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed))));
     const result = await render(returned);
     return told ? told(returned as Job, result, raw) : result;
@@ -753,7 +745,7 @@ function tool({ name, effect, run, options, signature, jobs, told, asked }: Made
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
   }));
-  return { name, signature, jobs, render, call: (input, raw) => withContext(raw, async () => answers(await checked(input), raw)), register };
+  return { name, signature, jobs, render, call: (input, raw, job) => withContext(raw, async () => answers(await checked(input), raw, job)), register };
 }
 
 function registerEvent(name: string, spec: EventDeclaration, signature: Signature, events: EventsExtension): void {
@@ -960,39 +952,37 @@ export class App implements McpHttpHandler {
           return created(name, id);
         },
       });
-      const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (found: Awaited<ReturnType<Jobs["find"]>>) => Promise<unknown>) => {
-        if (jobs[part]) throw new TypeError(`${name}: the task has a ${part}, ${jobs[part].name}`);
-        const { direct, offered } = declare(effect, run, {}, () => ({ run: async input => call(await jobs.find((input as Record<string, string>)[jobs.id]!)) }));
+      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find((input as Record<string, string>)[jobs.id]!);
+      const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (job: Job) => Promise<unknown>) => {
+        if (jobs[part]) throw new TypeError(`the task has a ${part}, ${jobs[part].name}`);
+        const { direct, offered } = declare(effect, run, {}, () => ({ run: async (input, job) => call(await find(input, job)) }));
         jobs[part] = offered;
         return direct;
       };
       return Object.assign(start, {
         update: (run: Run) => {
           const { name, direct, offered } = declare(effect, run, {}, name => ({
-            asked: input => jobs.asked(name, input),
-            run: async input => {
+            asked: async input => jobs.asked(name, input, await find(input)),
+            run: async (input, given) => {
               const { [jobs.id]: _, question_id, question, ...answer } = input as Asked & Record<string, unknown>;
-              await run(await jobs.asked(name, input as Asked), answer);
+              const job = await find(input, given);
+              jobs.asked(name, { question_id, question }, job);
+              await run(job, answer);
               return jobs.taken;
             },
           }));
           jobs.updates.set(name, offered);
           return direct;
         },
-        cancel: (run: Run) => only("cancel", effect, run, async ({ job, state }) => {
-          if (state.status !== "working" && state.status !== "input_required") throw new MovedOn("It has already ended.");
-          const declined = declining.getStore();
-          if (declined && !isDeepStrictEqual(state, declined)) throw new MovedOn("It waits for no answer.");
+        cancel: (run: Run) => only("cancel", effect, run, async job => {
+          if (job.state.status !== "working" && job.state.status !== "input_required") throw new ToolError("It has already ended.");
           await run(job);
           return jobs.taken;
         }),
-        result: (run: Run) => only("result", "read", run, async ({ job, state }) => {
+        result: (run: Run) => only("result", "read", run, async job => {
+          const { state } = job;
           if (state.status === "completed") return run(job);
-          throw new ToolError(
-            state.status === "working" ? `It is still running${state.message ? `: ${state.message}` : "."}`
-            : state.status === "failed" ? state.message
-            : jobs.waits(state) ?? "It was cancelled.",
-          );
+          throw new ToolError(jobs.waits(state) ?? `It is ${state.status}${"message" in state ? `: ${state.message}` : "."}`);
         }),
       });
     };
