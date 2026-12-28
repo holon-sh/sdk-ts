@@ -22,7 +22,7 @@ import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Task, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { ToolCallError } from "./protocol.js";
@@ -294,12 +294,7 @@ function tools(link: Link, contract: Contract | null) {
           const started = await start(input, options);
           if (started.resultType === "task") return task(started.taskId);
           const value = returned(started);
-          return Object.freeze<Task<unknown>>({
-            get id(): never { throw new Error(`${name}.${toolName} answered at once, so there is no task to come back to`); },
-            status: async () => ({ status: "completed", value }),
-            result: async () => value,
-            cancel: async () => {},
-          });
+          return { id: "", status: async () => ({ status: "completed" as const, value }), result: async () => value, cancel: async () => {} };
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {
