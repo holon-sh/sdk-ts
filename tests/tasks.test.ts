@@ -6,8 +6,7 @@ import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToo
 import { z } from "zod";
 import { App, context, ToolError, type TaskState } from "holon-sh";
 import { bindApps, createApps, ToolCallError, type AppClient, type Untyped } from "holon-sh/runtime";
-import { testApp } from "holon-sh/testing";
-import { connectClient, environment, serve, start } from "./helpers.ts";
+import { connectClient, environment, openApp, serve, start } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -155,7 +154,6 @@ const endless = slowApp.task.write({
 });
 /** Directly awaits endless task in-process. */
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
-void waitDirect;
 
 const contract = {
   tools: [
@@ -333,8 +331,7 @@ test("direct in-process task waits stop polling when the active request disconne
   hangStatus = false;
   slowTicks = 0;
   slowCancelled = 0;
-  const client = await testApp(slowApp);
-  t.after(() => client.close());
+  const client = await openApp(t, slowApp);
   const controller = new AbortController();
   const call = client.call(waitDirect, {}, { signal: controller.signal });
   while (slowTicks < 1) await pause(10);
@@ -385,8 +382,8 @@ test("an app starts another app's task at that app, as the caller it acts for, a
 });
 
 test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }, async t => {
-  const client = await testApp(reports, { principal: { subject: "ada" } });
-  t.after(async () => { jobs.clear(); await client.close(); });
+  const client = await openApp(t, reports, { principal: { subject: "ada" } });
+  t.after(() => jobs.clear());
   assert.deepEqual(await client.call(report, { store: "quick" }), { rows: 1 });
   assert.equal(await client.call(clear, {}, { confirm: "Clear every report?" }), undefined);
   await assert.rejects(client.call(report, { store: "broken" }), { code: -32603, message: /report's status failed/ });
