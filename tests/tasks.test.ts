@@ -270,23 +270,23 @@ test("non-task tools/call returns the value of a working task at once, and other
   // 2) Finishes during hold + emits MCP notifications/progress when progressToken is provided
   const progress: Array<{ progress: number; message?: string }> = [];
   const holding = plain.callTool({ name: "report", arguments: { store: "slow" } }, { onprogress: p => void progress.push({ progress: p.progress, message: p.message }) });
-  await pause(100);
+  while (!progress.length) await pause(10);
   jobs.set("slow", { status: "completed", value: { rows: 5 } });
   assert.partialDeepStrictEqual(await holding, { structuredContent: { rows: 5 }, content: [{ type: "text", text: "5 rows" }] });
-  assert.ok(progress.length >= 1 && progress[0]!.message === "Queued", JSON.stringify(progress));
+  assert.equal(progress[0]!.message, "Queued");
   // 3) Fails during hold -> isError: true with failure message
   const failing = plain.callTool({ name: "report", arguments: { store: "willFail" } });
-  await pause(100);
+  while (!jobs.has("willFail")) await pause(10);
   jobs.set("willFail", { status: "failed", message: "Out of disk." });
   assert.partialDeepStrictEqual(await failing, { isError: true, content: [{ type: "text", text: "Out of disk." }] });
   // 4) Cancelled during hold -> isError: true
   const cancelling = plain.callTool({ name: "report", arguments: { store: "willCancel" } });
-  await pause(100);
+  while (!jobs.has("willCancel")) await pause(10);
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
   const soFar = plain.callTool({ name: "report", arguments: { store: "soFar" } });
-  await pause(100);
+  while (!jobs.has("soFar")) await pause(10);
   jobs.set("soFar", { status: "working", value: { rows: 2 } });
   assert.partialDeepStrictEqual(await soFar, { structuredContent: { rows: 2 }, content: [{ type: "text", text: "2 rows" }] });
   assert.deepEqual(await client.report.task(`report:${Date.now()}:soFar`).status(), { status: "working" });
