@@ -118,7 +118,8 @@ function parseJson(text: string): unknown {
 
 /**
  * What a call throws when the function refused it, with the function's own message, or asked something that nobody
- * answered. A task's `result()` throws it too when the task failed or was cancelled.
+ * answered. A task's `result()` throws it too when the task failed or was cancelled. A function that lets it pass refuses
+ * its own caller with the same message.
  *
  * ```ts
  * try {
@@ -154,7 +155,8 @@ export class ToolCallError extends Error {
 
 /**
  * The error to throw for what a caller should read, such as `new ToolError("tea is not on sale.")`. The message of any
- * other error stays in the app's logs. `data` is sent with the message, as JSON, and `cause` is not sent.
+ * other error stays in the app's logs, except a `ToolCallError` of an app that the function called. `data` is sent with
+ * the message, as JSON, and `cause` is not sent.
  *
  * @category Declarations
  */

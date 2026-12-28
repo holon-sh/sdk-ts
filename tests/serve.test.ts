@@ -212,6 +212,7 @@ test("standalone serve rejects forged identity headers, while multi-app testApp 
 
   const peer = await openApp(t, localPeer, { caller: { app: "shop", session: "production" } });
   const shop = await openApp(t, shopProxy, { principal: { subject: "ada" } });
+  await assert.rejects(shop.call(callPeer, { mode: "inherit" }), { name: "ToolCallError", text: "Sign in first." });
   environment(t, { PEER_MCP_URL: peer.url });
   assert.deepEqual(await shop.call(callPeer, { mode: "inherit" }), { owner: "user:https://issuer.test:ada", caller: "app_shop", actor: null });
   assert.deepEqual(await shop.call(callPeer, { mode: "actAs" }), { owner: "user:https://issuer.test:bob", caller: "app_shop", actor: "scheduler" });
