@@ -96,6 +96,13 @@ app.task(app.fn(begin), { get: app.fn.read(async ({ run_id }: { run_id: TaskId }
 // @ts-expect-error
 app.task(app.fn(count), { get: get_run });
 // @ts-expect-error
+app.task(app.fn(async (_: { workflow: string }): Promise<Run & { queue: string }> => ({ ...await begin(_), queue: "q" })), { get: get_run });
+interface Survey { question: TaskId; state: TaskState }
+declare const survey: Survey;
+const surveying = app.task(app.fn((): Survey => survey), { get: app.fn.read((_: { question: TaskId }): Survey => survey) });
+// @ts-expect-error
+surveying.update((_, answer: { yes: boolean }) => void answer);
+// @ts-expect-error
 running.update(run => save(run));
 // @ts-expect-error
 running.update((run, _: { size: number }) => save(run));

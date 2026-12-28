@@ -46,7 +46,7 @@ import { context, getContext, withContext, type AddressClaims, type Caller, type
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { created, tasksExtension } from "./ext/tasks.server.js";
-import { crashed, failure, indented } from "./failures.js";
+import { crashed, failure, indented, wire } from "./failures.js";
 import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { answered, checkTaskId, declining, finding, inputRequired, Jobs, MovedOn, newTaskId, NoJob, shows, type Asked, type IsOne, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
@@ -396,7 +396,7 @@ export interface TaskDeclarator {
    * `cancel` and `result`.
    * @returns The function, with the ways to declare those that belong to the task.
    */
-  <F extends HolonFn<unknown, NoInfer<JobOf<G>>>, G extends HolonFn<unknown, unknown, "read">>(start: F, options: { get: G & Finds<G> }): F & TaskFn<JobOf<G>, InputOf<G>, F["~holon.fn"]["effect"]>;
+  <F extends HolonFn<unknown, NoInfer<JobOf<G>>>, G extends HolonFn<unknown, unknown, "read">>(start: F, options: { get: G & Finds<G> & ([JobOf<G>] extends [JobOf<F>] ? unknown : "get returns what the function returns, or null") }): F & TaskFn<JobOf<G>, InputOf<G>, F["~holon.fn"]["effect"]>;
 }
 
 /**
@@ -560,13 +560,6 @@ function confirmations() {
   };
 }
 
-const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value, function (this: Record<string, unknown>, key, member) {
-  if (typeof member === "number" && !Number.isFinite(member)) throw new Error(`${key} is ${member}, which is not JSON`);
-  if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
-  if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
-  return member;
-}));
-
 const validator = new CfWorkerJsonSchemaValidator();
 const branches = new WeakMap<object, JsonSchemaValidator<unknown>>();
 const deref = (schema: JsonSchemaType, defs: JsonSchemaType["$defs"]) => defs?.[schema.$ref!.slice("#/$defs/".length)];
@@ -643,7 +636,7 @@ const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value
 
 function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
   try {
-    if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
+    if (error instanceof ToolError) return failure(error.message, error.data);
     if (error instanceof ToolCallError) return failure(error.message);
   } catch (unsent) {
     error = unsent;

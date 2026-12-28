@@ -109,7 +109,7 @@ const stop_export = export_orders.cancel(job => save({ ...job, state: { status: 
 
 /** Get the address of an export that is ready. */
 const find_export = export_orders.result(({ store, drive }): { url: string } => {
-  if (drive === "gone") throw new ToolError("The drive is gone.");
+  if (drive === "gone") throw new ToolError("The drive is gone.", { data: { code: "gone" } });
   return { url: drive ?? store };
 });
 
@@ -166,6 +166,7 @@ const only = () => [...exported.values()].at(-1)!;
 const accept = (drive: string): ElicitHandler => () => ({ action: "accept", content: { drive } });
 
 test("a task starts, tells how it is, and stops with the effect of its own function", { timeout: 20_000 }, async t => {
+  const changed = t.mock.method(reports, "changed", () => {});
   const { client, person } = await serving(t);
   const run = await client.export_orders.start({ store: "São:1" });
   assert.match(run.id, new RegExp(`^export_orders:\\d{13}:${only().export_id}$`));
@@ -184,7 +185,7 @@ test("a task starts, tells how it is, and stops with the effect of its own funct
   assert.deepEqual(await client.export_orders({ store: "quick" }), { url: "quick" });
   assert.partialDeepStrictEqual(await client.tools.call({ name: "export_orders", arguments: { store: "ny" } }), { structuredContent: { store: "ny" } });
 
-  const changed = t.mock.method(reports, "changed");
+  changed.mock.resetCalls();
   for (const [task, called] of [[await client.export_orders.start({ store: "la" }), "export_orders"], [await client.audit.start(), "audit"]] as const) {
     await task.cancel();
     assert.deepEqual(await task.status(), { status: "cancelled" });
@@ -212,6 +213,7 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   await assert.rejects(run.result(), { name: "ToolCallError", text: "The store closed." });
   become({ status: "completed" }, { drive: "gone" });
   assert.deepEqual(await run.status(), { status: "failed", message: "The drive is gone." });
+  await assert.rejects(run.result(), { name: "ToolCallError", text: "The drive is gone.", data: { code: "gone" } });
   become({ status: "done" } as unknown as TaskState);
   await assert.rejects(run.status(), { code: -32603, message: /logs have the cause/ });
   become({ status: "working" });
@@ -333,6 +335,7 @@ test("the clients of a person who can be asked put a task's question to them", {
   const answer: ElicitHandler = question => (asked.push(question.message), { action: "accept", content: { drive: "C" } });
   become(inputRequired("Which drive?"));
   await assert.rejects(run.result({ elicit: () => ({ action: "cancel" }) }), { name: "ToolCallError", message: /Which drive\?/ });
+  await assert.rejects(run.result({ signal: AbortSignal.timeout(50), elicit: () => new Promise(() => {}) }), { name: "TimeoutError" });
   assert.deepEqual(await run.result({ elicit: answer }), { url: "C" });
   assert.deepEqual(asked, ["Which drive?"]);
 

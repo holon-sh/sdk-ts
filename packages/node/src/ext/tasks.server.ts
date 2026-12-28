@@ -51,7 +51,8 @@ export const tasksExtension = (tools: ReadonlyMap<string, Offered>): ServerExten
         case "completed": return {
           status: "completed",
           result: await (jobs.result?.call({ [jobs.id]: id }, raw) ?? start.render(job)).catch((error: unknown) => {
-            if (error instanceof ToolError || error instanceof ToolCallError) return failure(error.message);
+            if (error instanceof ToolError) return failure(error.message, error.data);
+            if (error instanceof ToolCallError) return failure(error.message);
             throw error;
           }),
         };

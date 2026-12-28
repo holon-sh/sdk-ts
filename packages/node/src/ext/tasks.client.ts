@@ -1,5 +1,5 @@
 import type { InputRequests, InputResponses } from "@modelcontextprotocol/client";
-import { isPassing, retryDelay, scopedSignal, sleep, type EndpointLink } from "../link.js";
+import { isPassing, retryDelay, scopedSignal, sleep, untilAborted, type EndpointLink } from "../link.js";
 import { textOf, ToolCallError, type CallOptions, type DetailedTask, type Protocol, type ElicitHandler, type Task, type TaskProgress, type ToolCallOptions, type ToolResult, type Untyped } from "../protocol.js";
 
 // Growing waits of one and a half to three minutes in all, which outlast a restart of the app.
@@ -60,7 +60,7 @@ export function taskHandle(
           const { state, error } = read(asked);
           if (state.status === "input_required" && elicit) {
             const open = Object.fromEntries(Object.entries(state.inputRequests).filter(([key]) => !answered.has(key)));
-            const answers = await answersTo(open, elicit);
+            const answers = await untilAborted(answersTo(open, elicit), stopSignal);
             if (!answers || Object.values(answers).some(answer => "action" in answer && answer.action === "cancel")) throw error;
             for (const key of Object.keys(answers)) answered.add(key);
             if (Object.keys(answers).length) {

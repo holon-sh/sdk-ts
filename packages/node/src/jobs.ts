@@ -107,7 +107,8 @@ type Answers<F extends (...args: never[]) => unknown, Id, A = Parameters<F>[1]> 
   Parameters<F>["length"] extends 2
     ? [A] extends [never] ? unknown
     : [IsOne<A>, IsOne<keyof A>] extends [true, true]
-      ? keyof A extends keyof (Id & Asked) ? "the function already takes something of that name"
+      ? keyof Id extends keyof Asked ? "the id of the job needs another name, which the question has"
+      : keyof A extends keyof (Id & Asked) ? "the function already takes something of that name"
       : [A[keyof A]] extends [boolean] ? unknown
       : null extends A[keyof A] ? unknown
       : "an answer is a boolean, or a type or null, which it is when the person declines"
