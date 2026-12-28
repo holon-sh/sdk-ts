@@ -41,7 +41,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
         if (error.message.includes("is retried")) failed = error.cause;
         if (error instanceof ToolError) expired.abort(error);
       };
-      const files = await inlined(args, { label: `${link.name}.${event}`, connection, options: patient({ signal: stopSignal, ...(headers && { headers }) }), allowDefer: false });
+      const files = await inlined(args, { label: `${link.name}.${event}`, connection, options: patient({ signal: stopSignal, headers }), allowDefer: false });
       encoded = files.args ?? args;
       sub = await untilAborted(ext.subscribe({ name: event, arguments: encoded, delivery, cursor, onGap: () => onGap?.() }), stopSignal);
       if (failed && sub.cursor === null) throw failed;

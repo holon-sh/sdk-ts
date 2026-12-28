@@ -751,12 +751,12 @@ function tool(
       if ((state.status === "working" || state.status === "input_required") && state.value !== undefined && !declaresTasksExtension(raw)) return { status: "completed", result: await render(state.value) };
       if (state.status === "input_required") {
         const { inputRequests, message } = state;
-        if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, ...(message !== undefined && { statusMessage: message }) };
+        if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, statusMessage: message };
         return { status: "completed", result: failure(`Waiting for an answer that this client cannot give${message ? `: ${message}` : "."}\nIt goes on; do not start it again.`) };
       }
       if (state.status === "failed") return { status: "completed", result: failure(state.message) };
       if (state.status === "cancelled") return { status: "cancelled" };
-      if (state.status === "working") return { status: "working", ...(state.message !== undefined && { statusMessage: state.message }) };
+      if (state.status === "working") return { status: "working", statusMessage: state.message };
       throw new Error(`${name}'s status returned an unknown task status: ${inspect(state)}`);
     }));
 
@@ -791,7 +791,7 @@ function tool(
         await untilAborted(
           raw.mcpReq.notify({
             method: "notifications/progress",
-            params: { progressToken, progress: step, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
+            params: { progressToken, progress: step, message: state.statusMessage },
           }),
           wake,
         ).catch(() => {});

@@ -77,7 +77,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
         propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
         return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
       },
-      requestInit: { credentials: "include", redirect: "error", ...(resolved.headers && { headers: resolved.headers }) },
+      requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
     });
     const ready = client.connect(transport, { prior: peer });
     const close = async () => {
