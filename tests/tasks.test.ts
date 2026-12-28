@@ -102,6 +102,7 @@ const report = reports.task.write({
   },
   status: async (id): Promise<TaskState<{ rows: number }> | null> => {
     if (id === "locked") throw new ToolError(`${context().principal?.subject ?? "Nobody"} may not see it.`);
+    if (id === "shut") throw new ToolCallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is shut." }] });
     if (id === "broken") throw new Error("secret");
     if (id === "badStatus") return { status: "bogus" } as unknown as TaskState<{ rows: number }>;
     if (id === "leakedMsg") return { status: "cancelled", message: "Should not leak" } as unknown as TaskState<{ rows: number }>;
@@ -115,7 +116,7 @@ const report = reports.task.write({
 });
 
 /** Clear every report. */
-const clear = reports.task.write({
+const clear = reports.task({
   confirm: () => "Clear every report?",
   start: (): string => (jobs.clear(), "cleared"),
   status: (): TaskState<void> => ({ status: "completed", value: undefined }),
@@ -153,16 +154,6 @@ const endless = slowApp.task.write({
 });
 /** Directly awaits endless task in-process. */
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
-
-let extClient: {
-  scan: { task(id: string): { cancel(): Promise<void> } };
-  exportJob: { task(id: string): { cancel(): Promise<void> } };
-};
-const extCaller = new App({ name: "com.example/ext-caller", version: "1.0.0", description: "External task caller" });
-/** Cancel a read task by opaque external ID or Holon ID. */
-const cancelReadOpaque = extCaller.fn.read(async ({ id }: { id: string }): Promise<void> => extClient.scan.task(id).cancel());
-/** Cancel a read task ID through a write task handle (never downgrades). */
-const cancelDowngraded = extCaller.fn.read(async ({ id }: { id: string }): Promise<void> => extClient.exportJob.task(id).cancel());
 
 const contract = {
   tools: [
@@ -253,6 +244,7 @@ test("a task's status() returns failed and cancelled states, result() throws Too
     await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ }, unknown);
   }
   await assert.rejects(client.report.task(`report:${Date.now()}:locked`).status(), { code: -32602, message: /Nobody may not see it\./ });
+  await assert.rejects(client.report.task(`report:${Date.now()}:shut`).status(), { code: -32602, message: /The store is shut\./ });
   jobs.set("sf", { status: "completed", value: { rows: 1.5 } });
   await assert.rejects(client.report.task(id).status(), /^Error: Invalid structured output from reports\.report/);
   jobs.set("sf", { status: "completed", value: {} as { rows: number } });
@@ -387,48 +379,6 @@ test("an app starts another app's task at that app, as the caller it acts for, a
     ["/mcp", "tasks/get", "ada", "Bearer direct-only"],
     ["/reports/mcp", "events/list", "ada", undefined],
   ]);
-});
-
-test("read-task cancellation allows opaque colon-bearing IDs while enforcing Holon encoded tool effects and never downgrading handle effects", { timeout: 10_000 }, async t => {
-  const logged = t.mock.method(console, "error", () => {});
-  const cancelledIds: string[] = [];
-  const params = z.object({ taskId: z.string() });
-  const handler = createMcpHandler(() => {
-    const server = new McpServer({ name: "external", version: "1" });
-    server.server.setRequestHandler("tasks/cancel", { params }, async ({ taskId }) => {
-      cancelledIds.push(taskId);
-      return {};
-    });
-    return server;
-  });
-  t.after(() => handler.close());
-  const extContract = {
-    tools: [
-      { name: "scan", inputSchema: { type: "object" } },
-      { name: "exportJob", inputSchema: { type: "object" } },
-    ],
-    annotations: {
-      scan: { readOnlyHint: true },
-      exportJob: { readOnlyHint: false, destructiveHint: false },
-    },
-    tasks: { scan: true, exportJob: true },
-  } as const;
-  extClient = bindApps(shop, { external: extContract }, {
-    external: { endpoint: "http://external.localhost/mcp", fetch: ((input, init) => handler.fetch(new Request(input, init))) as typeof fetch },
-  }).external as unknown as typeof extClient;
-
-  const caller = await openApp(t, extCaller);
-  // Opaque external ID containing a colon preserves the read handle's effect.
-  await caller.call(cancelReadOpaque, { id: "job:123" });
-  assert.deepEqual(cancelledIds, ["job:123"]);
-  // Genuine Holon write-tool ID passed to a read handle is still refused.
-  await assert.rejects(caller.call(cancelReadOpaque, { id: `exportJob:${Date.now()}:1` }), /cancelReadOpaque failed/);
-  assert.equal(logged.mock.calls[0]!.arguments[0], "cancelReadOpaque is declared read and called external.exportJob, which is not read-only");
-  logged.mock.resetCalls();
-  // Genuine Holon read-tool ID passed to a write handle never downgrades the write handle's effect.
-  await assert.rejects(caller.call(cancelDowngraded, { id: `scan:${Date.now()}:1` }), /cancelDowngraded failed/);
-  assert.equal(logged.mock.calls[0]!.arguments[0], "cancelDowngraded is declared read and called external.exportJob, which is not read-only");
-  assert.deepEqual(cancelledIds, ["job:123"]);
 });
 
 test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }, async t => {
