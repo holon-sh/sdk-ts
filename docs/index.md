@@ -21,5 +21,4 @@ npm install holon-sh
 | Call an app's functions in a test | {@link "holon-sh/testing".testApp | testApp}, from `holon-sh/testing` |
 | Run an app without Holon | {@link "holon-sh/serve".serve | serve}, from `holon-sh/serve` |
 
-A page that calls an app from the browser uses [`holon-ui`](https://holon-sh.github.io/sdk-ui/). There are references for
-[Python](https://holon-sh.github.io/sdk-py/) and [Go](https://pkg.go.dev/github.com/holon-sh/sdk-go) too.
+A page that calls an app from the browser uses [`holon-ui`](https://holonlabs.ai/docs/reference/holon-ui).

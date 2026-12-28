@@ -2,7 +2,7 @@
  * Shows an app's page in the hosts that have [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview). An
  * `App` does this by itself when it gets a `page`. Use {@link createPage} to pass options such as a `csp`, or with an
  * `McpServer` of the MCP SDK's own. The page itself is written with
- * [`holon-ui`](https://holon-sh.github.io/sdk-ui/).
+ * [`holon-ui`](https://holonlabs.ai/docs/reference/holon-ui).
  *
  * @module holon-sh/page
  */
