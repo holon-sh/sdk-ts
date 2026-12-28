@@ -1,19 +1,38 @@
+/**
+ * The clients that an app calls other apps with. The CLI generates them: `holon types check` writes a `#holon-sh` module
+ * whose `apps` is a {@link HolonApps}, with one typed {@link AppClient} for each app that `server.json` requires.
+ *
+ * ```ts
+ * import { apps } from "#holon-sh";
+ *
+ * const { cents } = await apps.shop.price_of({ item: "tea" });
+ * ```
+ *
+ * Import from here what such code needs beside `apps`, such as {@link ToolCallError}, and {@link bindApps} for a client
+ * of a server at an address of your own.
+ *
+ * @module holon-sh/runtime
+ */
 import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type InputResponses, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
-import { checkCall, type IdentityOverride } from "#platform";
+import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { fileFromResult } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, Event, EventSource, EventSubscribeOptions, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, Task, TaskState, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
-/** Connection settings for an MCP endpoint. */
+/**
+ * Where an MCP server is, and how to reach it.
+ *
+ * @category Connecting
+ */
 export interface EndpointBinding {
   /** Streamable HTTP MCP endpoint. */
   endpoint: URL | string;
@@ -23,9 +42,18 @@ export interface EndpointBinding {
   fetch?: typeof fetch;
 }
 type Binding = EndpointBinding | { session: ToolSession };
-/** The calling application. */
+/**
+ * The app or program that calls, as MCP servers see it.
+ *
+ * @category Connecting
+ */
 export interface Identity { name: string; version: string }
-/** A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents, and an event by its name with the schema of its data. */
+/**
+ * A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents,
+ * and an event by its name with the schema of its data.
+ *
+ * @category Types of generated clients
+ */
 export interface Contract {
   readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
   /** The tools' MCP annotations, by tool name. */
@@ -54,13 +82,23 @@ type Named<C extends Contract | null> = C extends Contract ? {
 } : Untyped;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding, C extends Contract | null> = B extends EndpointBinding ? AppClient<Named<C>> : SessionClient<Named<C>>;
-/** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
+/**
+ * What a session that something else owns has to offer. A tool call may also resolve to a question that the server asks.
+ *
+ * @category Connecting
+ */
 export interface ToolSession {
   callTool(request: CallToolRequest["params"], options?: CallToolRequestOptions): Promise<CallToolResult | InputRequiredResult>;
   readResource(request: ReadResourceRequest["params"], options?: CacheableRequestOptions): Promise<ReadResourceResult>;
 }
 
-/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. */
+/**
+ * Makes the `apps` that a generated `#holon-sh` module exports. Each app's address comes from the environment, as
+ * `<NAME>_MCP_URL` with an optional bearer token in `<NAME>_MCP_TOKEN`, where `NAME` is its name in capitals with `_` for
+ * `-`. Holon sets them.
+ *
+ * @category Connecting
+ */
 export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
   const clients = (override?: IdentityOverride) => {
     const apps: Record<string, object> = Object.create(null);
@@ -79,7 +117,20 @@ export function createApps<const R extends Contracts, O extends string = never>(
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Clients of the apps bound explicitly: a full client for an endpoint, and a SessionClient for a session. */
+/**
+ * Makes clients of servers at addresses of your own, in place of the environment's.
+ *
+ * ```ts
+ * const { huggingface } = bindApps(
+ *   { name: "com.example/foo", version: "0.1.0" },
+ *   { huggingface: null }, // no generated contract, so call its tools by name
+ *   { huggingface: { endpoint: "https://huggingface.co/mcp" } },
+ * );
+ * await huggingface.tools.call({ name: "hub_repo_details", arguments: { repo_ids: ["google-bert/bert-base-uncased"] } });
+ * ```
+ *
+ * @category Connecting
+ */
 export function bindApps<const R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }): { readonly [A in keyof B]: Bound<B[A], A extends keyof R ? R[A] : null> } {
   const apps: Record<string, object> = Object.create(null);
   for (const [name, binding] of Object.entries<Binding>(bindings)) {
@@ -125,7 +176,6 @@ function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effe
   return readOnlyHint ? "read" : destructiveHint === false ? "write" : "destructive";
 }
 
-const EFFECT_RANK: Record<Effect, number> = { read: 0, write: 1, destructive: 2 };
 const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
 
 const HEADER_MISMATCH = -32020;
@@ -184,25 +234,19 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const cancelTask = (taskId: string, options?: CallOptions, toolName?: string) => {
+  const cancelTask = (link: EndpointLink, taskId: string, options?: CallOptions, toolName?: string) => {
     const match = HOLON_TASK_ID.exec(taskId);
     const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
-    const targets = [encoded, toolName].filter((each): each is string => each !== undefined);
-    const worst = targets.reduce<{ target?: string; effect: Effect }>(
-      (best, target) => {
-        const effect = effectOf(contract?.annotations?.[target]);
-        return EFFECT_RANK[effect] > EFFECT_RANK[best.effect] ? { target, effect } : best;
-      },
-      { effect: targets.length ? "read" : "destructive" },
-    );
-    if (worst.effect !== "read") checkCall(worst.target ? `${name}.${worst.target}` : `${name}.tasks/cancel`, worst.effect);
-    return withTasks(link as EndpointLink, options, (ext, opts) => ext.cancel(taskId, opts));
+    const targets = [encoded, toolName].filter(each => each !== undefined);
+    if (!targets.length) checkCall(`${name}.tasks/cancel`, "destructive");
+    for (const target of targets) checkCall(`${name}.${target}`, effectOf(contract?.annotations?.[target]));
+    return withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
     update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
-    cancel: (taskId, options) => cancelTask(taskId, options),
+    cancel: (taskId, options) => cancelTask(link, taskId, options),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
@@ -219,7 +263,7 @@ function tools(link: Link, contract: Contract | null) {
     };
     const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
       link,
-      { get: tasks.get, cancel: (taskId, options) => cancelTask(taskId, options, toolName) },
+      { get: tasks.get, cancel: (taskId, options) => cancelTask(link, taskId, options, toolName) },
       toolName,
       id,
       result => {

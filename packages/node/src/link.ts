@@ -2,7 +2,7 @@ import { context, propagation } from "@opentelemetry/api";
 import { Client, ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, type CacheableRequestOptions, type ClientExtension, type JsonSchemaValidator, type PriorDiscovery } from "@modelcontextprotocol/client";
 import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
-import { fetchEndpoint, peerCallSignal, peerFetch, peerScopeSignal, type IdentityOverride } from "#platform";
+import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
 import type { EndpointBinding, Identity, ToolSession } from "./runtime.js";
@@ -12,6 +12,7 @@ export interface Connection {
   close(): Promise<void>;
 }
 
+export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
 export type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal; headers?: CallOptions["headers"] };
 type Session = <T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension) => Promise<T>;
 
@@ -42,7 +43,7 @@ export function environment(name: string, identity?: IdentityOverride, events = 
   const holon = events ? process.env.HOLON_APPS_URL : undefined;
   const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
   const token = holon ? undefined : process.env[`${prefix}TOKEN`];
-  return { endpoint, fetch: peerFetch(identity), scopeSignal: peerScopeSignal(identity), callSignal: peerCallSignal(identity), ...(token && { authProvider: { token: async () => token } }) };
+  return { endpoint, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
 }
 
 class Transport extends StreamableHTTPClientTransport {

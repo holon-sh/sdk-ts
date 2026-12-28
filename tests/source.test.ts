@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EVENTS_EXTENSION_ID, EventsExtension, type ListEventsResult, type PollEventsResult } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { App, context, ToolError, type MaxSize } from "holon-sh";
-import { bindApps } from "holon-sh/runtime";
+import { bindApps, ToolCallError } from "holon-sh/runtime";
 import { connectClient, start } from "./helpers.ts";
 
 interface Order { id: number; store: string; note?: string }
@@ -23,7 +23,7 @@ const orderPlaced = shop.event({
     return newest as number | null;
   },
   poll: ({ store }, since): Order[] => {
-    if (store === "closed") throw new ToolError("The store is closed.");
+    if (store === "closed") throw new ToolCallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is closed." }] });
     return rows.filter(row => row.store === store && (since === null || row.id > Number(since)));
   },
 });

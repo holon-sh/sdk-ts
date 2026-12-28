@@ -1,3 +1,26 @@
+/**
+ * Calls an app's functions in a test the way Holon does: over MCP, with the types, checks, questions and errors that a
+ * caller meets, as whichever person or app the test names.
+ *
+ * ```ts
+ * import assert from "node:assert/strict";
+ * import { test } from "node:test";
+ * import { testApp } from "holon-sh/testing";
+ * import app, { price_of, remove } from "./server.ts";
+ *
+ * test("the shop sells tea until it is removed", async (t) => {
+ *   const ada = await testApp(app, { principal: { subject: "ada" } });
+ *   t.after(() => ada.close());
+ *
+ *   assert.deepEqual(await ada.call(price_of, { item: "tea" }), { cents: 450 });
+ *
+ *   await ada.call(remove, { item: "tea" }, { confirm: "Stop selling tea?", typed: "tea" });
+ *   await assert.rejects(ada.call(price_of, { item: "tea" }), /tea is not on sale/);
+ * });
+ * ```
+ *
+ * @module holon-sh/testing
+ */
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -34,7 +57,10 @@ type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [n
 export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, AsyncDisposable {
   /** The app's MCP endpoint, for any MCP client. An app that requires this one as `reports` calls it there once the test sets `process.env.REPORTS_MCP_URL`. */
   readonly url: string;
-  /** Calls one of the app's functions or tasks over MCP: returns what it sent, and throws `ToolCallError` when it refused. */
+  /**
+   * Calls one of the app's functions over MCP, or runs one of its tasks to its end. Returns what the caller gets, and
+   * throws a {@link ToolCallError} when the function refuses.
+   */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
   /** Stops serving the app. */
   close(): Promise<void>;
@@ -52,7 +78,10 @@ const mintToken = (principal: Pick<Principal, "subject"> & Partial<Principal>): 
   return `${part({ alg: "none" })}.${part(body)}.test`;
 };
 
-/** Serves an app over local HTTP as Holon does, and returns a client whose calls `options` attributes. Call it again for a second person. */
+/**
+ * Serves an app over local HTTP as Holon does, and returns a client that calls it as the person and app in `options`.
+ * Call it again for a second person.
+ */
 export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
   if (caller) callerIdentifier(caller.app, caller.session);
   const admitted = {

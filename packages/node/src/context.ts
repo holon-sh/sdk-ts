@@ -4,12 +4,21 @@ import type { ServerContext } from "@modelcontextprotocol/server";
 import { sharedStorage } from "./holder.js";
 import { isRecord, ToolError } from "./protocol.js";
 
-/** Standard OpenID Connect address claims. */
+/**
+ * Standard OpenID Connect address claims.
+ *
+ * @category The caller
+ */
 export interface AddressClaims {
   formatted?: string; street_address?: string; locality?: string; region?: string; postal_code?: string; country?: string;
   [claim: string]: unknown;
 }
-/** Standard OpenID Connect claims. Holon drops one whose value has the wrong type; other claims pass through as JSON. */
+/**
+ * Standard OpenID Connect claims, such as `name` and `email`. Holon drops one whose value has the wrong type; other claims
+ * pass through as JSON.
+ *
+ * @category The caller
+ */
 export interface IdentityClaims {
   name?: string; given_name?: string; family_name?: string; middle_name?: string; nickname?: string;
   preferred_username?: string; profile?: string; picture?: string; website?: string; email?: string;
@@ -17,15 +26,65 @@ export interface IdentityClaims {
   phone_number?: string; phone_number_verified?: boolean; address?: AddressClaims; updated_at?: number;
   [claim: string]: unknown;
 }
-/** The user a request acts for, as Holon admitted it. */
-export interface Principal { issuer: string; subject: string; clientId: string; scopes: string[]; claims: IdentityClaims; actor?: Record<string, unknown> }
-/** The app that made a request, within its session. */
-export interface Caller { app: string; session: string; identifier: string }
-/** The caller of the current MCP request, and the origin it reached the app at. principal is null for anonymous requests, caller for requests no app made, and origin without HTTP. */
-export interface RequestContext { principal: Principal | null; caller: Caller | null; origin: string | null }
-/** The caller and request context of an active app function, task, or event request. */
+/**
+ * The person a request acts for, as Holon admitted them.
+ *
+ * @category The caller
+ */
+export interface Principal {
+  /** The identity provider that vouches for the person. */
+  issuer: string;
+  /** The person's id at `issuer`. Another issuer may give the same id to someone else, so compare both. */
+  subject: string;
+  /** The OAuth client the person signed in through. */
+  clientId: string;
+  /** The OAuth scopes the request was granted. */
+  scopes: string[];
+  /** What the identity provider says of the person. */
+  claims: IdentityClaims;
+  /** The `act` claim of RFC 8693: who acts for the person, such as an app that called with `actAs`. */
+  actor?: Record<string, unknown>;
+}
+/**
+ * The app that made a request, within its session.
+ *
+ * @category The caller
+ */
+export interface Caller {
+  /** The app's name on its installation. */
+  app: string;
+  /** The session it runs in: `"production"`, or the name of a development session. */
+  session: string;
+  /** A name for the two in lowercase letters, digits and underscores, at most 63 of them, such as for a database. */
+  identifier: string;
+}
+/**
+ * The caller of the current MCP request, and the origin it reached the app at.
+ *
+ * @category The caller
+ */
+export interface RequestContext {
+  /** The person the request acts for, or `null` when nobody is signed in. */
+  principal: Principal | null;
+  /**
+   * The app that made the request, or `null` when no app did. It is also `null` when an app whose `server.json` says
+   * `reach: person` acts for the person, with `actAs`, on an app that it does not require. Then `principal.actor` names it.
+   */
+  caller: Caller | null;
+  /** The address that the request came in at, such as `https://shop.example.com`, or `null` without HTTP. */
+  origin: string | null;
+}
+/**
+ * What {@link context} returns: who is calling the function, task or event source that runs, and that request's own
+ * signal and MCP context.
+ *
+ * @category The caller
+ */
 export interface Context extends Readonly<RequestContext> {
-  /** Stable key for data owned by the caller (`user:<issuer>:<subject>` or the calling app's identifier). Throws `ToolError("Sign in first.")` when the caller is anonymous. */
+  /**
+   * A stable key for data that belongs to the caller: `user:<issuer>:<subject>` for a person, or else the calling app's
+   * `identifier`. Reading it throws `ToolError("Sign in first.")` when the caller is neither.
+   */
   readonly owner: string;
   /** Aborted when the caller cancels the call or goes away. */
   readonly signal: AbortSignal;
@@ -68,7 +127,23 @@ export function callerOf(app: string, session: string): Caller | undefined {
   }
 }
 
-/** Read the caller and the app's origin from the context an MCP server receives: a tool callback's ctx.http, or the McpRequestContext of a createMcpHandler factory. */
+/**
+ * Reads the caller and the app's origin outside the app's functions, where {@link context} has nothing to return: in a
+ * resource or a prompt, from the `ctx.http` that its callback gets, and in `setup`, from its `request`.
+ *
+ * ```ts
+ * const app = new App({
+ *   setup: server => {
+ *     server.registerResource("Me", "shop://me", {}, async (uri, ctx) => {
+ *       const { principal } = getContext(ctx.http ?? {});
+ *       return { contents: [{ uri: uri.href, text: principal?.claims.name ?? "Nobody" }] };
+ *     });
+ *   },
+ * });
+ * ```
+ *
+ * @category The caller
+ */
 export function getContext({ authInfo, requestInfo, req = requestInfo }: ContextSource): RequestContext {
   const { iss, sub, claims, act, caller } = authInfo?.extra ?? {};
   const principal = !authInfo || typeof iss !== "string" || !iss || typeof sub !== "string" || !sub ? null
@@ -111,7 +186,22 @@ export function withContext<T>(raw: ServerContext, run: () => T): T {
 /** Returns the active request's abort signal when inside a function, task, or event request. */
 export const activeSignal = (): AbortSignal | undefined => activeContext.getStore()?.signal;
 
-/** Returns the active request's caller, owner, origin, abort signal, and MCP context inside a function, task, or event callback. */
+/**
+ * Returns who is calling, inside a function, a task's or event source's callback, or anything these call.
+ *
+ * ```ts
+ * /** Greet the caller by name. *\/
+ * export const greet = app.fn.read((): string => {
+ *   const { principal } = context();
+ *   if (!principal) throw new ToolError("Sign in first.");
+ *   return `Hello, ${principal.claims.name ?? "you"}!`;
+ * });
+ * ```
+ *
+ * Throws outside a request, such as in a timer.
+ *
+ * @category The caller
+ */
 export function context(): Context {
   const current = activeContext.getStore();
   if (!current) throw new Error("context() can only be called during a function, task, or event request.");

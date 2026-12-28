@@ -1,5 +1,3 @@
-export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
-
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let start = 0; start < bytes.length; start += 0x8000) binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
@@ -17,18 +15,8 @@ export async function encodeFile(file: Blob): Promise<{ digest?: string; data?: 
 
 export function checkCall(): void {}
 
-export function peerScopeSignal(): AbortSignal | undefined {
-  return undefined;
-}
-
-export function peerCallSignal(): AbortSignal | undefined {
-  return undefined;
-}
+export const peerAccess = (): {} => ({});
 
 export function fetchEndpoint(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   return fetch(input, init);
-}
-
-export function peerFetch(): typeof fetch {
-  return fetch;
 }

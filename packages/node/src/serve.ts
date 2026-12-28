@@ -1,3 +1,16 @@
+/**
+ * Runs an app as a plain Node.js server, without Holon.
+ *
+ * ```ts
+ * import { serve } from "holon-sh/serve";
+ *
+ * await serve(await import("./server.ts"));
+ * ```
+ *
+ * The `holon-serve` command does the same: `npx holon-serve server.ts`.
+ *
+ * @module holon-sh/serve
+ */
 import { once } from "node:events";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -18,6 +31,7 @@ import { isRecord } from "./protocol.js";
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
+  /** The app: an `App` of `holon-sh`, or any other MCP handler with a `fetch`. */
   default: { fetch(request: Request, options?: { authInfo?: AuthInfo }): Promise<Response>; close?(): Promise<void>; frontend?: URL };
   /** The directory of the page's files, as a file URL. Without it, the handler's own `frontend`. */
   frontend?: URL;
@@ -39,8 +53,12 @@ const DRAIN_MS = 50_000;
 
 /**
  * Runs an app at the paths Holon gives it: the MCP endpoint at `/mcp` and `/mcp/<app>`, and the page's files everywhere
- * else. Listens on `PORT` and `HOST`, or else on 127.0.0.1:3000, until SIGTERM. It then takes no more requests, ends the
- * streams that clients reopen, and exits once the calls in flight have been answered, or cuts them after 50 seconds.
+ * else. Listens on the `PORT` and `HOST` of the environment, or else on 127.0.0.1:3000, until SIGTERM. It then takes no
+ * more requests, ends the streams that clients reopen, answers calls that wait for a task that the task goes on, and exits
+ * once the other calls in flight have been answered, or cuts them after 50 seconds.
+ *
+ * Without Holon in front, nobody signs in: every caller is anonymous. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, it exports
+ * its traces there.
  */
 export async function serve(app: App): Promise<Server> {
   const { PORT = "3000", HOST = "127.0.0.1", HOLON_PLATFORM } = process.env;
