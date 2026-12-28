@@ -747,15 +747,14 @@ function tool(
       const state = await taskSpec!.status(id);
       if (!state) return null;
       if (state.status === "completed") return { status: "completed", result: await render(state.value) };
+      if ((state.status === "working" || state.status === "input_required") && state.value !== undefined && !declaresTasksExtension(raw)) return { status: "completed", result: await render(state.value) };
       if (state.status === "input_required") {
-        const { inputRequests, message, value } = state;
+        const { inputRequests, message } = state;
         if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, ...(message !== undefined && { statusMessage: message }) };
-        if (value !== undefined) return { status: "completed", result: await render(value) };
         return { status: "completed", result: failure(`Waiting for an answer that this client cannot give${message ? `: ${message}` : "."}\nIt goes on; do not start it again.`) };
       }
       if (state.status === "failed") return { status: "completed", result: failure(state.message) };
       if (state.status === "cancelled") return { status: "cancelled" };
-      if (state.status === "working" && state.value !== undefined && !declaresTasksExtension(raw)) return { status: "completed", result: await render(state.value) };
       if (state.status === "working") return { status: "working", ...(state.message !== undefined && { statusMessage: state.message }) };
       throw new Error(`${name}'s status returned an unknown task status: ${inspect(state)}`);
     }));
