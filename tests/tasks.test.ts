@@ -254,7 +254,7 @@ test("a task's status() returns failed and cancelled states, result() throws Too
   assert.ok(logged.mock.callCount() >= 4);
 });
 
-test("non-task tools/call holds up to 45s with progress, returns completed/failed/cancelled, and releases immediately on SIGTERM/close", { timeout: 20_000 }, async t => {
+test("non-task tools/call returns the value of a working task at once, and otherwise holds with progress for as long as the caller keeps it open", { timeout: 20_000 }, async t => {
   t.mock.method(console, "error", () => {});
   const { client, endpoint } = await serving(t);
 
@@ -285,26 +285,39 @@ test("non-task tools/call holds up to 45s with progress, returns completed/faile
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
-  // 5) 45-second hold timeout (deterministic via fake timers) bounds both polling and a hung status lookup without cancelling the task.
+  // 5) Has a value while it works -> the value at once
+  const soFar = plain.callTool({ name: "report", arguments: { store: "soFar" } });
+  await pause(100);
+  jobs.set("soFar", { status: "working", value: { rows: 2 } });
+  assert.partialDeepStrictEqual(await soFar, { structuredContent: { rows: 2 }, content: [{ type: "text", text: "2 rows" }] });
+  assert.deepEqual(await client.report.task(`report:${Date.now()}:soFar`).status(), { status: "working" });
+
+  // 6) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, and that does not cancel the task.
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   syncBuiltinESMExports();
   t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });
   const inProc = bindApps(shop, { slow: null }, { slow: { endpoint: "http://slow.localhost/mcp", fetch: ((input, init) => slowApp.fetch(new Request(input, init))) as typeof fetch } }).slow;
+  const tenMinutes = async () => {
+    for (let second = 0; second < 600; second++) {
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(1000);
+    }
+  };
   for (const hung of [false, true]) {
     hangStatus = hung;
     slowTicks = 0;
     slowCancelled = 0;
-    const timedCall = inProc.tools.call({ name: "endless", arguments: {} });
-    if (hung) {
-      while (slowTicks < 1) await new Promise(resolve => setImmediate(resolve));
-      t.mock.timers.tick(45_000);
-    } else {
-      for (let i = 0; i < 200 && slowTicks < 185; i++) {
-        await new Promise(resolve => setImmediate(resolve));
-        t.mock.timers.tick(250);
-      }
-    }
-    assert.partialDeepStrictEqual(await timedCall, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
+    const caller = new AbortController();
+    let answered = false;
+    const held = inProc.tools.call({ name: "endless", arguments: {} }, { signal: caller.signal }).finally(() => { answered = true; });
+    await tenMinutes();
+    assert.equal(answered, false);
+    assert.ok(hung ? slowTicks === 1 : slowTicks > 60, `asked ${slowTicks} times`);
+    caller.abort();
+    await assert.rejects(held, /aborted/);
+    const asked = slowTicks;
+    await tenMinutes();
+    assert.equal(slowTicks, asked);
     assert.equal(slowCancelled, 0);
   }
 });
