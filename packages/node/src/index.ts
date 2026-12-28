@@ -14,7 +14,7 @@ import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js"
 import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
 import { scopedSignal, sleep, untilAborted } from "./link.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, ToolError, isRecord, type Constraint, type Task, type TaskState } from "./protocol.js";
+import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint, type Task, type TaskState } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 
@@ -367,6 +367,7 @@ function crashed(name: string, error: unknown): ProtocolError {
 function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
   try {
     if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
+    if (error instanceof ToolCallError) return failure(error.message);
   } catch (unsent) {
     error = unsent;
   }
@@ -433,7 +434,7 @@ function tool(
 
   if (taskSpec) {
     const asking = <T>(what: string, ask: () => Promise<T>): Promise<T> => ask().catch((error: unknown) => {
-      throw error instanceof ToolError ? new ProtocolError(ProtocolErrorCode.InvalidParams, error.message) : crashed(`${name}'s ${what}`, error);
+      throw error instanceof ToolError || error instanceof ToolCallError ? new ProtocolError(ProtocolErrorCode.InvalidParams, error.message) : crashed(`${name}'s ${what}`, error);
     });
     taskSpec.tasks.set(name, {
       get: (id, raw) => asking("status", () => pollStatus(id, raw)),
@@ -557,7 +558,7 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         return { events: validated.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore };
       } catch (error) {
         raw.mcpReq.signal.throwIfAborted();
-        throw error instanceof ToolError ? new EventsError("forbidden", error.message) : crashed(name, error);
+        throw error instanceof ToolError || error instanceof ToolCallError ? new EventsError("forbidden", error.message) : crashed(name, error);
       }
     },
   });

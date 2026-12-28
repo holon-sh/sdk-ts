@@ -56,7 +56,7 @@ function parseJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }
 }
 
-/** Error thrown by a tool's function for error or input_required results, and by a task's `result()` when failed or cancelled. */
+/** Error thrown by a tool's function for error or input_required results, and by a task's `result()` when failed or cancelled. A function that lets it pass refuses its own caller with the same message. */
 export class ToolCallError extends Error {
   override name: string = "ToolCallError";
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
@@ -77,7 +77,7 @@ export class ToolCallError extends Error {
   }
 }
 
-/** Caller-visible application error. Non-`ToolError` exceptions are logged and redacted. */
+/** Caller-visible application error. Other exceptions are logged and redacted, except the `ToolCallError` of an app that the function called. */
 export class ToolError extends Error {
   override name: string = "ToolError";
   readonly data?: Record<string, unknown>;

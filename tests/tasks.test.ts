@@ -103,6 +103,7 @@ const report = reports.task.write({
   },
   status: async (id): Promise<TaskState<{ rows: number }> | null> => {
     if (id === "locked") throw new ToolError(`${context().principal?.subject ?? "Nobody"} may not see it.`);
+    if (id === "shut") throw new ToolCallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is shut." }] });
     if (id === "broken") throw new Error("secret");
     if (id === "badStatus") return { status: "bogus" } as unknown as TaskState<{ rows: number }>;
     if (id === "leakedMsg") return { status: "cancelled", message: "Should not leak" } as unknown as TaskState<{ rows: number }>;
@@ -255,6 +256,7 @@ test("a task's status() returns failed and cancelled states, result() throws Too
     await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ }, unknown);
   }
   await assert.rejects(client.report.task(`report:${Date.now()}:locked`).status(), { code: -32602, message: /Nobody may not see it\./ });
+  await assert.rejects(client.report.task(`report:${Date.now()}:shut`).status(), { code: -32602, message: /The store is shut\./ });
   jobs.set("sf", { status: "completed", value: { rows: 1.5 } });
   await assert.rejects(client.report.task(id).status(), /^Error: Invalid structured output from reports\.report/);
   jobs.set("sf", { status: "completed", value: {} as { rows: number } });

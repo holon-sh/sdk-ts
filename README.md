@@ -127,7 +127,7 @@ export const cancelOrder = app.fn.write(
 );
 ```
 
-`context().owner` returns a stable owner key for the signed-in user or calling app, and throws `ToolError("Sign in first.")` for anonymous callers. Outside an `App` function, such as in a resource or prompt, `getContext` reads `principal`, `caller`, and `origin` from the MCP SDK's `ctx.http`.
+`context().owner` returns a stable owner key for the signed-in user or calling app, and throws `ToolError("Sign in first.")` for anonymous callers. A function's caller reads the message of a `ToolError` that the function throws, and of a `ToolCallError` that an app it called threw and the function did not catch. Any other error goes to the app's logs, and the caller gets a reference to it. Outside an `App` function, such as in a resource or prompt, `getContext` reads `principal`, `caller`, and `origin` from the MCP SDK's `ctx.http`.
 
 ## Tasks
 
