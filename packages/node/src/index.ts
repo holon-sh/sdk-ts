@@ -810,7 +810,7 @@ function tool(
     annotations: { readOnlyHint: effect === "read", ...(effect !== "read" && { destructiveHint: effect === "destructive" }), ...(idempotent !== undefined && { idempotentHint: idempotent }) },
     _meta: {
       ...(shown && page && { ui: { ...page.meta.ui, ...(shown !== true && shown) } }),
-      "sh.holon/fn": { effect, output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", confirm: Boolean(confirm), ...(taskSpec && { task: true }) },
+      "sh.holon/fn": { output: file ? "file" : !outputSchema ? "void" : value ? "value" : "object", ...(taskSpec && { task: true }) },
     },
   };
   return (server: McpServer) => void server.registerTool(name, config, async (input: unknown, raw: ServerContext) => {

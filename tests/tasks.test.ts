@@ -202,11 +202,11 @@ test("app.task starts work followed by id, runs in-process on direct calls, and 
   const plain = await connectClient(t, endpoint);
   assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
   assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema, _meta }) => [name, outputSchema?.required, _meta]), [
-    ["drop", undefined, { "sh.holon/fn": { effect: "write", output: "void", confirm: false } }],
-    ["destroyAll", undefined, { "sh.holon/fn": { effect: "destructive", output: "void", confirm: false } }],
-    ["report", ["rows"], { "sh.holon/fn": { effect: "write", output: "object", confirm: false, task: true } }],
-    ["clear", undefined, { "sh.holon/fn": { effect: "destructive", output: "void", confirm: true, task: true } }],
-    ["forget", ["result"], { "sh.holon/fn": { effect: "read", output: "value", confirm: false, task: true } }],
+    ["drop", undefined, { "sh.holon/fn": { output: "void" } }],
+    ["destroyAll", undefined, { "sh.holon/fn": { output: "void" } }],
+    ["report", ["rows"], { "sh.holon/fn": { output: "object", task: true } }],
+    ["clear", undefined, { "sh.holon/fn": { output: "void", task: true } }],
+    ["forget", ["result"], { "sh.holon/fn": { output: "value", task: true } }],
   ]);
 });
 
