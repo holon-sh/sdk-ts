@@ -766,11 +766,14 @@ function tool(
   const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
     const { signal, _meta: { progressToken } = {} } = raw.mcpReq;
     const timedOut = new AbortController();
+    const deadline = performance.now() + HOLD_MS;
     const timer = setTimeout(() => timedOut.abort(), HOLD_MS);
     timer.unref?.();
     const wake = scopedSignal(signal, closing, holder.getStore()?.stopping, timedOut.signal)!;
     try {
       for (let progress = 0; ; await sleep(HOLD_POLL_MS, wake)) {
+        // After the event loop was blocked, a poll can fall due before the timer that ends the wait has run.
+        if (performance.now() >= deadline) timedOut.abort();
         wake.throwIfAborted();
         const state = await untilAborted(pollStatus(id, raw), wake);
         if (!state) return failure(STILL_RUNNING);
