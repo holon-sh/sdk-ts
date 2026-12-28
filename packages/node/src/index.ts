@@ -764,38 +764,26 @@ function tool(
   }
 
   const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
+    const { signal, _meta: { progressToken } = {} } = raw.mcpReq;
     const timedOut = new AbortController();
     const timer = setTimeout(() => timedOut.abort(), HOLD_MS);
     timer.unref?.();
-    const release = scopedSignal(closing, holder.getStore()?.stopping, timedOut.signal)!;
-    const wake = scopedSignal(raw.mcpReq.signal, release)!;
-    const deadline = Date.now() + HOLD_MS;
-    const progressToken = raw.mcpReq._meta?.progressToken;
-    const released = () => raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : release.aborted || Date.now() >= deadline ? failure(STILL_RUNNING) : undefined;
+    const wake = scopedSignal(signal, closing, holder.getStore()?.stopping, timedOut.signal)!;
     try {
-      for (let progress = 0; ;) {
-        const stop = released();
-        if (stop) return stop;
-        const state = await untilAborted(pollStatus(id, raw), wake).catch((error: unknown) => {
-          if (wake.aborted) return undefined;
-          throw error;
-        });
-        if (!state) return released() ?? failure(STILL_RUNNING);
+      for (let progress = 0; ; await sleep(HOLD_POLL_MS, wake)) {
+        wake.throwIfAborted();
+        const state = await untilAborted(pollStatus(id, raw), wake);
+        if (!state) return failure(STILL_RUNNING);
         if (state.status === "completed") return state.result;
         if (state.status === "cancelled") return failure(`${name} was cancelled.`);
-        const after = released();
-        if (after) return after;
         if (progressToken !== undefined) {
-          await untilAborted(
-            raw.mcpReq.notify({
-              method: "notifications/progress",
-              params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
-            }),
-            wake,
-          ).catch(() => {});
+          const params = { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) };
+          await untilAborted(raw.mcpReq.notify({ method: "notifications/progress", params }), wake).catch(() => {});
         }
-        await sleep(Math.min(HOLD_POLL_MS, Math.max(0, deadline - Date.now())), wake);
       }
+    } catch (error) {
+      if (!wake.aborted) throw error;
+      return failure(signal.aborted ? `${name} was cancelled.` : STILL_RUNNING);
     } finally {
       clearTimeout(timer);
     }
