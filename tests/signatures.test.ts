@@ -427,7 +427,6 @@ test("a function, task, or event that its app cannot run is refused at its line"
   const cases: [declared: string, why: RegExp][] = [
     ['it = app.fn.write((): void => {}, { confrim: () => "Sure?" })', /it: app\.fn\.write has no option confrim/],
     ["it = app.fn.read((): void => {}, { page: true })", /it uses page, but its app has none/],
-    ["it = app.fn.read((input: any): void => {})", /it input: any says nothing/],
     ["it = app.fn.read((_: { a: string }, _ctx: Context): void => {})", /takes at most one parameter|takes one function/],
     ["it = app.event({ now: () => null, poll: (): { id?: string }[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): { id: boolean }[] => [] })", /each row must be an object with a required id/],

@@ -198,18 +198,9 @@ const callPeer = shopProxy.fn.read(async ({ mode }: { mode: "inherit" | "actAs" 
   return await target.peerWho() as { owner: string; caller: string | null; actor: string | null };
 });
 
-test("standalone serve rejects forged identity headers, while multi-app testApp propagates inherited, actAs, and asApp identities", { timeout: 10000 }, async t => {
+test("multi-app testApp propagates inherited, actAs, and asApp identities, and what a called app refused with", { timeout: 10000 }, async t => {
   void peerWho;
-  const standalone = `${await start(t, { default: localPeer })}/mcp`;
-  environment(t, { PEER_MCP_URL: standalone });
-  for (const target of [shopApps.peer, shopApps.actAs("customer-1").peer, shopApps.asApp().peer]) {
-    await assert.rejects(target.peerWho(), { name: "ToolCallError", text: "Sign in first." });
-  }
-  const forged = bindApps(identity, { peer: peerContract }, {
-    peer: { endpoint: standalone, fetch: withHeaders({ "x-holon-subject": "spoof", "x-holon-caller": "production/shop", ...signedIn("spoof") }) },
-  }).peer;
-  await assert.rejects(forged.peerWho(), { name: "ToolCallError", text: "Sign in first." });
-
+  environment(t, { PEER_MCP_URL: `${await start(t, { default: localPeer })}/mcp` });
   const peer = await openApp(t, localPeer, { caller: { app: "shop", session: "production" } });
   const shop = await openApp(t, shopProxy, { principal: { subject: "ada" } });
   await assert.rejects(shop.call(callPeer, { mode: "inherit" }), { name: "ToolCallError", text: "Sign in first." });

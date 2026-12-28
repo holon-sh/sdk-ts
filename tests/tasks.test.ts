@@ -250,8 +250,6 @@ test("a task's status() returns failed and cancelled states, result() throws Too
   const future = Date.now() + 120_000;
   for (const unknown of ["sf", "report:1:la", "report:0:sf", `report:${future}:sf`, `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) {
     await assert.rejects(client.report.task(unknown).status(), { code: -32602, message: /Task not found/ }, unknown);
-  }
-  for (const unknown of ["sf", "report:1:la", "report:0:sf", `report:${future}:sf`]) {
     await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ }, unknown);
   }
   await assert.rejects(client.report.task(`report:${Date.now()}:locked`).status(), { code: -32602, message: /Nobody may not see it\./ });
