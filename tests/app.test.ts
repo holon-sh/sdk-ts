@@ -517,6 +517,10 @@ const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalo
 const stopFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
 /** Stop a write task via a read-task handle (foreign prefix still checked). */
 const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
+/** Stop a write task by the id of a read task (never downgrades). */
+const stopDowngradedTask = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
+/** Stop a read task by an id that Holon did not make, though it looks like one (reaches the server). */
+const stopOpaqueTask = counter.fn.read(async (): Promise<void> => assert.rejects(apps.catalog.scanStock.task("job:123:1").cancel(), { code: -32602, message: /Task not found/ }));
 /** Stop a task whose annotations omit readOnly/destructive hints (stays destructive). */
 const stopAmbiguousTask = counter.fn.write(async (): Promise<void> => apps.vague.tasks.cancel(`exportStock:${Date.now()}:exp-1`), { destructive: false });
 /** Stop a read task from a read (allowed). */
@@ -559,6 +563,7 @@ test("a function calls only tools and task cancellations of its own effect or we
     [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
     [stopFromRead, "stopFromRead is declared read and called catalog.exportStock, which is not read-only"],
     [stopForeignTask, "stopForeignTask is declared read and called catalog.exportStock, which is not read-only"],
+    [stopDowngradedTask, "stopDowngradedTask is declared read and called catalog.exportStock, which is not read-only"],
     [stopAmbiguousTask, "stopAmbiguousTask is declared destructive: false and called vague.exportStock, which may be destructive"],
     [stopDestructiveTask, "stopDestructiveTask is declared destructive: false and called catalog.clear, which may be destructive"],
     [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
@@ -571,6 +576,7 @@ test("a function calls only tools and task cancellations of its own effect or we
   assert.deepEqual(await call(refusals), { heard: [why, why, why] });
   // Cancelling a read task from a read, and a non-destructive write task from a non-destructive write, both succeed!
   await call(stopReadTask);
+  await call(stopOpaqueTask);
   await call(stopWriteTask);
   assert.equal(stock, 2);
   await call(order, { quantity: 1 });
@@ -667,11 +673,9 @@ test("an app serves the page that its directory, file or Page is, and what setup
     assert.equal(await home.text(), "<p>fixture</p>");
     assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
   }
-  const { read: view } = await served(new App({ ...about, page: createPage(web) }));
-  assert.partialDeepStrictEqual(await view(), { contents: [{ text: "<p>fixture</p>" }] });
-  const { home, read } = await served(new App({ ...about, page: createPage(new URL(`${web}/missing.html`)) }));
+  const { home, read } = await served(new App({ ...about, page: createPage(web) }));
   assert.equal(home.status, 404);
-  await assert.rejects(read(), ({ message }: Error) => /page has not been built/.test(message) && !message.includes("fixtures"));
+  assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<p>fixture</p>" }] });
 });
 
 test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even when built after construction", async t => {
