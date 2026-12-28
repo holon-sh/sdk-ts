@@ -770,15 +770,19 @@ function tool(
     const timer = setTimeout(() => timedOut.abort(), HOLD_MS);
     timer.unref?.();
     const wake = scopedSignal(signal, closing, holder.getStore()?.stopping, timedOut.signal)!;
+    const throwIfOver = () => {
+      // After the event loop was blocked, this can run before the timer that ends the wait.
+      if (performance.now() >= deadline) timedOut.abort();
+      wake.throwIfAborted();
+    };
     try {
       for (let progress = 0; ; await sleep(HOLD_POLL_MS, wake)) {
-        // After the event loop was blocked, a poll can fall due before the timer that ends the wait has run.
-        if (performance.now() >= deadline) timedOut.abort();
-        wake.throwIfAborted();
+        throwIfOver();
         const state = await untilAborted(pollStatus(id, raw), wake);
+        if (state?.status === "completed") return state.result;
+        if (state?.status === "cancelled") return failure(`${name} was cancelled.`);
+        throwIfOver();
         if (!state) return failure(STILL_RUNNING);
-        if (state.status === "completed") return state.result;
-        if (state.status === "cancelled") return failure(`${name} was cancelled.`);
         if (progressToken !== undefined) {
           const params = { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) };
           await untilAborted(raw.mcpReq.notify({ method: "notifications/progress", params }), wake).catch(() => {});

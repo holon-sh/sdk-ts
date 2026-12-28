@@ -333,6 +333,18 @@ test("non-task tools/call holds up to 45s with progress, returns completed/faile
   clock.mock.restore();
   assert.partialDeepStrictEqual(await blocked, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
   assert.equal(slowTicks, 1);
+
+  // 7) A status that arrives after the 45 seconds, but before their timer has run, is not reported as progress.
+  slowTicks = 0;
+  const reported: number[] = [];
+  const began = performance.now();
+  t.mock.method(performance, "now", () => slowTicks ? began + 45_000 : began);
+  const passed = inProc.tools.call({ name: "endless", arguments: {} }, { onprogress: p => void reported.push(p.progress) });
+  while (slowTicks < 1) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(250);
+  assert.partialDeepStrictEqual(await passed, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
+  assert.deepEqual(reported, []);
 });
 
 test("SIGTERM releases an active non-task hold immediately even while status is pending, without cancelling the task", { timeout: 10_000 }, async t => {
