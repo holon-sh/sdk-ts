@@ -15,13 +15,13 @@
  */
 import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type InputResponses, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
-import { checkCall, type IdentityOverride } from "#platform";
+import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { fileFromResult } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type Event, type EventSource, type EventSubscribeOptions, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Task, type TaskState, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
