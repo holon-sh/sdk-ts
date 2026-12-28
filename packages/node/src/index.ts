@@ -215,7 +215,7 @@ export function ask(question: string, { typed }: { typed?: string } = {}): Quest
 export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect> {
   /** The name of its tool. */
   readonly name: string;
-  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly task?: true };
+  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E };
 }
 
 /**
@@ -224,7 +224,6 @@ export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect>
  * @category Types of declarations
  */
 export interface HolonTask<In = unknown, Out = unknown, E extends Effect = Effect> extends HolonFn<In, Out, E> {
-  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly task: true };
   /** Its `status`, by the id that `start` returned. */
   readonly status: (id: string) => Promise<TaskState<Out> | null>;
   /** Its `cancel`, if it has one. */
