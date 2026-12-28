@@ -22,7 +22,7 @@ import { fileFromResult } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Task, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { ToolCallError } from "./protocol.js";
@@ -289,8 +289,13 @@ function tools(link: Link, contract: Contract | null) {
         start: async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
           const started = await start(input, options);
           if (started.resultType === "task") return task(started.taskId);
-          returned(started);
-          throw new Error(`${name}.${toolName} ran, but not as a task: its server answered with the result`);
+          const value = returned(started);
+          return Object.freeze<Task<unknown>>({
+            get id(): never { throw new Error(`${name}.${toolName} answered at once, so there is no task to come back to`); },
+            status: async () => ({ status: "completed", value }),
+            result: async () => value,
+            cancel: async () => {},
+          });
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {
