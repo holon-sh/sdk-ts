@@ -1002,7 +1002,7 @@ export class App implements McpHttpHandler {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         return invoke(run)(...args);
       };
-      return { name, invoke, direct, named: { name: { value: name }, "~holon.returns": { value: signature.file ? "file" : !signature.outputSchema ? "void" : signature.value ? "value" : "object" } } };
+      return { name, invoke, direct, named: { name: { value: name }, "~holon.signature": { value: signature } } };
     };
 
     const declareFn = (read: boolean, given: Run, options: Declaration = {}): Run => {

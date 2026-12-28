@@ -41,13 +41,13 @@ const contract = {
     { name: "total", inputSchema: { type: "object" } },
     { name: "place", inputSchema: { type: "object" } },
   ],
-  returns: { total: "text", place: "void" },
+  returns: { total: "value", place: "void" },
   reads: { orders: true, total: true },
 } as const;
 interface Shop extends Omit<Untyped, "inputs" | "outputs"> {
   inputs: { orders: { store: string }; total: {}; place: { id: string } };
-  outputs: { orders: { ids: string[] } };
-  returns: { total: "text"; place: "void" };
+  outputs: { orders: { ids: string[] }; total: { result: string } };
+  returns: { total: "value"; place: "void" };
   reads: { orders: true; total: true };
 }
 const identity = { name: "page", version: "1" };

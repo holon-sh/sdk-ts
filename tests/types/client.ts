@@ -1,9 +1,9 @@
 import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskState, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
-  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; exportPdf: { id: string }; status: { folder: string } };
+  inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; status: { folder: string } };
   outputs: { search: { threads: string[] }; tasks: { open: number }; status: { unread: number } };
-  returns: { refresh: "void"; exportPdf: "file" };
+  returns: { refresh: "void" };
   resources: { "mail://unread": { count: number } };
   subscriptions: { mailArrived: { folder: string }; heartbeat: {}; status: { folder: string } };
   occurrences: { mailArrived: { subject: string }; heartbeat: { seq: number }; status: { unread: number } };
@@ -32,7 +32,6 @@ declare const draft: { query?: string };
 
 export const { threads }: { threads: string[] } = await apps.mail.search({ query: "invoices" });
 export const refreshed: void = await apps.mail.refresh();
-export const pdf: File = await apps.mail.exportPdf({ id: "1" });
 export const archived: CompleteResult<unknown> = await apps.mail.archive({ id: "1" });
 export const search: ToolCall = apps.mail.search.prepare({ query: "invoices" });
 export const reminder: ToolCall = apps.asApp().notes.remind.prepare({ at: "09:00" });
@@ -62,7 +61,7 @@ export const same: typeof apps.mail = await apps.mail;
 export const hosted: SessionClient<Mail> = apps.mail;
 const tools: Tools<Mail> = apps.mail;
 export const found: { threads: string[] } = await tools.search({ query: "invoices" });
-export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, exportPdf: true, status: true };
+export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, status: true };
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
 export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
 const state: TaskState<{ url: string }> = await exporting.status();

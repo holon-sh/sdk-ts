@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { downloads } from "holon-sh";
 import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
 import { environment, serve } from "./helpers.ts";
 
@@ -38,34 +39,27 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
   }
 });
 
-test("a typed call unwraps text, void, value, and file outputs, and returns complete results for raw tools", async () => {
-  type Shop = SessionClient<{ inputs: Record<"summary" | "blank" | "note" | "refresh" | "list" | "price" | "receipt" | "missingFile" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { summary: "text"; blank: "text"; note: "text"; refresh: "void"; list: "value"; receipt: "file"; missingFile: "file" }; resources: {}; subscriptions: {}; occurrences: {} }>;
+test("a typed call unwraps void and value outputs, and returns complete results for raw tools", async () => {
+  type Shop = SessionClient<{ inputs: Record<"refresh" | "list" | "price" | "receipt" | "search", {}>; outputs: { list: { result: string[] }; price: { cents: number } }; returns: { refresh: "void"; list: "value" }; resources: {}; subscriptions: {}; occurrences: {} }>;
   const text = (text: string) => ({ type: "text" as const, text });
   const sent = {
-    summary: { content: [text("2 items"), text("1 order")] },
-    blank: { content: [text("")] },
-    note: { content: [] },
     refresh: { content: [] },
     list: { content: [text('["lamp"]')], structuredContent: { result: ["lamp"] } },
     price: { content: [text('{"cents":5}')], structuredContent: { cents: 5 } },
     receipt: { content: [text("q3 orders.csv (text/csv, 7 bytes)"), { type: "resource" as const, resource: { uri: "file:///a%2FC:q3%20orders.csv?sig=1", mimeType: "text/csv", blob: btoa("a,b\n1,2") } }] },
-    missingFile: { content: [text("nothing")] },
     search: { content: [text("lamp")] },
   };
   const tools = Object.entries(sent).map(([name, result]) => ({ name, inputSchema: { type: "object" }, ...("structuredContent" in result && { outputSchema: { type: "object" } }) }));
   const session = { callTool: async ({ name }: { name: string }) => sent[name as keyof typeof sent] } as ToolSession;
-  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { summary: "text", blank: "text", note: "text", refresh: "void", list: "value", receipt: "file", missingFile: "file" } } }, { shop: { session } }).shop as Shop;
-  const summary: string = await shop.summary();
-  const texts: string[] = [await shop.blank(), await shop.note()];
+  const shop = bindApps({ name: "test", version: "1" }, { shop: { tools, returns: { refresh: "void", list: "value" } } }, { shop: { session } }).shop as Shop;
   const refreshed: void = await shop.refresh();
   const list: string[] = await shop.list();
   const price: { cents: number } = await shop.price();
-  const receipt: File = await shop.receipt();
+  const [receipt] = downloads(await shop.receipt());
   const searched: CompleteResult<unknown> = await shop.search();
   assert.ok(receipt instanceof File);
   assert.deepEqual([receipt.name, receipt.type, receipt.size, await receipt.text()], ["q3 orders.csv", "text/csv", 7, "a,b\n1,2"]);
-  await assert.rejects(shop.missingFile(), /Invalid file output from shop\.missingFile/);
-  assert.deepEqual([summary, ...texts, refreshed, list, price, searched], ["2 items\n1 order", "", undefined, undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
+  assert.deepEqual([refreshed, list, price, searched], [undefined, ["lamp"], { cents: 5 }, { ...sent.search, resultType: "complete" }]);
   assert.deepEqual(await shop.tools.call({ name: "list", arguments: {} }), { ...sent.list, resultType: "complete" });
 });
 

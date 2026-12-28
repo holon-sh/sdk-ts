@@ -18,11 +18,10 @@ import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
-import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { ToolCallError } from "./protocol.js";
@@ -260,14 +259,8 @@ function tools(link: Link, contract: Contract | null) {
     const returned = (result: ToolResult<unknown>): unknown => {
       if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
-        case "text": return result.content.length ? textOf(result.content) : undefined;
         case "void": return undefined;
         case "value": return (result.structuredContent as { result: unknown }).result;
-        case "file": {
-          const [file] = downloads(result);
-          if (!file) throw new Error(`Invalid file output from ${name}.${toolName}: missing embedded resource`);
-          return file;
-        }
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
