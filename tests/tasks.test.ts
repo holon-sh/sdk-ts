@@ -384,7 +384,8 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
   await assert.rejects(pack.task("786512e2").result(), { name: "ToolCallError", text: "It ended.", data: { by: "a restart" } });
-  await assert.rejects(pack.start({}), /^Error: packer\.pack ran, but not as a task/);
+  const atOnce = await pack.start({});
+  assert.deepEqual([await atOnce.status(), await atOnce.result()], [{ status: "completed", value: { size: "small" } }, { size: "small" }]);
 });
 
 test("an app starts another app's task at that app, as the caller it acts for, and asks Holon for events", { timeout: 20_000 }, async t => {

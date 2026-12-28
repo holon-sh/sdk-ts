@@ -289,8 +289,8 @@ function tools(link: Link, contract: Contract | null) {
         start: async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
           const started = await start(input, options);
           if (started.resultType === "task") return task(started.taskId);
-          returned(started);
-          throw new Error(`${name}.${toolName} ran, but not as a task: its server answered with the result`);
+          const value = returned(started);
+          return { id: "", status: async () => ({ status: "completed" as const, value }), result: async () => value, cancel: async () => {} };
         },
       }),
       ...(watch && contract?.reads?.[toolName] && {
