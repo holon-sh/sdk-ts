@@ -177,7 +177,6 @@ function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Excl
   return destructiveHint === false ? "write" : "destructive";
 }
 
-const EFFECT_RANK: Record<Effect, number> = { read: 0, write: 1, destructive: 2 };
 const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
 
 function cancelEffect({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effect {
@@ -239,25 +238,19 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const cancelTask = (taskId: string, options?: CallOptions, toolName?: string) => {
+  const cancelTask = (link: EndpointLink, taskId: string, options?: CallOptions, toolName?: string) => {
     const match = HOLON_TASK_ID.exec(taskId);
     const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
-    const targets = [encoded, toolName].filter((each): each is string => each !== undefined);
-    const worst = targets.reduce<{ target?: string; effect: Effect }>(
-      (best, target) => {
-        const effect = cancelEffect(contract?.annotations?.[target]);
-        return EFFECT_RANK[effect] > EFFECT_RANK[best.effect] ? { target, effect } : best;
-      },
-      { effect: targets.length ? "read" : "destructive" },
-    );
-    if (worst.effect !== "read") checkCall(worst.target ? `${name}.${worst.target}` : `${name}.tasks/cancel`, worst.effect);
-    return withTasks(link as EndpointLink, options, (ext, opts) => ext.cancel(taskId, opts));
+    const targets = [encoded, toolName].filter(each => each !== undefined);
+    if (!targets.length) checkCall(`${name}.tasks/cancel`, "destructive");
+    for (const target of targets) checkCall(`${name}.${target}`, cancelEffect(contract?.annotations?.[target]));
+    return withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
     get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
     update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
-    cancel: (taskId, options) => cancelTask(taskId, options),
+    cancel: (taskId, options) => cancelTask(link, taskId, options),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
@@ -274,7 +267,7 @@ function tools(link: Link, contract: Contract | null) {
     };
     const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
       link,
-      { get: tasks.get, cancel: (taskId, options) => cancelTask(taskId, options, toolName) },
+      { get: tasks.get, cancel: (taskId, options) => cancelTask(link, taskId, options, toolName) },
       toolName,
       id,
       result => {
