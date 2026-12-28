@@ -270,7 +270,7 @@ test("non-task tools/call returns the value of a working task at once, and other
   // 2) Finishes during hold + emits MCP notifications/progress when progressToken is provided
   const progress: Array<{ progress: number; message?: string }> = [];
   const holding = plain.callTool({ name: "report", arguments: { store: "slow" } }, { onprogress: p => void progress.push({ progress: p.progress, message: p.message }) });
-  await pause(350);
+  await pause(100);
   jobs.set("slow", { status: "completed", value: { rows: 5 } });
   assert.partialDeepStrictEqual(await holding, { structuredContent: { rows: 5 }, content: [{ type: "text", text: "5 rows" }] });
   assert.ok(progress.length >= 1 && progress[0]!.message === "Queued", JSON.stringify(progress));
@@ -285,14 +285,13 @@ test("non-task tools/call returns the value of a working task at once, and other
   jobs.set("willCancel", { status: "cancelled" });
   assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
 
-  // 5) Has a value while it works -> the value at once
   const soFar = plain.callTool({ name: "report", arguments: { store: "soFar" } });
   await pause(100);
   jobs.set("soFar", { status: "working", value: { rows: 2 } });
   assert.partialDeepStrictEqual(await soFar, { structuredContent: { rows: 2 }, content: [{ type: "text", text: "2 rows" }] });
   assert.deepEqual(await client.report.task(`report:${Date.now()}:soFar`).status(), { status: "working" });
 
-  // 6) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, and that does not cancel the task.
+  // 5) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, without cancelling the task.
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   syncBuiltinESMExports();
   t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });

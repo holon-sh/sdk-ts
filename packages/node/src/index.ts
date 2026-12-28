@@ -766,33 +766,27 @@ function tool(
   }
 
   const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
-    const release = scopedSignal(closing, holder.getStore()?.stopping);
-    const wake = scopedSignal(raw.mcpReq.signal, release)!;
+    const wake = scopedSignal(raw.mcpReq.signal, closing, holder.getStore()?.stopping)!;
     const progressToken = raw.mcpReq._meta?.progressToken;
-    const released = () => raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : release?.aborted ? failure(STILL_RUNNING) : undefined;
-    for (let step = 1, progress = 0; ; step++) {
-      const stop = released();
-      if (stop) return stop;
+    for (let step = 1; !wake.aborted; step++) {
       const state = await untilAborted(pollStatus(id, raw), wake).catch((error: unknown) => {
-        if (wake.aborted) return undefined;
-        throw error;
+        if (!wake.aborted) throw error;
       });
-      if (!state) return released() ?? failure(STILL_RUNNING);
+      if (!state) break;
       if (state.status === "completed") return state.result;
       if (state.status === "cancelled") return failure(`${name} was cancelled.`);
-      const after = released();
-      if (after) return after;
       if (progressToken !== undefined) {
         await untilAborted(
           raw.mcpReq.notify({
             method: "notifications/progress",
-            params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
+            params: { progressToken, progress: step, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
           }),
           wake,
         ).catch(() => {});
       }
       await sleep(Math.min(HOLD_POLL_MAX_MS, HOLD_POLL_MS * step), wake);
     }
+    return failure(raw.mcpReq.signal.aborted ? `${name} was cancelled.` : STILL_RUNNING);
   };
 
   const config = {

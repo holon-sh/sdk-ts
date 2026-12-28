@@ -173,9 +173,7 @@ export class ToolError extends Error {
 /**
  * Where a task is, as the `status` of an `app.task` reports it and as {@link Task.status} returns it. The `message` of a
  * working task says how far it is, and that of a failed one why, as a `ToolError` does. `value` is what callers get.
- *
- * A client without MCP's tasks gets the `value` of a working task at once, in place of waiting for the end. It should
- * hold what that client needs to ask again, such as the job with its id.
+ * A client without MCP's tasks gets that of a working task at once, so it should hold the id to ask again with.
  *
  * @category Tasks
  */
