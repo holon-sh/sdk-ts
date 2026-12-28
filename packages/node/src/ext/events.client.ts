@@ -79,13 +79,13 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
   function subscribe(first: Record<string, unknown> | EventSubscribeOptions, second?: EventSubscribeOptions): AsyncIterable<Event<unknown>> {
     const [args, options] = second === undefined ? [{}, first as EventSubscribeOptions] : [first as Record<string, unknown>, second];
     if (!options?.since) throw new TypeError(`${link.name}.${event}.subscribe requires a non-empty since cursor.`);
-    const { since, signal, ...rest } = options;
+    const { since, signal, headers, delivery, onGap } = options;
     return (async function* (): AsyncGenerator<Event<unknown>> {
       if (signal?.aborted) return;
       let opened: Awaited<ReturnType<typeof open>> | undefined;
       let lastCursor = since;
       try {
-        opened = await open(args, { since, signal, ...rest });
+        opened = await open(args, { since, signal, headers, delivery, onGap });
         const { sub, cursors, isClosed } = opened;
         const iter = sub[Symbol.asyncIterator]();
         for (let next = iter.next(); !isClosed();) {
