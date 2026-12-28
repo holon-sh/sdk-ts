@@ -407,16 +407,16 @@ export interface FnDeclarator extends WriteFn {
  * });
  * ```
  *
+ * A task that needs a person says so with the status `input_required` and its `inputRequests`, and gets the answers
+ * through `update`. A client without MCP's tasks cannot answer. Its call ends with the `value` that goes with the status,
+ * or with an error that says what the task waits for.
+ *
  * The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or
  * ends it, so keep what must survive in a database.
  *
- * A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of
- * a slow function does. For work that outlasts a call, let `status` return the job so far as the `value` of a task that
- * is not at its end: such a client then gets it at once, and asks again through a function that the app declares. Without
- * that value, its call of a task that waits for a person ends with an error that says so.
- *
- * A task that needs a person says so with the status `input_required` and its `inputRequests`, and gets the answers
- * through `update`.
+ * A client that knows MCP's tasks gets the id at once. For any other client the call waits up to 45 seconds for the
+ * result, and then answers with the error `Still running. It goes on; do not start it again.` The call answers that
+ * early when the app is told to stop, and the work goes on for as long as the app keeps it going.
  *
  * `app.task(...)` is short for `app.task.write(...)`.
  *
@@ -531,11 +531,9 @@ type EventDeclaration = {
   poll: (...args: unknown[]) => Awaitable<unknown[]>;
 };
 
+const HOLD_MS = 45_000;
 const HOLD_POLL_MS = 250;
-const HOLD_POLL_MAX_MS = 1000;
-const GOES_ON = "It goes on; do not start it again.";
-const STILL_RUNNING = `Still running. ${GOES_ON}`;
-const WAITING = "Waiting for an answer that this client cannot give";
+const STILL_RUNNING = "Still running. It goes on; do not start it again.";
 const START = "start";
 
 function calledFrom() {
@@ -749,16 +747,21 @@ function tool(
     return { structuredContent: wired.value, content: told };
   };
 
-  const pollStatus = async (id: string, raw: ServerContext, withoutTasks = false): Promise<Awaited<ReturnType<TaskSource["get"]>>> =>
+  const pollStatus = async (id: string, raw: ServerContext): Promise<Awaited<ReturnType<TaskSource["get"]>>> =>
     withContext(raw, () => runAs(`${name}'s status`, "read", async () => {
       const state = await taskSpec!.status(id);
       if (!state) return null;
+      if (state.status === "completed") return { status: "completed", result: await render(state.value) };
+      if (state.status === "input_required") {
+        const { inputRequests, message, value } = state;
+        if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, ...(message !== undefined && { statusMessage: message }) };
+        if (value !== undefined) return { status: "completed", result: await render(value) };
+        return { status: "completed", result: failure(`Waiting for an answer that this client cannot give${message ? `: ${message}` : "."}\nIt goes on; do not start it again.`) };
+      }
       if (state.status === "failed") return { status: "completed", result: failure(state.message) };
       if (state.status === "cancelled") return { status: "cancelled" };
-      if (state.status !== "completed" && state.status !== "working" && state.status !== "input_required") throw new Error(`${name}'s status returned an unknown task status: ${inspect(state)}`);
-      if (state.status === "completed" || (withoutTasks && state.value !== undefined)) return { status: "completed", result: await render(state.value) };
-      const told = state.message !== undefined && { statusMessage: state.message };
-      return state.status === "working" ? { status: "working", ...told } : { status: "input_required", inputRequests: state.inputRequests, ...told };
+      if (state.status === "working") return { status: "working", ...(state.message !== undefined && { statusMessage: state.message }) };
+      throw new Error(`${name}'s status returned an unknown task status: ${inspect(state)}`);
     }));
 
   if (taskSpec) {
@@ -779,33 +782,40 @@ function tool(
   }
 
   const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
-    const release = scopedSignal(closing, holder.getStore()?.stopping);
+    const timedOut = new AbortController();
+    const timer = setTimeout(() => timedOut.abort(), HOLD_MS);
+    timer.unref?.();
+    const release = scopedSignal(closing, holder.getStore()?.stopping, timedOut.signal)!;
     const wake = scopedSignal(raw.mcpReq.signal, release)!;
+    const deadline = Date.now() + HOLD_MS;
     const progressToken = raw.mcpReq._meta?.progressToken;
-    const released = () => raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : release?.aborted ? failure(STILL_RUNNING) : undefined;
-    for (let step = 1, progress = 0; ; step++) {
-      const stop = released();
-      if (stop) return stop;
-      const state = await untilAborted(pollStatus(id, raw, true), wake).catch((error: unknown) => {
-        if (wake.aborted) return undefined;
-        throw error;
-      });
-      if (!state) return released() ?? failure(STILL_RUNNING);
-      if (state.status === "completed") return state.result;
-      if (state.status === "cancelled") return failure(`${name} was cancelled.`);
-      if (state.status === "input_required") return failure(`${WAITING}${state.statusMessage ? `: ${state.statusMessage}` : "."}\n${GOES_ON}`);
-      const after = released();
-      if (after) return after;
-      if (progressToken !== undefined) {
-        await untilAborted(
-          raw.mcpReq.notify({
-            method: "notifications/progress",
-            params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
-          }),
-          wake,
-        ).catch(() => {});
+    const released = () => raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : release.aborted || Date.now() >= deadline ? failure(STILL_RUNNING) : undefined;
+    try {
+      for (let progress = 0; ;) {
+        const stop = released();
+        if (stop) return stop;
+        const state = await untilAborted(pollStatus(id, raw), wake).catch((error: unknown) => {
+          if (wake.aborted) return undefined;
+          throw error;
+        });
+        if (!state) return released() ?? failure(STILL_RUNNING);
+        if (state.status === "completed") return state.result;
+        if (state.status === "cancelled") return failure(`${name} was cancelled.`);
+        const after = released();
+        if (after) return after;
+        if (progressToken !== undefined) {
+          await untilAborted(
+            raw.mcpReq.notify({
+              method: "notifications/progress",
+              params: { progressToken, progress: ++progress, ...(state.statusMessage !== undefined && { message: state.statusMessage }) },
+            }),
+            wake,
+          ).catch(() => {});
+        }
+        await sleep(Math.min(HOLD_POLL_MS, Math.max(0, deadline - Date.now())), wake);
       }
-      await sleep(Math.min(HOLD_POLL_MAX_MS, HOLD_POLL_MS * step), wake);
+    } finally {
+      clearTimeout(timer);
     }
   };
 
