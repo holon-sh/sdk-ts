@@ -68,11 +68,11 @@ export type CompleteResult<Output> = Completed & { isError?: false; structuredCo
 export type ToolResult<Output> = CompleteResult<Output> | (Completed & { isError: true; structuredContent?: unknown }) | InputRequiredResult;
 
 /**
- * What a function declared with `app.fn` or `app.task` returns when that is not an object: text, nothing, a file, or another JSON value.
+ * What a function declared with `app.fn` or `app.task` returns when that is not an object: nothing, or another JSON value.
  *
  * @category Types of generated clients
  */
-export type Returns = "text" | "void" | "value" | "file";
+export type Returns = "void" | "value";
 /**
  * What typed calls return, by tool name: the outputs O, with what the functions F names return in place of what they send.
  *
@@ -81,9 +81,7 @@ export type Returns = "text" | "void" | "value" | "file";
 export type Returned<O, F> = {
   [K in keyof O | keyof F]:
     K extends keyof F
-      ? F[K] extends "text" ? string
-      : F[K] extends "void" ? void
-      : F[K] extends "file" ? File
+      ? F[K] extends "void" ? void
       : O extends { [P in K]: { result: infer V } } ? V : never
     : K extends keyof O ? O[K] : never;
 };

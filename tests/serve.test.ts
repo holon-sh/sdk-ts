@@ -359,10 +359,10 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
   environment(t, { PEER_MCP_URL: await scripted(t, ({ method }) => {
     asked.push(method);
     if (method === "tasks/get") return { result: working };
-    return method === "tools/call" ? { result: { resultType: "complete", content: [{ type: "text", text: "1" }] } } : { error: { code: -32601, message: "Method not found" } };
+    return method === "tools/call" ? { result: { resultType: "complete", content: [], structuredContent: { result: "1" } } } : { error: { code: -32601, message: "Method not found" } };
   }) });
   const tools = ["pack", "count"].map(name => ({ name, inputSchema: { type: "object" } }) as const);
-  const { peer } = createApps(identity, { peer: { tools, returns: { pack: "text", count: "text" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
+  const { peer } = createApps(identity, { peer: { tools, returns: { count: "value" }, tasks: { pack: true }, reads: { count: true } } }) as unknown as { peer: AppClient<Untyped> & {
     pack: { task(id: string): { result(): Promise<unknown> } };
     count: { watch(): AsyncIterable<unknown> };
   } };

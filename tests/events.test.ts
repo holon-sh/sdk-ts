@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { ProtocolError } from "@modelcontextprotocol/client";
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { bindApps, type Contract, type EndpointBinding, type Event } from "holon-sh/runtime";
@@ -65,10 +65,9 @@ test("an event property gets the current cursor via now() and streams occurrence
   // Same-name tool and event: both remain reachable on the same client property.
   const shared = client({
     tools: [{ name: "roomSaid", inputSchema: { type: "object", properties: { room: { type: "string" } }, required: ["room"] } }],
-    returns: { roomSaid: "text" },
     events: [{ name: "roomSaid" }],
   });
-  assert.equal(await shared.roomSaid({ room: "a" }), "history:a");
+  assert.deepEqual((await shared.roomSaid({ room: "a" }) as CallToolResult).content, [{ type: "text", text: "history:a" }]);
   assert.deepEqual(shared.roomSaid.prepare({ room: "a" }), { app: "app", name: "roomSaid", arguments: { room: "a" } });
   const sharedSince = await shared.roomSaid.now({ room: "a" });
   const sharedGot = take(shared.roomSaid.subscribe({ room: "a" }, { since: sharedSince }), 1);
