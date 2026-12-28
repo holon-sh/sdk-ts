@@ -215,7 +215,7 @@ export function ask(question: string, { typed }: { typed?: string } = {}): Quest
 export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect> {
   /** The name of its tool. */
   readonly name: string;
-  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly task?: true };
+  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E };
 }
 
 /**
@@ -224,7 +224,6 @@ export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect>
  * @category Types of declarations
  */
 export interface HolonTask<In = unknown, Out = unknown, E extends Effect = Effect> extends HolonFn<In, Out, E> {
-  readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E; readonly task: true };
   /** Its `status`, by the id that `start` returned. */
   readonly status: (id: string) => Promise<TaskState<Out> | null>;
   /** Its `cancel`, if it has one. */
@@ -840,7 +839,6 @@ function tool(
 function registerEvent(name: string, spec: EventDeclaration, signature: Signature, events: EventsExtension): void {
   const { now, poll, ...unknown } = spec as EventDeclaration & Record<string, unknown>;
   for (const option in unknown) throw new TypeError(`${name}: app.event has no option ${option}`);
-  if (typeof now !== "function" || typeof poll !== "function") throw new TypeError(`${name}: app.event requires now and poll functions`);
   const { description, inputSchema, outputSchema } = signature;
   if (!outputSchema) throw new TypeError(`${name}: app.event requires poll to return a list of objects with an id`);
   const { given, checkFiles } = fileSupport(name, signature);
@@ -1012,7 +1010,6 @@ export class App implements McpHttpHandler {
     };
 
     const declareTask = (read: boolean, { start, status, cancel, update, ...options }: TaskDeclaration): Run => {
-      if (typeof start !== "function" || typeof status !== "function") throw new TypeError("app.task requires start and status functions");
       const { name, invoke, direct, named } = declareTool(read, async (...args) => start(...args), options, { status, cancel, update });
       const runStatus = (id: string): Promise<TaskState<unknown> | null> => runAs(`${name}'s status`, "read", async () => status(id));
       const whole = async (...args: unknown[]): Promise<unknown> => {
