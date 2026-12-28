@@ -138,11 +138,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     [TypeFlags.Any, "any says nothing; name the type"],
     [TypeFlags.Unknown, "unknown says nothing; use a concrete type or Json"],
   ] as const;
-  const app = checker.getMemberInModuleExports(home, "App");
-  const appType = app && checker.getDeclaredTypeOfSymbol(app);
-  const fn = appType && checker.getTypeOfPropertyOfType(appType, "fn");
-  const task = appType && checker.getTypeOfPropertyOfType(appType, "task");
-  const eventFn = appType && checker.getTypeOfPropertyOfType(appType, "event");
+  const exported = (name: string) => {
+    const symbol = checker.getMemberInModuleExports(home, name);
+    return symbol && checker.getDeclaredTypeOfSymbol(symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+  };
+  const app = exported("App");
+  const [fn, task, eventFn] = ["fn", "task", "event"].map(name => app && checker.getTypeOfPropertyOfType(app, name));
   if (!fn || !task || !eventFn) return {};
 
   const refused = new Set<string>();
@@ -160,10 +161,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const constraintsOf = (type: Api.Type) => {
     const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     return constraints && membersOf(constraints);
-  };
-  const exported = (name: string) => {
-    const symbol = checker.getMemberInModuleExports(home, name);
-    return symbol && checker.getDeclaredTypeOfSymbol(symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
   };
   const identityFile = checker.getPropertyOfType(exported("Context")!, "caller")?.declarations[0]?.path;
   const json = partsOf(exported("Json")!);
