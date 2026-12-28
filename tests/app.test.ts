@@ -140,11 +140,11 @@ test("an app's functions are MCP tools that their types describe", async t => {
     meta: { type: "object", properties: {}, additionalProperties: { type: "array", items: {} } },
   });
   for (const [name, description, hints, holon] of [
-    ["mine", "List the caller's open orders.", { readOnlyHint: true }, { effect: "read", output: "object", confirm: false }],
-    ["whoami", "Say who is calling.", { readOnlyHint: true }, { effect: "read", output: "value", confirm: false }],
-    ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { effect: "write", output: "void", confirm: false }],
-    ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { effect: "destructive", output: "object", confirm: true }],
-    ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { effect: "destructive", output: "object", confirm: false }],
+    ["mine", "List the caller's open orders.", { readOnlyHint: true }, { output: "object" }],
+    ["whoami", "Say who is calling.", { readOnlyHint: true }, { output: "value" }],
+    ["visit", "Record a visit.", { readOnlyHint: false, destructiveHint: false }, { output: "void" }],
+    ["remove", "Cancel one of the caller's orders.", { readOnlyHint: false, destructiveHint: true }, { output: "object" }],
+    ["clearCache", "Clear the read cache.", { readOnlyHint: false, destructiveHint: true, idempotentHint: true }, { output: "object" }],
   ] as const) {
     assert.deepEqual([tools[name]!.description, tools[name]!.annotations, tools[name]!._meta], [description, hints, { "sh.holon/fn": holon }], name);
   }
