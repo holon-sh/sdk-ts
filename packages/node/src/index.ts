@@ -723,7 +723,8 @@ function tool(
   page: Page | undefined,
   confirmed: ReturnType<typeof confirmations>,
   closing: AbortSignal,
-  taskSpec?: Pick<TaskDeclaration, "status" | "cancel" | "update"> & { changing: (run: Run) => Run; tasks: Map<string, TaskSource> },
+  telling: (run: Run) => Run,
+  taskSpec?: Pick<TaskDeclaration, "status" | "cancel" | "update"> & { tasks: Map<string, TaskSource> },
 ): (server: McpServer) => void {
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   const bad = [...Object.keys(unknown), ...(effect === "read" ? (["destructive", "idempotent", "confirm"] as const).filter(k => options[k] !== undefined) : [])];
@@ -767,11 +768,11 @@ function tool(
       get: (id, raw) => asking("status", () => pollStatus(id, raw)),
       cancel: (id, raw) => asking("cancel", () => withContext(raw, () => runAs(`${name}'s cancel`, effect, async () => {
         if (!taskSpec.cancel) return;
-        await (effect === "read" ? taskSpec.cancel(id) : taskSpec.changing(async () => taskSpec.cancel!(id))());
+        await telling(async () => taskSpec.cancel!(id))();
       }))),
       update: (id, inputResponses, raw) => asking("update", () => withContext(raw, () => runAs(`${name}'s update`, effect, async () => {
         if (!taskSpec.update) throw new ToolError(`${name} takes no answers.`);
-        await (effect === "read" ? taskSpec.update(id, inputResponses) : taskSpec.changing(async () => taskSpec.update!(id, inputResponses))());
+        await telling(async () => taskSpec.update!(id, inputResponses))();
       }))),
     });
   }
@@ -825,7 +826,8 @@ function tool(
         if (settled !== true) return settled;
       }
       raw.mcpReq.signal.throwIfAborted();
-      const returned = await withContext(raw, () => runAs(name, effect, async () => run(...given(input, received))));
+      const args = given(input, received);
+      const returned = await withContext(raw, () => runAs(name, effect, telling(async () => run(...args))));
       if (!taskSpec) return await withContext(raw, () => render(returned));
       if (typeof returned !== "string" || !returned) throw new Error(`${name} is a task, so start must return a non-empty task id`);
       return declaresTasksExtension(raw) ? created(name, returned) : await holdTask(returned, raw);
@@ -973,7 +975,6 @@ export class App implements McpHttpHandler {
       setTimeout(() => { resting = false; if (missed) this.changed(); }, 250).unref();
       this.notify.resourceUpdated(CHANGES);
     };
-    const changing = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => after(() => run(...args), this.changed);
     const trackFiles = (name: string, { maxInlineBytes }: Signature) => {
       if (!maxInlineBytes) return;
       const encoded = 4 * Math.ceil(maxInlineBytes / 3);
@@ -987,14 +988,15 @@ export class App implements McpHttpHandler {
     const declareTool = <R>(read: boolean, run: (...args: unknown[]) => R, options: Declaration, task?: Pick<TaskDeclaration, "status" | "cancel" | "update">) => {
       const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
       const [name, signature] = signatureHere();
-      const register = tool(name, effect, read ? run : changing(async (...args: unknown[]) => run(...args)), options, signature, page, confirmed, closing.signal, task && { ...task, changing, tasks });
+      const telling = <A extends unknown[], T>(run: (...args: A) => T) => (read ? run : (...args: A): T => after(() => run(...args), this.changed));
+      const register = tool(name, effect, run, options, signature, page, confirmed, closing.signal, telling, task && { ...task, tasks });
       trackFiles(name, signature);
       register(first);
       if (options.confirm) asking.add(name);
       tools.set(name, register);
       const invoke = <A extends unknown[], T>(run: (...args: A) => T) => (...args: A): T => {
         checkCall(name, effect);
-        return runAs(name, effect, () => (read ? run : changing(run))(...args));
+        return runAs(name, effect, () => telling(run)(...args));
       };
       const direct = (...args: unknown[]): R => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
