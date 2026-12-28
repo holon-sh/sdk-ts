@@ -22,7 +22,7 @@ import { fileFromResult } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type Event, type EventSource, type EventSubscribeOptions, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Task, type TaskState, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CHANGES, TAKEN, textOf, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { ToolCallError } from "./protocol.js";
@@ -172,16 +172,11 @@ function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run:
 }
 
 // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
-function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Exclude<Effect, "read"> | undefined {
-  if (readOnlyHint || (readOnlyHint ?? destructiveHint) === undefined) return undefined;
-  return destructiveHint === false ? "write" : "destructive";
+function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effect {
+  return readOnlyHint ? "read" : destructiveHint === false ? "write" : "destructive";
 }
 
 const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
-
-function cancelEffect({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effect {
-  return readOnlyHint ? "read" : destructiveHint === false ? "write" : "destructive";
-}
 
 const HEADER_MISMATCH = -32020;
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
@@ -194,8 +189,9 @@ function tools(link: Link, contract: Contract | null) {
     const label = `${name}.${request.name}`;
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${label}.`);
-    const effect = effectOf(contract?.annotations?.[request.name]);
-    if (effect) checkCall(label, effect);
+    const hints = contract?.annotations?.[request.name];
+    // A tool whose annotations say nothing of its effect is called without a check.
+    if ((hints?.readOnlyHint ?? hints?.destructiveHint) !== undefined) checkCall(label, effectOf(hints));
     const starting = acceptTask ? new TasksClientExtension() : undefined;
     const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
@@ -243,7 +239,7 @@ function tools(link: Link, contract: Contract | null) {
     const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
     const targets = [encoded, toolName].filter(each => each !== undefined);
     if (!targets.length) checkCall(`${name}.tasks/cancel`, "destructive");
-    for (const target of targets) checkCall(`${name}.${target}`, cancelEffect(contract?.annotations?.[target]));
+    for (const target of targets) checkCall(`${name}.${target}`, effectOf(contract?.annotations?.[target]));
     return withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts));
   };
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({

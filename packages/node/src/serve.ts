@@ -25,7 +25,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import mime from "mime";
-import { callerIdentifier, type Caller } from "./context.js";
+import { callerOf } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
 
@@ -264,22 +264,12 @@ const tokenForm = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
 const isString = (value: unknown): value is string => typeof value === "string";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function parseCallerHeader(raw: string): Caller | undefined {
-  const [session, app, extra] = raw.split("/");
-  if (extra !== undefined || !session || !app) return undefined;
-  try {
-    return { app, session, identifier: callerIdentifier(app, session) };
-  } catch (error) {
-    if (error instanceof RangeError) return undefined;
-    throw error;
-  }
-}
-
 function admit(req: IncomingMessage): { token: string; authenticated: boolean; authInfo?: AuthInfo; expiresAt?: number } | undefined {
   const tokens = req.headersDistinct["txn-token"] ?? [];
   const callers = req.headersDistinct["x-holon-caller"] ?? [];
   if (tokens.length > 1 || callers.length > 1) return undefined;
-  const caller = callers.length ? parseCallerHeader(callers[0]!) : undefined;
+  const [session, app, extra] = callers[0]?.split("/") ?? [];
+  const caller = extra === undefined && session && app ? callerOf(app, session) : undefined;
   if (callers.length && !caller) return undefined;
   const [token = ""] = tokens;
   const read = tokens.length ? readToken(token) : {};
