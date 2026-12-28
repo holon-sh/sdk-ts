@@ -34,8 +34,9 @@ export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
 export type ElicitHandler = (params: ElicitRequestParams) => ElicitResult | undefined | Promise<ElicitResult | undefined>;
 
 /**
- * Options of any call: `signal` ends it, `headers` go with it, and `timeout` limits it, in milliseconds. A call without a
- * timeout waits for its answer for as long as it takes, and progress from the server restarts a timeout.
+ * Options of any call: `signal` ends it, `headers` go with it, and `timeout` limits the wait for an answer, in milliseconds.
+ * A call without a timeout waits for as long as it takes, and progress from the server restarts a timeout. A call of a task
+ * asks again until the task ends, so to limit all of that, pass a `signal` such as `AbortSignal.timeout(60_000)`.
  *
  * @category Calling other apps
  */
