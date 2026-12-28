@@ -50,14 +50,12 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
   const sent = new Map<unknown, FileInput>();
   for (const [place, file] of files) {
     const name = "name" in file && typeof file.name === "string" ? baseName(file.name) : undefined;
-    const { digest, data } = ready ? await encodeFile(file) : {};
     sent.set(place, {
       id: `file-${sent.size + 1}`,
-      ...(name !== undefined && { name }),
+      name,
       mimeType: file.type || "application/octet-stream",
       size: file.size,
-      ...(digest !== undefined && { digest: { algorithm: "sha-256", value: digest } }),
-      ...(data !== undefined && { data }),
+      ...(ready && await encodeFile(file)),
     });
   }
   return { args: JSON.parse(json, (_key, value: unknown) => sent.get(value) ?? value) as Record<string, unknown>, ready };
