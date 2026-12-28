@@ -66,7 +66,7 @@ export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, As
   close(): Promise<void>;
 }
 
-const mintToken = (principal: Pick<Principal, "subject"> & Partial<Principal>): string => {
+const mintToken = (principal: NonNullable<TestOptions["principal"]>): string => {
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const body = {
     sub_id: { format: "iss_sub", iss: principal.issuer ?? "https://issuer.test", sub: principal.subject },
@@ -84,21 +84,14 @@ const mintToken = (principal: Pick<Principal, "subject"> & Partial<Principal>): 
  */
 export async function testApp(app: App["default"], { principal, caller }: TestOptions = {}): Promise<TestApp> {
   if (caller) callerIdentifier(caller.app, caller.session);
-  const admitted = {
-    ...(principal && { "txn-token": [mintToken(principal)] }),
-    ...(caller && { "x-holon-caller": [`${caller.session}/${caller.app}`] }),
-  };
-  const http = createServer({ maxHeaderSize: 65536 }, req => {
-    const subject = req.headersDistinct["x-holon-subject"]?.[0]?.trim();
-    const actor = req.headersDistinct["x-holon-actor"]?.[0]?.trim();
-    if (subject) {
-      req.headersDistinct["txn-token"] = [mintToken({ subject, issuer: principal?.issuer, clientId: principal?.clientId, ...(actor && { actor: { sub: actor } }) })];
-    } else if (!req.headersDistinct["txn-token"] && !req.headersDistinct["x-holon-caller"] && admitted["txn-token"]) {
-      req.headersDistinct["txn-token"] = admitted["txn-token"];
-    }
-    if (!req.headersDistinct["x-holon-caller"] && admitted["x-holon-caller"]) {
-      req.headersDistinct["x-holon-caller"] = admitted["x-holon-caller"];
-    }
+  const token = principal && [mintToken(principal)];
+  const from = caller && [`${caller.session}/${caller.app}`];
+  const http = createServer({ maxHeaderSize: 65536 }, ({ headersDistinct: headers }) => {
+    const subject = headers["x-holon-subject"]?.[0]?.trim();
+    const actor = headers["x-holon-actor"]?.[0]?.trim();
+    if (subject) headers["txn-token"] = [mintToken({ subject, issuer: principal?.issuer, clientId: principal?.clientId, ...(actor && { actor: { sub: actor } }) })];
+    else if (token && !headers["x-holon-caller"]) headers["txn-token"] ??= token;
+    if (from) headers["x-holon-caller"] ??= from;
   });
   http.on("request", handle({ default: app }, { platform: true }));
   http.listen(0, "127.0.0.1").unref();
