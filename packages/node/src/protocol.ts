@@ -180,6 +180,7 @@ export class ToolError extends Error {
 export type TaskState<T> =
   | { status: "working"; message?: string; value?: T }
   | { status: "completed"; value: T }
+  | { status: "input_required"; inputRequests: InputRequests; message?: string; value?: T }
   | { status: "failed"; message: string }
   | { status: "cancelled" };
 

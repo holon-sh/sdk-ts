@@ -438,6 +438,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (kind === "task") {
       checkCalls(`${name}'s status`, "read", answer.body);
       checkCalls(`${name}'s cancel`, effect, memberCallback(arg0, arg0Type, "cancel").body);
+      checkCalls(`${name}'s update`, effect, memberCallback(arg0, arg0Type, "update").body);
     }
     for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(opts, optsType, hook).body);
 

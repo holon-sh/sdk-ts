@@ -26,8 +26,12 @@ export function taskHandle(
     }
     if (task.status === "failed") return { state: { status: "failed", message: task.error.message }, error: failedCall(link.name, tool, task.error.message, task.error.data) };
     if (task.status === "cancelled") return { state: { status: "cancelled" }, error: failedCall(link.name, tool, `${link.name}.${tool}: the task was cancelled`) };
-    if (task.status === "input_required") throw new ToolCallError(link.name, tool, { resultType: "input_required", inputRequests: task.inputRequests });
-    return { state: { status: "working", ...(task.statusMessage !== undefined && { message: task.statusMessage }) } };
+    const message = task.statusMessage !== undefined && { message: task.statusMessage };
+    if (task.status === "input_required") {
+      const { inputRequests } = task;
+      return { state: { status: "input_required", inputRequests, ...message }, error: new ToolCallError(link.name, tool, { resultType: "input_required", inputRequests }) };
+    }
+    return { state: { status: "working", ...message } };
   };
   return Object.freeze({
     id,
