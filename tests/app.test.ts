@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, context, getContext, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskState } from "holon-sh";
+import { App, ask, context, getContext, newTaskId, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskId, type TaskState } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -476,19 +476,14 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
 }, { destructive: false });
 /** Clear the stock. */
 const clear = stockroom.fn.write((): void => { stock = 0; });
+interface Job { job_id: TaskId; state: TaskState }
+const job = (): Job => ({ job_id: newTaskId("app_shop"), state: { status: "working" } });
+/** Look at a job. */
+const findJob = stockroom.fn.read((_: { job_id: TaskId }): Job | null => null);
 /** Export stock asynchronously. */
-const exportStock = stockroom.task.write({
-  destructive: false,
-  start: (): string => "exp-1",
-  status: (): TaskState<void> => ({ status: "working" }),
-  cancel: (): void => {},
-});
+const exportStock = stockroom.task(stockroom.fn.write(job, { destructive: false }), { get: findJob });
 /** Read-only scan task. */
-const scanStock = stockroom.task.read({
-  start: (): string => "scan-1",
-  status: (): TaskState<void> => ({ status: "working" }),
-  cancel: (): void => {},
-});
+const scanStock = stockroom.task(stockroom.fn.read(job), { get: findJob });
 
 const stocked = (["reserve", "clear", "exportStock", "scanStock"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
 const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
@@ -509,6 +504,8 @@ const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string)
   { catalog: { endpoint }, vague: { endpoint } },
 );
 let apps: ReturnType<typeof bind>;
+/** The server, which knows no such task, is asked. */
+const reached = (asked: Promise<void>): Promise<void> => assert.rejects(asked, { code: -32602 });
 const counter = new App(about);
 /** Say what an order would be. */
 const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
@@ -523,13 +520,13 @@ const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.
 /** Stop a write task by the id of a read task (never downgrades). */
 const stopDowngradedTask = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
 /** Stop a read task by an id that Holon did not make, though it looks like one (reaches the server). */
-const stopOpaqueTask = counter.fn.read(async (): Promise<void> => assert.rejects(apps.catalog.scanStock.task("job:123:1").cancel(), { code: -32602, message: /Task not found/ }));
+const stopOpaqueTask = counter.fn.read(async (): Promise<void> => reached(apps.catalog.scanStock.task("job:123:1").cancel()));
 /** Stop a task whose annotations omit readOnly/destructive hints (stays destructive). */
 const stopAmbiguousTask = counter.fn.write(async (): Promise<void> => apps.vague.tasks.cancel(`exportStock:${Date.now()}:exp-1`), { destructive: false });
 /** Stop a read task from a read (allowed). */
-const stopReadTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
+const stopReadTask = counter.fn.read(async (): Promise<void> => reached(apps.catalog.scanStock.task(`scanStock:${Date.now()}:scan-1`).cancel()));
 /** Stop a non-destructive write task from a non-destructive write (allowed). */
-const stopWriteTask = counter.fn.write(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel(), { destructive: false });
+const stopWriteTask = counter.fn.write(async (): Promise<void> => reached(apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel()), { destructive: false });
 /** Stop a destructive task from a non-destructive write (refused). */
 const stopDestructiveTask = counter.fn.write(async (): Promise<void> => apps.catalog.tasks.cancel(`clear:${Date.now()}:1`), { destructive: false });
 /** Order everything. */
@@ -578,7 +575,7 @@ test("a function calls only tools and task cancellations of its own effect or we
   }
   const why = "refusals is declared read and called catalog.reserve, which is not read-only";
   assert.deepEqual(await call(refusals), { heard: [why, why, why] });
-  // Cancelling a read task from a read, and a non-destructive write task from a non-destructive write, both succeed!
+  // Cancelling a read task from a read, and a non-destructive write task from a non-destructive write, both reach the server!
   await call(stopReadTask);
   await call(stopOpaqueTask);
   await call(stopWriteTask);
@@ -750,7 +747,8 @@ const signatures = {
   ping: { description: "Ping.", outputSchema },
   pong: { description: "Pong.", outputSchema },
   drop: { description: "Drop." },
-  runJob: { description: "Run job.", task: true, outputSchema },
+  findJob: { description: "Find job.", inputSchema: { type: "object", properties: { id: { type: "string", "x-holon-task-id": true } }, required: ["id"] }, outputSchema },
+  runJob: { description: "Run job.", outputSchema },
   rang: { description: "Rang.", event: true, outputSchema: rowSchema },
 };
 const about = { name: "a", version: "1", description: "a" };
@@ -766,13 +764,14 @@ async function evaluate(file) {
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
     export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
-    export const runJob = app.task.write({ start: () => "1", status: () => ({ status: "completed", value: { ok: true } }) });
+    export const findJob = app.fn.read(() => null);
+    export const runJob = app.task(app.fn.write(() => ({ ok: true })), { get: findJob });
     export const rang = app.event({ now: () => null, poll: () => [] });
   \`, { identifier: pathToFileURL(file).href });
   await server.link(() => new SyntheticModule(Object.keys(holon), function () { for (const name in holon) this.setExport(name, holon[name]); }));
   await server.evaluate();
   await server.namespace.default.createServer().close();
-  assert.deepEqual(["ping", "pong", "drop", "runJob", "rang"].map(name => server.namespace[name].name), ["ping", "pong", "drop", "runJob", "rang"]);
+  assert.deepEqual(["ping", "pong", "drop", "findJob", "runJob", "rang"].map(name => server.namespace[name].name), ["ping", "pong", "drop", "findJob", "runJob", "rang"]);
 }
 await evaluate("server.ts");
 const { getCallSites } = util;

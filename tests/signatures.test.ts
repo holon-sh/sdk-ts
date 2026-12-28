@@ -20,13 +20,35 @@ function project(t: TestContext, files: Record<string, string | object>): string
 }
 
 const imports = `
-import { App, type Accept, type Caller, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type File as HolonFile, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type MaxSize, type Minimum, type MinItems, type MinLength, type Pattern, type Principal, type TaskState } from "holon-sh";
+import { App, type Accept, type Caller, type Context, type ExclusiveMaximum, type ExclusiveMinimum, type File as HolonFile, type Format, type Integer, type Json, type Maximum, type MaxItems, type MaxLength, type MaxSize, type Minimum, type MinItems, type MinLength, type Pattern, type Principal, type TaskId, type TaskState } from "holon-sh";
 `;
 const made = `new App({ name: "com.example/app", version: "0.1.0", description: "An app" })`;
 
 const sent = (properties: object, required = Object.keys(properties)) => ({ type: "object", properties, ...(required.length && { required }) });
 const object = (properties: object, required?: string[]) => ({ ...sent(properties, required), additionalProperties: false });
 const value = (result: object) => ({ outputSchema: sent({ result }), value: true });
+
+const taskId = { type: "string", "x-holon-task-id": true };
+const asked = {
+  export_id: taskId,
+  question_id: { type: "string", description: "The ID of the question, from the job's state." },
+  question: { type: "string", description: "The question, word for word. A person answers it, not you." },
+};
+const size = { width: { type: "integer", maximum: 9, description: "How wide." }, unit: { type: "string", enum: ["cm", "in"] } };
+const asking = { status: { const: "input_required" }, question: { type: "string", description: "What the person is asked." }, id: { type: "string", description: "Tells this question from every other one of the job." } };
+const text = { type: "string" };
+const job = sent({
+  export_id: taskId,
+  store: text,
+  state: { anyOf: [
+    sent({ status: { const: "working" }, message: text }, ["status"]),
+    sent({ status: { const: "completed" } }),
+    sent({ status: { const: "failed" }, message: text }),
+    sent({ status: { const: "cancelled" } }),
+    sent({ ...asking, update: text }, ["status", "question", "id"]),
+    sent({ ...asking, url: text }),
+  ] },
+});
 
 test("derive reads functions, tasks, and events with every constraint, named type, NoInfer unwrapping, union/recursive rows, and aliased declarators", t => {
   const root = project(t, {
@@ -38,7 +60,7 @@ export const ping = read((): string => "ok");
 export const updates = source({ now: () => null, poll: ({ store }: { store: string }, since: string | null): { id: string; store: string }[] => [{ id: since ?? "1", store }] });
 `,
     "tools.ts": `
-import type { Caller, TaskState } from "holon-sh";
+import type { Caller, Format, Integer, Maximum, MaxLength, TaskId, TaskState } from "holon-sh";
 import { app, fn, task, event } from "./app.ts";
 interface Row { flags: Record<string, boolean> }
 interface Tree { id: string; next?: Tree }
@@ -56,12 +78,25 @@ const removing = fn.write(remove);
 function wipe(input?: { all: boolean }): void {}
 /** Wipe every row. */
 export const wiping = app.fn.write(wipe), /** Say hello. */ hello = app.fn.read(timed((): string => "hello"));
+interface Export { export_id: TaskId; store: string; state: TaskState }
+type Drive = "c" | "d";
+interface Size { /** How wide. */ width: number & Integer & Maximum<9>; unit?: "cm" | "in" }
+/** Look at an export. */
+export const get_export = fn.read(({ export_id }: { export_id: TaskId }): Export | null => null);
 /** Export rows. */
-export const exporting = task.write({
-  destructive: false,
-  start: async ({ store }: { store: NoInfer<string> }): Promise<string> => store,
-  status: async (): Promise<TaskState<{ csv: string }> | null> => null,
-});
+export const exporting = task(fn.write(async ({ store }: { store: NoInfer<string> }): Promise<Export> => { throw store; }, { destructive: false }), { get: get_export });
+/** Approve an export. */
+export const approving = exporting.update((_job, { ok }: { ok: boolean }): void => void ok);
+/** Pick a drive. */
+export const picking = exporting.update((_job, { drive }: { /** Where to. */ drive: Drive | null }): void => void drive);
+/** Say when. */
+export const timing = exporting.update((_job, { day }: { day: (string & Format<"date"> & MaxLength<10>) | null }): void => void day);
+/** Measure it. */
+export const sizing = exporting.update((_job, { size }: { size: Size | null }): void => void size);
+/** Stop an export. */
+export const stopping = exporting.cancel((): void => {});
+/** Get an export's rows. */
+export const collecting = exporting.result(({ store }): { csv: string } => ({ csv: store }));
 /** Row added. */
 export const added = event({
   now: async ({ store }: { store: string }): Promise<number | null> => store.length,
@@ -122,7 +157,14 @@ export default app;
     removing: { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) },
     wiping: { description: "Wipe every row.", inputSchema: object({ all: { type: "boolean" } }) },
     hello: { description: "Say hello.", ...value({ type: "string" }) },
-    exporting: { description: "Export rows.", task: true, inputSchema: object({ store: { type: "string" } }), outputSchema: sent({ csv: { type: "string" } }) },
+    get_export: { description: "Look at an export.", inputSchema: object({ export_id: taskId }), outputSchema: { ...sent({ result: { anyOf: [{ type: "null" }, { $ref: "#/$defs/Export" }] } }), $defs: { Export: job } }, value: true },
+    exporting: { description: "Export rows.", inputSchema: object({ store: { type: "string" } }), outputSchema: job },
+    approving: { description: "Approve an export.", inputSchema: object({ ...asked, ok: { type: "boolean" } }), ...value({ type: "string" }), answer: { name: "ok", whole: false, form: { type: "object", properties: {} } } },
+    picking: { description: "Pick a drive.", inputSchema: object({ ...asked, drive: { description: "Where to.", anyOf: [{ type: "string", enum: ["c", "d"] }, { type: "null" }] } }), ...value({ type: "string" }), answer: { name: "drive", whole: false, form: { type: "object", properties: { drive: { description: "Where to.", type: "string", enum: ["c", "d"] } }, required: ["drive"] } } },
+    timing: { description: "Say when.", inputSchema: object({ ...asked, day: { anyOf: [{ type: "null" }, { type: "string", format: "date", maxLength: 10 }] } }), ...value({ type: "string" }), answer: { name: "day", whole: false, form: sent({ day: { type: "string", format: "date", maxLength: 10 } }) } },
+    sizing: { description: "Measure it.", inputSchema: { ...object({ ...asked, size: { anyOf: [{ type: "null" }, { $ref: "#/$defs/Size" }] } }), $defs: { Size: object(size, ["width"]) } }, ...value({ type: "string" }), answer: { name: "size", whole: true, form: sent(size, ["width"]) } },
+    stopping: { description: "Stop an export.", inputSchema: object({ export_id: taskId }), ...value({ type: "string" }) },
+    collecting: { description: "Get an export's rows.", inputSchema: object({ export_id: taskId }), outputSchema: sent({ csv: { type: "string" } }) },
     added: { description: "Row added.", event: true, inputSchema: object({ store: { type: "string" } }), outputSchema: sent({ id: { type: "number" }, store: { type: "string" } }) },
     changed: { description: "Union event rows with now omitting input.", event: true, inputSchema: object({ store: { type: "string" } }), outputSchema: { type: "object", anyOf: [sent({ id: { type: "string" }, kind: { const: "a" } }), sent({ id: { type: "number" }, kind: { const: "b" } })] } },
     walked: { description: "Recursive event rows with no input.", event: true, outputSchema: { type: "object", $ref: "#/$defs/Tree", $defs: { Tree: sent({ id: { type: "string" }, next: { $ref: "#/$defs/Tree" } }, ["id"]) } } },
@@ -273,7 +315,7 @@ const refusals: [declared: string, ...why: string[]][] = [
 test("derive refuses, by place, everything that it cannot describe, including task and event effect violations", t => {
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
-    "tools.ts": `import type { TaskState } from "holon-sh"; import { app } from "./app.ts";
+    "tools.ts": `import type { TaskId, TaskState } from "holon-sh"; import { app } from "./app.ts";
 /** Change a row. */
 export const change = app.fn.write((): void => {});
 /** Change it again. */
@@ -285,13 +327,17 @@ export const peek = app.fn.read((): void => {
 });
 /** Add a row. */
 export const add = app.fn.write((): void => change(), { destructive: false });
+interface Job { job_id: TaskId; state: TaskState }
+/** Look at a job. */
+export const look = app.fn.read((_: { job_id: TaskId }): Job | null => null);
 /** Bad task effects. */
-export const badTask = app.task.write({
-  destructive: false,
-  start: (): string => { change(); return "1"; },
-  status: (): TaskState<void> => { add(); return { status: "working" }; },
-  cancel: (): void => { change(); },
-});
+export const badTask = app.task(app.fn.write((): Job => { change(); throw 0; }, { destructive: false }), { get: look });
+/** Bad update effects. */
+export const badUpdate = badTask.update((_job, { ok }: { ok: boolean }): void => { if (ok) change(); });
+/** Bad cancel effects. */
+export const badCancel = badTask.cancel((): void => { change(); });
+/** Bad result effects. */
+export const badResult = badTask.result((): string => { add(); return ""; });
 /** Bad event effects. */
 export const badEvent = app.event({
   now: (): null => { add(); return null; },
@@ -336,8 +382,24 @@ const second = app.fn.read(((input: { a: string }, ctx: Context): void => {}) as
 const undocumented = app.fn.read((): void => {});
 /** Have a name that no tool can have. */
 const $price = app.fn.read((): void => {});
-/** Return whatever its task holds. */
-const loose = app.task.write({ start: (): string => "1", status: () => ({ status: "completed", value: limits }) });
+interface Job { job_id: TaskId; state: TaskState }
+/** Look at a job. */
+const look = app.fn.read((_: { job_id: TaskId }): Job | null => null);
+const begin = app.fn((): Job => { throw 0; });
+/** Be started elsewhere. */
+const apart = app.task(begin, { get: look });
+/** Start. */
+const job = app.task(app.fn((): Job => { throw 0; }), { get: look });
+/** Return whatever its job holds. */
+const loose = job.result(() => limits);
+/** Take what a form can't ask for. */
+const listing = job.update((_job, { all }: { all: string[] | null }): void => void all), /** Take what has no fields. */ mapping = job.update((_job, { all }: { all: Record<string, string> | null }): void => void all);
+/** Take what a form can't ask for, in a part. */
+const nesting = job.update((_job, { at }: { at: { code: string & Pattern<"^a">; ok: boolean } | null }): void => void at);
+/** Take one of two types. */
+const either = job.update((_job, { it }: { it: string | number | null }): void => void it);
+/** Take an answer without its type. */
+const untyped = job.update((_job, { it }) => void it);
 /** Return an untyped event poll. */
 const looseEvent = app.event({ now: () => null, poll: () => [{ id: 1 }] });
 ${reserved.map(name => `/** Have a name that a client gives another meaning. */\nconst ${name} = app.fn.read((): void => {});`).join("\n")}
@@ -350,21 +412,29 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
       `${join(root, "tools.ts")}:8: peek is declared read and called each, which may be destructive`,
       `${join(root, "tools.ts")}:9: peek is declared read and called change, which may be destructive`,
       `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:16: badTask is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:17: badTask's status is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:18: badTask's cancel is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:22: badEvent's now is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:23: badEvent is declared read and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:17: badTask is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:19: badUpdate is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:21: badCancel is declared destructive: false and called change, which may be destructive`,
+      `${join(root, "tools.ts")}:23: badResult is declared read and called add, which is not read-only`,
+      `${join(root, "tools.ts")}:26: badEvent's now is declared read and called add, which is not read-only`,
+      `${join(root, "tools.ts")}:27: badEvent is declared read and called change, which may be destructive`,
     ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
       "16: second: app.fn.read takes one function of (input?: { ... })",
       "18: undocumented: needs a doc comment",
       "20: $price: is not a name a function can have",
-      "22: loose result: write an explicit return type on status",
-      "24: looseEvent event: write an explicit return type on poll",
-      ...reserved.map((name, index) => `${26 + 2 * index}: ${name}: is not a name a function can have`),
-      ...refusals.flatMap(([, ...why], index) => why.map(line => `${26 + 2 * (reserved.length + index)}: r${index} ${line}`)),
+      "24: begin: needs a doc comment",
+      "26: app.task takes an app.fn(...) that is written in its place, so that the task's const names it",
+      "30: loose result: write an explicit return type",
+      "32: listing input.all: a form can't ask for it: MCP's forms hold text, numbers, and yes or no",
+      "32: mapping input.all: a form can't ask for it",
+      "34: nesting input.at.code: a form can't ask for it",
+      "36: either input.it: an answer is a boolean, or a type or null, which it is when the person declines",
+      "38: untyped: takes the job and one named answer, with its type written",
+      "40: looseEvent event: write an explicit return type on poll",
+      ...reserved.map((name, index) => `${42 + 2 * index}: ${name}: is not a name a function can have`),
+      ...refusals.flatMap(([, ...why], index) => why.map(line => `${42 + 2 * (reserved.length + index)}: r${index} ${line}`)),
     ].map(line => `${join(root, "server.ts")}:${line}`)],
   ] as const) {
     assert.throws(() => derive(join(root, file)), ({ message }: Error) => {
@@ -433,7 +503,7 @@ test("a function, task, or event that its app cannot run is refused at its line"
     ["it = app.event({ now: () => null, poll: (): ({ id: string } | { name: string })[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): string[] => [] })", /each row must be an object with a required id/],
     ["it = app.event({ now: () => null, poll: (): { id: string }[] => [], extra: 1 })", /it: app\.event has no option extra/],
-    ["it = app.task.read({ start: (): string => '1', status: (): TaskState<void> => ({ status: 'working' }), destructive: false })", /it: app\.task\.read has no option destructive/],
+    ["it = app.task(app.fn((): Job => job), { get: before as never })", /app\.task needs the get that finds a job by its id/],
     ["it = app.fn.read(before)", /it: before is already declared/],
     ["it = app.fn.read.call(app, (): void => {}), /** Be next. */ next = app.fn.read((): void => {})", /declares an entry that was not read from its types/],
     ["shared = app.fn.read((): void => {})", /Tool shared is already registered/],
@@ -446,7 +516,7 @@ export const app = new App({ name: "a", version: "1", description: "An app", han
 /** Be shared. */
 export const shared = app.fn.read((): void => {});
 `,
-    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, MaxSize, TaskState } from "holon-sh";
+    ...Object.fromEntries(cases.map(([declared], index) => [`case${index}.ts`, `import type { Context, MaxSize } from "holon-sh";
 import { app, shared as before } from "./app.ts";
 /** Be refused. */
 export const ${declared};

@@ -46,12 +46,15 @@ export function readServerDefaults(file: string): ServerDefaults | undefined {
   return Object.fromEntries(SERVER_FIELDS.filter(field => typeof written[field] === "string").map(field => [field, written[field]]));
 }
 
+type Kind = "fn" | "event" | "update" | "cancel" | "result";
 type TypeScript = { api: typeof Api; ast: typeof Ast };
 
 const HOME = "holon-sh";
 const VALID_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), "prototype", ...Object.keys(TAKEN)]);
 const DEEPEST = 64;
+/** The keyword that marks the id of a task in a signature. Callers don't see it. */
+export const TASK_ID = "x-holon-task-id";
 const PLATFORM_FILE = /(?:^|[/\\])(?:lib\.(?:dom|webworker)(?:\.[^/\\]+)?\.d\.ts|@types[/\\]node[/\\]buffer\.d\.ts|undici-types[/\\]file\.d\.ts)$/;
 
 const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => JsonSchemaType & Partial<FileRules> }> = {
@@ -64,6 +67,7 @@ const CONSTRAINTS: Record<string, { on: string; schema: (values: string[]) => Js
   ] as const).map(([key, on, pick]) => [key, { on, schema: (values: string[]) => ({ [key]: pick(...values.map(Number)) }) }])),
   integer: { on: "number", schema: () => ({ type: "integer" }) },
   accept: { on: "file", schema: accept => ({ accept }) },
+  taskId: { on: "string", schema: () => ({ [TASK_ID]: true }) as JsonSchemaType },
   format: { on: "string", schema: ([format, ...others]) => { if (others.length) throw new Error(`conflicting string formats: ${[format, ...others].join(", ")}`); return { format }; } },
   pattern: { on: "string", schema: patterns => (patterns.forEach(pattern => new RegExp(pattern, "u")), patterns.length === 1 ? { pattern: patterns[0] } : { allOf: patterns.map(pattern => ({ pattern })) }) },
 };
@@ -102,6 +106,14 @@ function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchema
   if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, next));
   return schema.type === "object" && Boolean(schema.required?.includes("id")) && isTextOrNumber(schema.properties?.id);
 }
+
+// https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#requested-schema
+const FORM_TYPES = ["string", "number", "integer", "boolean"];
+const FORM_KEYWORDS = ["type", "description", "enum", "minLength", "maxLength", "format", "minimum", "maximum"];
+const FORM_FORMATS = ["email", "uri", "date", "date-time"];
+const fitsForm = (field: JsonSchemaType | boolean) =>
+  typeof field === "object" && FORM_TYPES.includes(String(field.type)) && Object.keys(field).every(key => FORM_KEYWORDS.includes(key))
+  && (!field.enum || field.type === "string") && (!field.format || FORM_FORMATS.includes(field.format));
 
 const APART = 0, ALIKE = 1, MISTAKEN = 2;
 
@@ -145,6 +157,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const app = exported("App");
   const [fn, task, eventFn] = ["fn", "task", "event"].map(name => app && checker.getTypeOfPropertyOfType(app, name));
   if (!fn || !task || !eventFn) return {};
+  const followers = new Map(checker.getPropertiesOfType(exported("TaskFn")!).map(({ name, declarations }) => [name, declarations[0]]));
 
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node) => `${node.getSourceFile().fileName}:${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
@@ -388,18 +401,29 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const [inputSchema, maxInlineBytes] = objectOf(type, `${name} input`, false);
     Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
   };
+  const answerOf = (name: string, answer: string, { $defs = {}, properties = {} }: JsonSchemaType): Signature["answer"] => {
+    const { description, ...takes } = properties[answer] as JsonSchemaType;
+    const form = (properties: object, required: readonly string[]) => ({ type: "object", properties, ...(required.length && { required }) }) as NonNullable<Signature["answer"]>["form"];
+    if (takes.type === "boolean") return { name: answer, whole: false, form: form({}, []) };
+    const [given, ...others] = (takes.anyOf ?? []).filter(part => typeof part === "object" && part.type !== "null") as JsonSchemaType[];
+    if (!given || others.length) return void refuse(`${name} input.${answer}`, "an answer is a boolean, or a type or null, which it is when the person declines");
+    const held = given.$ref ? $defs[given.$ref.slice("#/$defs/".length)] as JsonSchemaType : given;
+    const whole = held.type === "object";
+    const fields = whole ? held.properties ?? {} : { [answer]: { ...(description && { description }), ...held } };
+    const unfit = Object.keys(fields).filter(field => !fitsForm(fields[field]!)).map(field => (whole ? `${answer}.${field}` : answer));
+    for (const at of Object.keys(fields).length ? unfit : [answer]) refuse(`${name} input.${at}`, "a form can't ask for it: MCP's forms hold text, numbers, and yes or no");
+    return { name: answer, whole, form: form(fields, whole ? held.required ?? [] : [answer]) };
+  };
   const describe = (call: Ast.CallExpression, expr: Ast.Expression | undefined, body: Ast.Node | undefined, name: string): string => {
     const description = [call.parent, resolvedDeclaration(expr), body].map(node => docOf(node, true)).find(Boolean);
     if (!description) refuse(name, "needs a doc comment directly above it");
     return description ?? "";
   };
 
-  function declareSignature(name: string, kind: "fn" | "task" | "event", effect: Effect, call: Ast.CallExpression): Signature | undefined {
+  function declareSignature(name: string, kind: Kind, effect: Effect, call: Ast.CallExpression, outer: Ast.CallExpression): Signature | undefined {
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
     const arg0 = call.arguments[0]!;
     const arg0Type = checker.getTypeAtLocation(arg0);
-    const opts = kind === "fn" ? call.arguments[1] : arg0;
-    const optsType = opts ? checker.getTypeAtLocation(opts) : undefined;
 
     if (kind === "event") {
       const now = memberCallback(arg0, arg0Type, "now");
@@ -425,30 +449,29 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return signature;
     }
 
-    const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
-    const primary = kind === "task" ? memberCallback(arg0, arg0Type, "start") : callback(arg0, arg0Type);
-    const answer = kind === "task" ? memberCallback(arg0, arg0Type, "status") : primary;
-    const { sig: primarySig, expr: primaryExpr, body: primaryBody } = primary;
-    if (!primarySig || !answer.sig) return void refuse(name, kind === "task" ? "app.task requires start and status functions" : `${declarator} takes one function of (input?: { ... }), with its type written`);
-    if (kind === "fn" && effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass ${declarator} an ordinary function`);
-    checkCalls(name, effect, primaryBody);
-    if (kind === "task") {
-      checkCalls(`${name}'s status`, "read", answer.body);
-      checkCalls(`${name}'s cancel`, effect, memberCallback(arg0, arg0Type, "cancel").body);
-      checkCalls(`${name}'s update`, effect, memberCallback(arg0, arg0Type, "update").body);
-    }
-    for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(opts, optsType, hook).body);
+    const declarator = kind === "fn" ? `app.fn.${effect === "read" ? "read" : "write"}` : kind;
+    const { sig, expr, body } = callback(arg0, arg0Type);
+    if (!sig) return void refuse(name, `${declarator} takes one function of (input?: { ... }), with its type written`);
+    if (effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass ${declarator} an ordinary function`);
+    checkCalls(name, effect, body);
+    const options = call.arguments[1], optionsType = options && checker.getTypeAtLocation(options);
+    for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(options, optionsType, hook).body);
 
-    const signature: Signature = { description: describe(call, primaryExpr, primaryBody, name), ...(kind === "task" && { task: true }) };
-    const params = paramsOf(primarySig);
-    if (params.length > 1) refuse(name, `${kind === "task" ? "start " : ""}takes at most one parameter (input); call context() inside the function`);
-    readInput(signature, name, params[0]);
-    const result = unwrap(brandOf(checker.getTypeAtLocation(call), "output")!);
+    const signature: Signature = { description: describe(outer, expr, body, name) };
+    const params = paramsOf(sig), type = checker.getTypeAtLocation(call);
+    if (kind === "fn" && params.length > 1) refuse(name, "takes at most one parameter (input); call context() inside the function");
+    const [answer, ...others] = kind === "update" && params[1] ? checker.getPropertiesOfType(params[1]) : [];
+    if (kind === "update" && (!answer || others.length)) return void refuse(name, "takes the job and one named answer, with its type written");
+    readInput(signature, name, kind === "fn" ? params[0] : brandOf(type, "input"));
+    if (answer && signature.inputSchema?.properties?.[answer.name]) signature.answer = answerOf(name, answer.name, signature.inputSchema);
+    const get = outer === call ? type : checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(outer.arguments[1] ?? outer), "get");
+    const made = get && brandOf(get, "output");
+    if (!made) return void refuse(name, "app.task needs the get that finds a job by its id");
+    const result = unwrap(outer === call ? made : checker.getNonNullableType(made) ?? made);
     const given = present(result);
     if (isPlatformFile(result)) signature.file = true;
-    else if (!given.every(isText) && (!ast.isFunctionLike(answer.body) || !answer.body.type)) {
-      refuse(`${name} result`, `write an explicit return type${kind === "task" ? " on status" : ""} so undeclared fields are never exposed`);
-    } else if (given.length) {
+    else if (!given.every(isText) && (!ast.isFunctionLike(body) || !body.type)) refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
+    else if (given.length) {
       const [outputSchema, , value] = objectOf(result, `${name} result`, true);
       Object.assign(signature, { outputSchema, ...(value && { value }) });
     }
@@ -456,26 +479,36 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   }
 
   const { strict = true, strictNullChecks = strict } = program.getCompilerOptions();
-  const declarators = new Map<Api.Type | undefined, ["fn" | "task" | "event", boolean]>([
+  const declarators = new Map<Api.Type | undefined, ["fn" | "event", boolean]>([
     [checker.getTypeOfPropertyOfType(fn, "read"), ["fn", true]],
     [checker.getTypeOfPropertyOfType(fn, "write"), ["fn", false]],
     [fn, ["fn", false]],
-    [checker.getTypeOfPropertyOfType(task, "read"), ["task", true]],
-    [checker.getTypeOfPropertyOfType(task, "write"), ["task", false]],
-    [task, ["task", false]],
     [eventFn, ["event", true]],
   ]);
+  const follower = ({ expression }: Ast.CallExpression, callee: Api.Type): [Kind, boolean] | undefined => {
+    if (!ast.isPropertyAccessExpression(expression)) return undefined;
+    const name = expression.name.text, meant = followers.get(name), declaration = meant && callee.getSymbol()?.declarations[0];
+    return declaration && declaration.path === meant.path && declaration.index === meant.index ? [name as Kind, name === "result"] : undefined;
+  };
   const found: Record<string, Signature> = {};
+  const wrapping = new Map<Ast.Node, Ast.CallExpression>();
   for (const [call, callee] of callsIn(source)) {
-    const matched = declarators.get(callee);
+    if (callee === task) {
+      const [start] = call.arguments;
+      if (start) wrapping.set(start, call);
+      if (!start || !ast.isCallExpression(start) || declarators.get(checker.getTypeAtLocation(start.expression))?.[0] !== "fn") refused.add(`${lineOf(call)}: app.task takes an app.fn(...) that is written in its place, so that the task's const names it`);
+      continue;
+    }
+    const matched = declarators.get(callee) ?? follower(call, callee);
     if (!matched) continue;
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     reading = call;
     const [kind, isRead] = matched;
-    const { parent: held } = call;
+    const outer = wrapping.get(call) ?? call;
+    const { parent: held } = outer;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
       const effect: Effect = isRead ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
-      const signature = declareSignature(held.name.text, kind, effect, call);
+      const signature = declareSignature(held.name.text, kind, effect, call, outer);
       if (signature) found[held.name.text] = signature;
     } else {
       refused.add(`${lineOf(call)}: a function is named by its const, so write it at the top level of the file as export const name = ${call.expression.getText()}(...)`);

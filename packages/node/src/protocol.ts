@@ -169,16 +169,15 @@ export class ToolError extends Error {
 }
 
 /**
- * Where a task is, as the `status` of an `app.task` reports it and as {@link Task.status} returns it. The `message` of a
- * working task says how far it is, and that of a failed one why, as a `ToolError` does. `value` is what callers get.
- * A client without MCP's tasks gets that of a working task at once, so it should hold the id to ask again with.
+ * Where a task of another app is, as {@link Task.status} returns it. The `message` of a working task says how far it is,
+ * that of a failed one why, and that of one that waits what it waits for. `value` is what a plain call returns.
  *
  * @category Tasks
  */
-export type TaskState<T> =
-  | { status: "working"; message?: string; value?: T }
+export type TaskProgress<T> =
+  | { status: "working"; message?: string }
   | { status: "completed"; value: T }
-  | { status: "input_required"; inputRequests: InputRequests; message?: string; value?: T }
+  | { status: "input_required"; inputRequests: InputRequests; message?: string }
   | { status: "failed"; message: string }
   | { status: "cancelled" };
 
@@ -191,10 +190,13 @@ export type TaskState<T> =
 export interface Task<Out> {
   /** The task's id, to keep and give to the function's `task` later. */
   readonly id: string;
-  /** Asks once, without waiting. Resolves to `TaskState<Out>` including `"failed"` and `"cancelled"`. */
-  readonly status: (options?: CallOptions) => Promise<TaskState<Out>>;
-  /** Waits for the task to end and resolves to its result. Throws `ToolCallError` when failed or cancelled, and MCP's `ProtocolError` when unknown. */
-  readonly result: (options?: CallOptions) => Promise<Out>;
+  /** Asks once, without waiting. Resolves to `TaskProgress<Out>` including `"failed"` and `"cancelled"`. */
+  readonly status: (options?: CallOptions) => Promise<TaskProgress<Out>>;
+  /**
+   * Waits for the task to end and resolves to its result. `elicit` answers what the task asks until then. Throws
+   * `ToolCallError` when failed or cancelled, or when it asks what nobody answers, and MCP's `ProtocolError` when unknown.
+   */
+  readonly result: (options?: ToolCallOptions) => Promise<Out>;
   /** Asks the app to stop the work, which it may do later or not at all. */
   readonly cancel: (options?: CallOptions) => Promise<void>;
 }
@@ -397,8 +399,11 @@ export interface Protocol<S extends Server> {
   readonly tools: {
     /** Every tool that the server lists now. */
     readonly list: (options?: CallOptions) => Promise<ListedTool[]>;
-    /** Calls a tool by its name and returns the whole result, where the tool's function would throw for a refusal. */
-    readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<Of<S["outputs"], K>>>;
+    /**
+     * Calls a tool by its name and returns the whole result, where the tool's function would throw for a refusal. A function
+     * declared with `app.task` answers with its job, which may still go on.
+     */
+    readonly call: <K extends keyof S["inputs"] & string>(request: CallRequest<K, S["inputs"][K]>, options?: ToolCallOptions) => Promise<ToolResult<K extends Marked<S, "tasks"> ? unknown : Of<S["outputs"], K>>>;
     /** Builds a call to a tool as data, by the tool's name. */
     readonly prepare: <K extends keyof S["inputs"] & string>(request: { name: K; arguments: AsData<S["inputs"][K]> }) => ToolCall;
   };
