@@ -974,7 +974,7 @@ export class App implements McpHttpHandler {
       setTimeout(() => { resting = false; if (missed) this.changed(); }, 250).unref();
       this.notify.resourceUpdated(CHANGES);
     };
-    const changing = (run: Run): Run => (...args) => after(() => run(...args), this.changed);
+    const changing = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A): R => after(() => run(...args), this.changed);
     const trackFiles = (name: string, { maxInlineBytes }: Signature) => {
       if (!maxInlineBytes) return;
       const encoded = 4 * Math.ceil(maxInlineBytes / 3);
@@ -984,63 +984,54 @@ export class App implements McpHttpHandler {
       if (needed > maxBody) handlers.unshift(served({ bus: this.bus, maxRequestBodySize: (maxBody = needed) }));
     };
 
-    const registerEntry = (name: string, register: (server: McpServer) => void, signature: Signature, hasConfirm: boolean) => {
+    /** Adds the tool of the function or task whose `run` is being declared, and returns the ways to call it from the app's own code. */
+    const declareTool = <R>(read: boolean, run: (...args: unknown[]) => R, options: Declaration, task?: Pick<TaskDeclaration, "status" | "cancel">) => {
+      const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
+      const [name, signature] = signatureHere();
+      const register = tool(name, effect, read ? run : changing(async (...args: unknown[]) => run(...args)), options, signature, page, confirmed, closing.signal, task && { ...task, changing, tasks });
       trackFiles(name, signature);
       register(first);
-      if (hasConfirm) asking.add(name);
+      if (options.confirm) asking.add(name);
       tools.set(name, register);
+      const invoke = <A extends unknown[], T>(run: (...args: A) => T) => (...args: A): T => {
+        checkCall(name, effect);
+        return runAs(name, effect, () => (read ? run : changing(run))(...args));
+      };
+      const direct = (...args: unknown[]): R => {
+        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
+        return invoke(run)(...args);
+      };
+      return { name, invoke, direct, named: { name: { value: name }, "~holon.value": { value: signature.value } } };
     };
-    const effectFor = (read: boolean, destructive?: boolean): Effect => (read ? "read" : destructive === false ? "write" : "destructive");
 
     const declareFn = (read: boolean, given: Run, options: Declaration = {}): Run => {
-      const effect = effectFor(read, options.destructive);
-      const [name, signature] = signatureHere();
-      registerEntry(name, tool(name, effect, read ? given : changing(async (...args) => given(...args)), options, signature, page, confirmed, closing.signal), signature, Boolean(options.confirm));
+      const { direct, named } = declareTool(read, given, options);
       subscribable ||= read;
-      const run = read ? given : changing(given);
-      return Object.defineProperties((...args: unknown[]) => {
-        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
-        checkCall(name, effect);
-        return runAs(name, effect, () => run(...args));
-      }, { name: { value: name }, "~holon.value": { value: signature.value } });
+      return Object.defineProperties(direct, named);
     };
 
-    const declareTask = (read: boolean, spec: TaskDeclaration): Run => {
-      const { start, status, cancel, ...options } = spec;
+    const declareTask = (read: boolean, { start, status, cancel, ...options }: TaskDeclaration): Run => {
       if (typeof start !== "function" || typeof status !== "function") throw new TypeError("app.task requires start and status functions");
-      const effect = effectFor(read, options.destructive);
-      const [name, signature] = signatureHere();
-      registerEntry(name, tool(name, effect, read ? start : changing(async (...args) => start(...args)), options, signature, page, confirmed, closing.signal, { status, cancel, changing, tasks }), signature, Boolean(options.confirm));
-      const invoke = <T>(run: () => Awaitable<T>) => {
-        checkCall(name, effect);
-        return runAs(name, effect, async () => (read ? run() : changing(async () => run())()) as Awaitable<T>);
-      };
-      const runStart = (...args: unknown[]): Promise<string> => {
-        if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
-        return invoke(() => start(...args));
-      };
+      const { name, invoke, direct, named } = declareTool(read, async (...args) => start(...args), options, { status, cancel });
       const runStatus = (id: string): Promise<TaskState<unknown> | null> => runAs(`${name}'s status`, "read", async () => status(id));
-      const runCancel = cancel && ((id: string): Promise<void> => invoke(() => cancel(id)));
-      const direct = async (...args: unknown[]): Promise<unknown> => {
+      const whole = async (...args: unknown[]): Promise<unknown> => {
         const signal = activeSignal();
         signal?.throwIfAborted();
-        const id = await runStart(...args);
-        for (;;) {
+        const id = await direct(...args);
+        for (;; await sleep(100, signal)) {
           signal?.throwIfAborted();
           const state = await untilAborted(runStatus(id), signal);
           if (!state) throw new Error(`${name}: task ${id} not found`);
           if (state.status === "completed") return state.value;
           if (state.status === "failed") throw new ToolError(state.message);
           if (state.status === "cancelled") throw new ToolError(`${name} was cancelled.`);
-          await sleep(100, signal);
         }
       };
-      return Object.defineProperties(direct, {
-        name: { value: name },
-        "~holon.value": { value: signature.value },
+      return Object.defineProperties(whole, {
+        ...named,
         status: { value: runStatus, enumerable: true },
-        ...(!options.confirm && { start: { value: runStart, enumerable: true } }),
-        ...(runCancel && { cancel: { value: runCancel, enumerable: true } }),
+        ...(!options.confirm && { start: { value: direct, enumerable: true } }),
+        ...(cancel && { cancel: { value: invoke(async (id: string) => cancel(id)), enumerable: true } }),
       });
     };
 
