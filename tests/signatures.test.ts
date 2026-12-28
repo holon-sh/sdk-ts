@@ -116,7 +116,7 @@ export default app;
   assert.deepEqual(Object.entries(derive(join(root, "tools.ts"))), Object.entries({
     restarted: {
       description: "Say when the app was last restarted.",
-      outputSchema: { ...sent({ at: { anyOf: [{ type: "null" }, { type: "string", format: "date-time" }] }, by: sent({ app: { type: "string" } }), row: { $ref: "#/$defs/Row" } }), $defs: { Row: sent({ flags: { type: "object", properties: {}, additionalProperties: { type: "boolean" } } }) } },
+      outputSchema: { ...sent({ at: { anyOf: [{ type: "null" }, { type: "string", format: "date-time" }] }, by: sent({ app: { type: "string", description: "The app's name on its installation." } }), row: { $ref: "#/$defs/Row" } }), $defs: { Row: sent({ flags: { type: "object", properties: {}, additionalProperties: { type: "boolean" } } }) } },
     },
     renaming: { description: "Rename a row.", inputSchema: object({ id: { type: "string" } }) },
     removing: { description: "Remove a row.", inputSchema: object({ id: { type: "string" } }) },

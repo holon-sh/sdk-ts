@@ -1,3 +1,18 @@
+/**
+ * The clients that an app calls other apps with. The CLI generates them: `holon types check` writes a `#holon-sh` module
+ * whose `apps` is a {@link HolonApps}, with one typed {@link AppClient} for each app that `server.json` requires.
+ *
+ * ```ts
+ * import { apps } from "#holon-sh";
+ *
+ * const { cents } = await apps.shop.price_of({ item: "tea" });
+ * ```
+ *
+ * Import from here what such code needs beside `apps`, such as {@link ToolCallError}, and {@link bindApps} for a client
+ * of a server at an address of your own.
+ *
+ * @module holon-sh/runtime
+ */
 import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type InputResponses, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall, type IdentityOverride } from "#platform";
@@ -13,7 +28,11 @@ import { watching } from "./watch.js";
 export { ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, Event, EventSource, EventSubscribeOptions, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, Task, TaskState, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
-/** Connection settings for an MCP endpoint. */
+/**
+ * Where an MCP server is, and how to reach it.
+ *
+ * @category Connecting
+ */
 export interface EndpointBinding {
   /** Streamable HTTP MCP endpoint. */
   endpoint: URL | string;
@@ -23,9 +42,18 @@ export interface EndpointBinding {
   fetch?: typeof fetch;
 }
 type Binding = EndpointBinding | { session: ToolSession };
-/** The calling application. */
+/**
+ * The app or program that calls, as MCP servers see it.
+ *
+ * @category Connecting
+ */
 export interface Identity { name: string; version: string }
-/** A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents, and an event by its name with the schema of its data. */
+/**
+ * A server's lists, as its generated modules export them. A resource is listed by its URI with the schema of its contents,
+ * and an event by its name with the schema of its data.
+ *
+ * @category Types of generated clients
+ */
 export interface Contract {
   readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
   /** The tools' MCP annotations, by tool name. */
@@ -54,13 +82,23 @@ type Named<C extends Contract | null> = C extends Contract ? {
 } : Untyped;
 /** The client a binding gives: a full client for an endpoint, a SessionClient for a session. */
 type Bound<B extends Binding, C extends Contract | null> = B extends EndpointBinding ? AppClient<Named<C>> : SessionClient<Named<C>>;
-/** The subset of an MCP client a session must provide. A tool call may also resolve to the server's input_required question. */
+/**
+ * What a session that something else owns has to offer. A tool call may also resolve to a question that the server asks.
+ *
+ * @category Connecting
+ */
 export interface ToolSession {
   callTool(request: CallToolRequest["params"], options?: CallToolRequestOptions): Promise<CallToolResult | InputRequiredResult>;
   readResource(request: ReadResourceRequest["params"], options?: CacheableRequestOptions): Promise<ReadResourceResult>;
 }
 
-/** Clients of the apps an app requires, bound from the environment and acting for the caller of the request holon-sh/serve is answering, or for whom `actAs` and `asApp` say. */
+/**
+ * Makes the `apps` that a generated `#holon-sh` module exports. Each app's address comes from the environment, as
+ * `<NAME>_MCP_URL` with an optional bearer token in `<NAME>_MCP_TOKEN`, where `NAME` is its name in capitals with `_` for
+ * `-`. Holon sets them.
+ *
+ * @category Connecting
+ */
 export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
   const clients = (override?: IdentityOverride) => {
     const apps: Record<string, object> = Object.create(null);
@@ -79,7 +117,20 @@ export function createApps<const R extends Contracts, O extends string = never>(
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
-/** Clients of the apps bound explicitly: a full client for an endpoint, and a SessionClient for a session. */
+/**
+ * Makes clients of servers at addresses of your own, in place of the environment's.
+ *
+ * ```ts
+ * const { huggingface } = bindApps(
+ *   { name: "com.example/foo", version: "0.1.0" },
+ *   { huggingface: null }, // no generated contract, so call its tools by name
+ *   { huggingface: { endpoint: "https://huggingface.co/mcp" } },
+ * );
+ * await huggingface.tools.call({ name: "hub_repo_details", arguments: { repo_ids: ["google-bert/bert-base-uncased"] } });
+ * ```
+ *
+ * @category Connecting
+ */
 export function bindApps<const R extends Contracts, B extends Record<string, Binding>>(identity: Identity, requires: R, bindings: B & { [A in Exclude<keyof B, keyof R>]: never }): { readonly [A in keyof B]: Bound<B[A], A extends keyof R ? R[A] : null> } {
   const apps: Record<string, object> = Object.create(null);
   for (const [name, binding] of Object.entries<Binding>(bindings)) {

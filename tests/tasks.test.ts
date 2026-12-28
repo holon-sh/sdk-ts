@@ -117,7 +117,7 @@ const report = reports.task.write({
 });
 
 /** Clear every report. */
-const clear = reports.task.write({
+const clear = reports.task({
   confirm: () => "Clear every report?",
   start: (): string => (jobs.clear(), "cleared"),
   status: (): TaskState<void> => ({ status: "completed", value: undefined }),

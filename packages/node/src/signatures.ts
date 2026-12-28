@@ -471,8 +471,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const declarators = new Map<Api.Type | undefined, ["fn" | "task" | "event", boolean]>([
     [checker.getTypeOfPropertyOfType(fn, "read"), ["fn", true]],
     [checker.getTypeOfPropertyOfType(fn, "write"), ["fn", false]],
+    [fn, ["fn", false]],
     [checker.getTypeOfPropertyOfType(task, "read"), ["task", true]],
     [checker.getTypeOfPropertyOfType(task, "write"), ["task", false]],
+    [task, ["task", false]],
     [eventFn, ["event", true]],
   ]);
   const found: Record<string, Signature> = {};
