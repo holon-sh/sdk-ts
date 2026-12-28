@@ -375,11 +375,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const member = obj.properties.find(p => "name" in p && p.name && ast.isIdentifier(p.name) && p.name.text === name);
     return member && (ast.isPropertyAssignment(member) ? member.initializer : ast.isShorthandPropertyAssignment(member) ? member.name as unknown as Ast.Expression : member as unknown as Ast.Expression);
   };
-  const memberCallback = (obj: Ast.Expression | undefined, objType: Api.Type | undefined, prop: string) => {
-    const sig = callbackOf(objType && checker.getTypeOfPropertyOfType(objType, prop));
-    const expr = propExpr(obj, prop);
+  const callback = (expr: Ast.Expression | undefined, type: Api.Type | undefined) => {
+    const sig = callbackOf(type);
     return { sig, expr, body: sig?.declaration?.resolve(project) ?? resolvedDeclaration(expr) };
   };
+  const memberCallback = (obj: Ast.Expression | undefined, objType: Api.Type | undefined, prop: string) =>
+    callback(propExpr(obj, prop), objType && checker.getTypeOfPropertyOfType(objType, prop));
   const paramsOf = (sig: Api.Signature): readonly Api.Type[] =>
     sig.getParameters().flatMap((parameter, index) => {
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(sig, index)];
@@ -434,21 +435,15 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return signature;
     }
 
-    let primarySig: Api.Signature | undefined, primaryExpr: Ast.Expression | undefined, primaryBody: Ast.Node | undefined, answerBody: Ast.Node | undefined;
-    if (kind === "fn") {
-      primarySig = callbackOf(arg0Type);
-      if (!primarySig) return void refuse(name, `app.fn.${effect === "read" ? "read" : "write"} takes one function of (input?: { ... }), with its type written`);
-      if (effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass app.fn.${effect === "read" ? "read" : "write"} an ordinary function`);
-      primaryExpr = arg0;
-      primaryBody = answerBody = primarySig.declaration?.resolve(project);
-      checkCalls(name, effect, primaryBody);
-    } else {
-      const start = memberCallback(arg0, arg0Type, "start");
-      const status = memberCallback(arg0, arg0Type, "status");
-      if (!start.sig || !status.sig) return void refuse(name, "app.task requires start and status functions");
-      [primarySig, primaryExpr, primaryBody, answerBody] = [start.sig, start.expr, start.body, status.body];
-      checkCalls(name, effect, primaryBody);
-      checkCalls(`${name}'s status`, "read", status.body);
+    const declarator = `app.fn.${effect === "read" ? "read" : "write"}`;
+    const primary = kind === "task" ? memberCallback(arg0, arg0Type, "start") : callback(arg0, arg0Type);
+    const answer = kind === "task" ? memberCallback(arg0, arg0Type, "status") : primary;
+    const { sig: primarySig, expr: primaryExpr, body: primaryBody } = primary;
+    if (!primarySig || !answer.sig) return void refuse(name, kind === "task" ? "app.task requires start and status functions" : `${declarator} takes one function of (input?: { ... }), with its type written`);
+    if (kind === "fn" && effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass ${declarator} an ordinary function`);
+    checkCalls(name, effect, primaryBody);
+    if (kind === "task") {
+      checkCalls(`${name}'s status`, "read", answer.body);
       checkCalls(`${name}'s cancel`, effect, memberCallback(arg0, arg0Type, "cancel").body);
     }
     for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(opts, optsType, hook).body);
@@ -458,7 +453,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const result = unwrap(brandOf(checker.getTypeAtLocation(call), "output")!);
     const given = present(result);
     if (isPlatformFile(result)) signature.file = true;
-    else if (!given.every(isText) && (!ast.isFunctionLike(answerBody) || !answerBody.type)) {
+    else if (!given.every(isText) && (!ast.isFunctionLike(answer.body) || !answer.body.type)) {
       refuse(`${name} result`, `write an explicit return type${kind === "task" ? " on status" : ""} so undeclared fields are never exposed`);
     } else if (given.length) {
       const [outputSchema, , value] = objectOf(result, `${name} result`, true);
