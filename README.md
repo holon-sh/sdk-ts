@@ -44,7 +44,7 @@ npx holon dev
 
 This makes an app with one function and a web page, and runs it in the cloud. `<team>.holon.tools` is your address in Holon Cloud, which is in early access: [request yours](https://holon.tools/). An app is also a standard [MCP](https://modelcontextprotocol.io) server, so you can run it yourself with `npx holon-serve server.ts`.
 
-In a project you already have, run `npm install holon-sh` and `npm install -D holon-types typescript`. `holon-types` is the `holon` command.
+In a project you already have, run `npm install -D holon-types` and `npx holon init`.
 
 ## Call it from anywhere
 
