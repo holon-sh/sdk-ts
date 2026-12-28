@@ -1,9 +1,8 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { syncBuiltinESMExports } from "node:module";
-import { isDeepStrictEqual } from "node:util";
 import { setTimeout as pause } from "node:timers/promises";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, inputRequired, McpServer, type CallToolResult, type ClientCapabilities, type InputResponses } from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, inputRequired, McpServer, type CallToolResult, type ClientCapabilities, type ElicitResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { App, context, ToolError, type TaskState } from "holon-sh";
 import { bindApps, createApps, ToolCallError, type AppClient, type Untyped } from "holon-sh/runtime";
@@ -113,6 +112,7 @@ const report = reports.task.write({
     if (id === "escalate") runDestroy();
     else drop({ id });
   },
+  update: (id, { rows }) => void jobs.set(id, { status: "completed", value: { rows: Number((rows as ElicitResult).content?.rows) } }),
   content: ({ rows }) => `${rows} rows`,
 });
 
@@ -156,33 +156,15 @@ const endless = slowApp.task.write({
 /** Directly awaits endless task in-process. */
 const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
 
-const runner = new App({ name: "com.example/runner", version: "1.0.0", description: "Runs" });
-interface WorkflowRun { runId: string; status: "running" | "waiting" | "completed" | "cancelled"; approved?: boolean }
-const runs = new Map<string, WorkflowRun>();
-const approval = { approve: inputRequired.elicit({ message: "Ship it?", requestedSchema: { type: "object", properties: { approved: { type: "boolean" } }, required: ["approved"] } }) };
-const approve: InputResponses = { approve: { action: "accept", content: { approved: true } } };
-
-/** Run a workflow. */
-const runWorkflow = runner.task.write({
-  destructive: false,
-  start: ({ workflow }: { workflow: string }): string => {
-    runs.set(workflow, { runId: workflow, status: workflow === "gated" ? "waiting" : "running" });
-    return workflow;
-  },
-  status: (id): TaskState<WorkflowRun> | null => {
-    const run = runs.get(id);
-    if (!run) return null;
-    if (run.status === "running") return { status: "working", message: "Step 1 of 2" };
-    if (run.status === "waiting") return { status: "input_required", inputRequests: approval, message: "Waiting for approval", value: run };
-    return run.status === "completed" ? { status: "completed", value: run } : { status: "cancelled" };
-  },
-  update: (id, inputResponses) => {
-    const answer = inputResponses.approve as { content?: { approved?: boolean } };
-    runs.set(id, { runId: id, status: "completed", approved: answer.content?.approved === true });
-  },
-  cancel: id => void runs.set(id, { runId: id, status: "cancelled" }),
+const questions = { rows: inputRequired.elicit({ message: "How many rows?", requestedSchema: { type: "object", properties: { rows: { type: "integer" } } } }) };
+const asks = { status: "input_required", inputRequests: questions, message: "How many rows?" } as const;
+const askingApp = new App({ name: "com.example/asking", version: "1.0.0", description: "Asks" });
+/** Ask, and take no answers. */
+const ask = askingApp.task.read({
+  start: ({ store }: { store: string }): string => store,
+  status: (id): TaskState<{ rows: number }> => id === "soFar" ? { ...asks, value: { rows: 2 } } : asks,
 });
-void runWorkflow;
+void ask;
 
 const contract = {
   tools: [
@@ -419,42 +401,31 @@ test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }
   await assert.rejects(client.tasks.get(`report:${Date.now()}:locked`), { message: /ada may not see it\./ });
 });
 
-test("a task that waits for a person says what it asks, takes the answers, and can be cancelled while it waits", { timeout: 20_000 }, async t => {
-  t.after(() => runs.clear());
-  const endpoint = `${await start(t, { default: runner })}/mcp`;
-  const tools = [{ name: "runWorkflow", inputSchema: { type: "object" }, outputSchema: { type: "object" } }] as const;
-  const { runner: client } = bindApps(shop, { runner: { tools, tasks: { runWorkflow: true } } }, { runner: { endpoint } });
+test("a task that waits for a person says what it asks, takes the answers to that, and can be cancelled", { timeout: 20_000 }, async t => {
+  const { client } = await serving(t);
+  const run = await client.report.start({ store: "sf" });
+  const answers = { rows: { action: "accept", content: { rows: 7 } } } as const;
+  await client.tasks.update(run.id, answers);
+  assert.deepEqual(await run.status(), { status: "working", message: "Queued" });
 
-  const run = await client.runWorkflow.start({ workflow: "release" });
-  assert.deepEqual(await run.status(), { status: "working", message: "Step 1 of 2" });
-  await client.tasks.update(run.id, approve);
-  assert.equal(runs.get("release")!.status, "running");
+  jobs.set("sf", { ...asks, value: { rows: 0 } });
+  assert.deepEqual(await run.status(), asks);
+  await client.tasks.update(run.id, { earlier: answers.rows });
+  await assert.rejects(run.result(), { name: "ToolCallError", result: { resultType: "input_required", inputRequests: questions } });
+  await client.tasks.update(run.id, answers);
+  assert.deepEqual(await run.result(), { rows: 7 });
 
-  runs.set("release", { runId: "release", status: "waiting" });
-  assert.deepEqual(await run.status(), { status: "input_required", inputRequests: approval, message: "Waiting for approval" });
-  assert.partialDeepStrictEqual(await client.tasks.get(run.id), { status: "input_required", statusMessage: "Waiting for approval", inputRequests: approval });
-  await client.tasks.update(run.id, { earlier: approve.approve! });
-  assert.equal(runs.get("release")!.status, "waiting");
-  await assert.rejects(run.result(), (error: unknown) => error instanceof ToolCallError && error.result.resultType === "input_required" && isDeepStrictEqual(error.result.inputRequests, approval));
-
-  await client.tasks.update(run.id, approve);
-  assert.deepEqual(await run.result(), { runId: "release", status: "completed", approved: true });
-
-  const waiting = await client.runWorkflow.start({ workflow: "gated" });
-  await waiting.cancel();
-  assert.deepEqual(await waiting.status(), { status: "cancelled" });
+  jobs.set("sf", asks);
+  await run.cancel();
+  assert.deepEqual(await run.status(), { status: "cancelled" });
 });
 
-test("a client without tasks cannot answer, so its call of a task that waits for a person ends with the task's value or an error", { timeout: 20_000 }, async t => {
-  t.after(() => runs.clear());
-  const engine = await connectClient(t, `${await start(t, { default: runner })}/mcp`);
-  assert.partialDeepStrictEqual(await engine.callTool({ name: "runWorkflow", arguments: { workflow: "gated" } }), { structuredContent: { runId: "gated", status: "waiting" } });
-
-  const { client, endpoint } = await serving(t);
+test("a task that waits for a person ends the call of a client without tasks with its value or an error", { timeout: 20_000 }, async t => {
+  const endpoint = `${await start(t, { default: askingApp })}/mcp`;
   const plain = await connectClient(t, endpoint);
-  const asking = plain.callTool({ name: "report", arguments: { store: "asks" } });
-  await pause(100);
-  jobs.set("asks", { status: "input_required", inputRequests: approval, message: "Which year?" });
-  assert.partialDeepStrictEqual(await asking, { isError: true, content: [{ type: "text", text: "Waiting for an answer that this client cannot give: Which year?\nIt goes on; do not start it again." }] });
-  await assert.rejects(client.tasks.update(`report:${Date.now()}:asks`, approve), { code: -32602, message: /report takes no answers\./ });
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "ask", arguments: { store: "soFar" } }), { structuredContent: { rows: 2 } });
+  assert.partialDeepStrictEqual(await plain.callTool({ name: "ask", arguments: { store: "sf" } }), { isError: true, content: [{ type: "text", text: "Waiting for an answer that this client cannot give: How many rows?\nIt goes on; do not start it again." }] });
+
+  const { asking } = bindApps(shop, { asking: null }, { asking: { endpoint } });
+  await assert.rejects(asking.tasks.update(`ask:${Date.now()}:sf`, { rows: { action: "decline" } }), { code: -32602, message: /ask takes no answers\./ });
 });

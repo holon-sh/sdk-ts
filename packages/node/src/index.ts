@@ -520,12 +520,7 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 
 type Run = (...args: unknown[]) => unknown;
 type Declaration = WriteOptions<unknown, boolean> & { confirm?: (...args: unknown[]) => Asked };
-type TaskDeclaration = Declaration & {
-  start: (...args: unknown[]) => Awaitable<string>;
-  status: (id: string) => Awaitable<TaskState<unknown> | null>;
-  cancel?: (id: string) => Awaitable<void>;
-  update?: (id: string, inputResponses: InputResponses) => Awaitable<void>;
-};
+type TaskDeclaration = Declaration & TaskBase<(...args: unknown[]) => Awaitable<string>, unknown>;
 type EventDeclaration = {
   now: (...args: unknown[]) => Awaitable<string | number | null>;
   poll: (...args: unknown[]) => Awaitable<unknown[]>;
