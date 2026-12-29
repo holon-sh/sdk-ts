@@ -183,11 +183,11 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   };
 
   function docOf(node: Ast.Node | undefined, climb = false): string {
-    if (climb && node) {
+    if (!node) return "";
+    if (climb) {
       if (ast.isFunctionLike(node) && ast.isVariableDeclaration(node.parent)) node = node.parent;
       if (ast.isVariableDeclaration(node) && ast.isVariableDeclarationList(node.parent) && node.parent.declarations[0] === node) node = node.parent.parent;
     }
-    if (!node) return "";
     const { text } = node.getSourceFile();
     const above = ast.getLeadingCommentRanges(text, node.pos);
     const last = (above ?? ast.getTrailingCommentRanges(text, node.pos))?.at(-1);
@@ -255,9 +255,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
         const schemas = presentParts.map(part => schemaOf(part, where, inside));
         const literals = schemas.filter(schema => "const" in schema).map(schema => schema.const);
         const kinds = new Set(literals.map(value => typeof value));
-        const named: JsonSchemaType = kinds.size === 1 && kinds.has("boolean") && literals.length === 2
-          ? { type: "boolean" }
-          : { ...(kinds.size === 1 && { type: [...kinds][0] }), enum: literals };
+        const named: JsonSchemaType = kinds.size === 1
+          ? (kinds.has("boolean") && literals.length === 2 ? { type: "boolean" } : { type: [...kinds][0], enum: literals })
+          : { enum: literals };
         const anyOf = [...(literals.length ? [named] : []), ...schemas.filter(schema => !("const" in schema))];
         return anyOf.length === 1 ? anyOf[0]! : { anyOf };
       }
@@ -388,21 +388,21 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   };
   const answerOf = (name: string, answer: string, { $defs = {}, properties = {}, required = [] }: JsonSchemaType): Signature["answer"] => {
     const { description, ...takes } = (required.includes(answer) ? properties[answer] : {}) as JsonSchemaType;
-    const form = (properties: object, required: readonly string[]) => ({ type: "object", properties, ...(required.length && { required }) }) as NonNullable<Signature["answer"]>["form"];
-    if (takes.type === "boolean") return { name: answer, whole: false, form: form({}, []) };
+    if (takes.type === "boolean") return { name: answer, whole: false, form: { type: "object", properties: {} } };
     const [given, ...others] = (takes.anyOf ?? []).filter(part => typeof part === "object" && part.type !== "null") as JsonSchemaType[];
     if (!given || others.length) return void refuse(`${name} input.${answer}`, "an answer is a boolean, or a type or null, which it is when the person declines");
     const held = given.$ref ? $defs[refName(given.$ref)] as JsonSchemaType : given;
     const whole = held.type === "object";
     const fields = whole ? held.properties ?? {} : { [answer]: { ...(description && { description }), ...held } };
-    const unfit = Object.keys(fields).filter(field => !fitsForm(fields[field]!)).map(field => (whole ? `${answer}.${field}` : answer));
-    for (const at of Object.keys(fields).length ? unfit : [answer]) refuse(`${name} input.${at}`, "a form can't ask for it: MCP's forms hold text, numbers, and yes or no");
-    return { name: answer, whole, form: form(fields, whole ? held.required ?? [] : [answer]) };
+    const keys = Object.keys(fields), req = whole ? held.required ?? [] : [answer];
+    for (const at of keys.length ? keys.filter(field => !fitsForm(fields[field]!)).map(field => (whole ? `${answer}.${field}` : answer)) : [answer])
+      refuse(`${name} input.${at}`, "a form can't ask for it: MCP's forms hold text, numbers, and yes or no");
+    return { name: answer, whole, form: { type: "object", properties: fields, ...(req.length && { required: req }) } as NonNullable<Signature["answer"]>["form"] };
   };
   const describe = (call: Ast.CallExpression, expr: Ast.Expression | undefined, body: Ast.Node | undefined, name: string): string => {
     const description = [call.parent, resolvedDeclaration(expr), body].map(node => docOf(node, true)).find(Boolean);
-    if (!description) refuse(name, "needs a doc comment directly above it");
-    return description ?? "";
+    if (!description) return refuse(name, "needs a doc comment directly above it"), "";
+    return description;
   };
 
   function declareSignature(name: string, kind: Kind, effect: Effect, call: Ast.CallExpression, outer: Ast.CallExpression): Signature | undefined {
@@ -421,7 +421,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (nowParams.length > 1) refuse(name, "now takes at most one parameter (input); call context() inside the function");
       if (pollParams.length > 2) refuse(name, "poll takes at most two parameters (input, since); call context() inside the function");
       const declaredInput = brandOf(checker.getTypeAtLocation(call), "input", "~holon.event");
-      readInput(signature, name, (declaredInput && present(declaredInput).length ? declaredInput : undefined) ?? nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined));
+      readInput(signature, name, declaredInput && present(declaredInput).length ? declaredInput : nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined));
       if (!ast.isFunctionLike(poll.body) || !poll.body.type) return refuse(`${name} event`, "write an explicit return type on poll so undeclared fields are never exposed"), signature;
       const pollRet = unwrap(checker.getAwaitedType(poll.sig.getReturnType()) ?? poll.sig.getReturnType());
       if (!pollRet.isTypeReference() || !checker.isArrayType(pollRet)) return refuse(`${name} event`, "poll must return a list of row objects, each with an id"), signature;
@@ -445,10 +445,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const signature: Signature = { description: describe(outer, expr, body, name) };
     const params = paramsOf(sig), type = checker.getTypeAtLocation(call);
     if (kind === "fn" && params.length > 1) refuse(name, "takes at most one parameter (input); call context() inside the function");
-    const [answer, ...others] = kind === "update" && params[1] ? checker.getPropertiesOfType(params[1]) : [];
-    if (kind === "update" && (!answer || others.length)) return void refuse(name, "takes the job and one named answer, with its type written");
-    readInput(signature, name, kind === "fn" ? params[0] : brandOf(type, "input"));
-    if (answer && signature.inputSchema?.properties?.[answer.name]) signature.answer = answerOf(name, answer.name, signature.inputSchema);
+    if (kind === "update") {
+      const [answer, ...others] = params[1] ? checker.getPropertiesOfType(params[1]) : [];
+      if (!answer || others.length) return void refuse(name, "takes the job and one named answer, with its type written");
+      readInput(signature, name, brandOf(type, "input"));
+      if (signature.inputSchema?.properties?.[answer.name]) signature.answer = answerOf(name, answer.name, signature.inputSchema);
+    } else readInput(signature, name, kind === "fn" ? params[0] : brandOf(type, "input"));
     const result = unwrap(brandOf(type, "output")!);
     const given = present(result);
     if (isPlatformFile(result)) signature.file = true;
@@ -659,10 +661,10 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
   const addRoot = (dir: string) => (basename(dir) === "node_modules" ? watchedDirs : roots).add(dir);
   const readSources = (project: Api.Project, sources: readonly Ast.SourceFile[]) => {
-    const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
-      const home = ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === HOME ? project.checker.getSymbolAtLocation(stmt.moduleSpecifier) : undefined;
-      return home ? [home] : [];
-    }));
+    const homes = new Set(sources.flatMap(file => file.statements)
+      .filter((stmt): stmt is Ast.ImportDeclaration => ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === HOME)
+      .map(stmt => project.checker.getSymbolAtLocation(stmt.moduleSpecifier)!)
+      .filter(Boolean));
     return (source: Ast.SourceFile): Signatures => Object.assign({}, ...[...homes].map(home => read(typescript, project, home, source)));
   };
   const expectText = (path: string, text: string | undefined) => {
@@ -672,18 +674,18 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   };
   const trackAncestors = (from: string, watch = false) => {
     for (let dir = from; ; dir = dirname(dir)) {
-      const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg), isNm = basename(dir) === "node_modules";
-      if (isNm) watch = false;
-      else if (watch) { watchedDirs.add(dir); watch = !hasPkg; }
-      if (!seen.has(dir)) {
-        seen.add(dir);
-        const nm = join(dir, "node_modules");
-        if (!isNm) {
+      if (basename(dir) === "node_modules") watch = false;
+      else {
+        const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg);
+        if (watch) { watchedDirs.add(dir); watch = !hasPkg; }
+        if (!seen.has(dir)) {
+          seen.add(dir);
+          const nm = join(dir, "node_modules");
           watchedDirs.add(nm);
           if (existsSync(join(nm, "@types"))) roots.add(join(nm, "@types"));
-        }
-        if (hasPkg) hashPaths.add(pkg);
-      } else if (!watch) break;
+          if (hasPkg) hashPaths.add(pkg);
+        } else if (!watch) break;
+      }
       if (dirname(dir) === dir) break;
     }
   };
@@ -762,15 +764,11 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       const digest = fingerprint(entry, undefined, verify);
       const unchanged = (cfg: string, prev: Api.Program, ownedFiles: Set<string>) => {
         const nextProject = client.createSnapshot({ openProjects: [cfg] }).getConfiguredProject(cfg);
-        const next = nextProject?.program;
-        if (!next || !isDeepStrictEqual([next.getSourceFileNames().toSorted(), next.getConfigFileNames().toSorted()], [prev.getSourceFileNames().toSorted(), prev.getConfigFileNames().toSorted()])) return false;
+        if (!nextProject || !isDeepStrictEqual([nextProject.program.getSourceFileNames().toSorted(), nextProject.program.getConfigFileNames().toSorted()], [prev.getSourceFileNames().toSorted(), prev.getConfigFileNames().toSorted()])) return false;
         if (verify.mode < 2) return true;
-        const nextSources = next.getSourceFileNames().flatMap(name => (inNodeModules(resolve(name)) ? [] : [next.getSourceFile(name)!]));
+        const nextSources = nextProject.program.getSourceFileNames().filter(name => !inNodeModules(resolve(name))).map(name => nextProject.program.getSourceFile(name)!);
         const deriveNext = readSources(nextProject, nextSources);
-        return nextSources.every(source => {
-          const path = resolve(source.fileName);
-          return !ownedFiles.has(path) || isDeepStrictEqual(deriveNext(source), files.get(path)!.signatures);
-        });
+        return nextSources.filter(source => ownedFiles.has(resolve(source.fileName))).every(source => isDeepStrictEqual(deriveNext(source), files.get(resolve(source.fileName))!.signatures));
       };
       if (digest && (!verify.mode || (visited.every(([cfg, prev, ownedFiles]) => unchanged(cfg, prev, ownedFiles)) && fingerprint(entry) === digest)))
         writeCache(target, { ...entry, digest });
