@@ -171,7 +171,7 @@ export class Jobs {
   }
 
   /** Saves what a person said to the question that a job asks, unless they dismissed it. */
-  async answer(job: Job, state: Waits, said: Extract<InputResponseView, { kind: "elicit" }>): Promise<CallToolResult | undefined> {
+  answer(job: Job, state: Waits, said: Extract<InputResponseView, { kind: "elicit" }>): Promise<CallToolResult> | undefined {
     const update = this.updateFor(state);
     const given = answered(update.signature.answer!, said);
     return given && update.call({ [this.id]: job[this.id], question_id: state.id, question: state.question, ...given }, job);

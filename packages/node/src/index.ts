@@ -38,15 +38,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired as requireInput, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, ListToolsResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
-import { fitted, tasksExtension } from "./ext/tasks.server.js";
+import { tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
-import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
@@ -663,7 +663,7 @@ interface Made {
   readonly signature: Signature;
   readonly jobs?: Jobs;
   /** Turns the result of a function that returns a job into what its caller gets. */
-  readonly told?: (job: Job, result: CallToolResult) => Promise<CallToolResult>;
+  readonly told?: (job: Job, result: CallToolResult) => Awaitable<CallToolResult>;
   /** Puts the question that the job asks to the person, where the client can show a form. The agent can't answer it then. */
   readonly answering?: (input: unknown, raw: ServerContext) => Promise<CallToolResult | InputRequiredResult>;
 }
@@ -690,7 +690,7 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
   const answers = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
     context().signal.throwIfAborted();
     const args = [...given(input, received), ...found];
-    const returned = await runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed)));
+    const returned = await runAs(name, effect, async () => run(...args), changed);
     const result = await render(returned);
     return told ? told(returned as Job, result) : result;
   };
@@ -850,7 +850,6 @@ export class App implements McpHttpHandler {
         if (crash.error) throw crash.error;
         return result;
       });
-      server.server.use("tools/list", async (list, ctx, next) => fitted(tools, await next(list, ctx) as ListToolsResult, ctx, server));
       for (const method of ["events/poll", "tasks/get", "tasks/update", "tasks/cancel"]) server.server.use(method, (request, ctx, next) => withContext(ctx, () => next(request, ctx)));
       return server;
     };
@@ -891,7 +890,7 @@ export class App implements McpHttpHandler {
       const direct = (...args: unknown[]): unknown => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);
-        return runAs(name, effect, () => (effect === "read" ? run(...args) : after(() => run(...args), this.changed)));
+        return runAs(name, effect, () => run(...args), this.changed);
       };
       Object.defineProperty(direct, "name", { value: name });
       const offered = offer(direct, { name, effect, options, signature, run, ...as?.(name) });
@@ -913,7 +912,7 @@ export class App implements McpHttpHandler {
       const held = value ? (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) as JsonSchemaType[] : [];
       const [only = {}, ...others] = held;
       const found = value && { value: false, outputSchema: { $defs, ...(others.length ? { type: "object", anyOf: held } : only.$ref ? deref(only, $defs) as JsonSchemaType : only) } };
-      offer(get, { ...reads, run: async input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: async (job, result) => jobs.told(job, result) });
+      offer(get, { ...reads, run: input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: (job, result) => jobs.told(job, result) });
       return jobs;
     };
 
@@ -934,7 +933,7 @@ export class App implements McpHttpHandler {
           return tasks.create(mcp, { ttlMs: null, context: { taskId: `${name}:${id}` } });
         },
       });
-      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
+      const find = (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
       const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (job: Job) => Promise<unknown>) => {
         if (jobs[part]) throw new TypeError(`the task has a ${part}, ${jobs[part].name}`);
         const { direct, offered } = declare(effect, run, {}, () => ({ run: async (input, job) => call(await find(input, job)) }));

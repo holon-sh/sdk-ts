@@ -9,7 +9,7 @@ import { scripted, serve } from "./helpers.ts";
 
 const defaultContract = { tools: [], events: [{ name: "roomSaid" }, { name: "roomLeft" }] } as const;
 
-async function rooms(t: TestContext, onRequest?: (req: { headers: Record<string, string | string[] | undefined> }) => void) {
+async function rooms(t: TestContext) {
   const events = new EventsExtension({ defaultNextPollMs: 100 });
   const said = events.registerEvent("roomSaid", {
     emitOnly: true,
@@ -20,7 +20,7 @@ async function rooms(t: TestContext, onRequest?: (req: { headers: Record<string,
     const server = new McpServer({ name: "test", version: "1.0.0" }, { extensions: [events] });
     server.registerTool("roomSaid", { inputSchema: z.object({ room: z.string() }) }, ({ room }) => ({ content: [{ type: "text", text: `history:${room}` }] }));
     return server;
-  }, onRequest);
+  });
   const client = <const C extends Contract = typeof defaultContract>(contract: C = defaultContract as unknown as C, binding?: Partial<EndpointBinding>) =>
     bindApps({ name: "test", version: "1.0.0" }, { app: contract }, { app: { endpoint, ...binding } }).app;
   return { said, client, say: (text: string) => said.emit({ eventId: text, data: { text } }) };

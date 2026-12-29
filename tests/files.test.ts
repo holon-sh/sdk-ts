@@ -15,8 +15,6 @@ const schema = {
     file: { $ref: "#/$defs/file" },
     more: { type: "array", items: { anyOf: [{ type: "string" }, { $ref: "#/$defs/file" }] } },
     bag: { type: "object", properties: { named: { type: "string" } }, additionalProperties: { $ref: "#/$defs/file" } },
-    checked: { anyOf: [fileInput, { ...fileInput, required: [...fileInput.required, "digest"] }] },
-    bucket: { type: "string", "x-mcp-header": "Bucket" },
   },
   $defs: { file: fileInput },
 };
