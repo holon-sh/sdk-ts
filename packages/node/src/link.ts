@@ -27,35 +27,31 @@ export interface EndpointLink {
 export type Link = { readonly name: string; readonly hosted: true; session: Session } | EndpointLink;
 
 // Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
-const peer = (): PriorDiscovery => ({ kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(eventsExtensionId && { extensions: { [eventsExtensionId]: {} } }) } } });
+const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
+const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
 const STREAM_ENDED = -32000;
 const noop = () => {};
 const asyncNoop = async () => {};
 
 type ClientModule = typeof import("@modelcontextprotocol/client");
-type EventsModule = typeof import("@modelcontextprotocol/client/ext/events");
-type TasksModule = typeof import("@modelcontextprotocol/client/ext/tasks");
-type OtelApi = typeof import("@opentelemetry/api");
+interface ClientRuntime {
+  mod: ClientModule;
+  Transport: typeof StreamableHTTPClientTransport;
+  schemas: jsonSchemaValidator;
+}
 
 const hasGlobalPropagator = () => Boolean((globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")]?.propagation);
-
-let clientLoader: Promise<ClientModule> | undefined;
+let clientRuntime: Promise<ClientRuntime> | undefined;
 let loadedClient: ClientModule | undefined;
-let Transport: typeof StreamableHTTPClientTransport | undefined;
-let schemasLoader: Promise<jsonSchemaValidator> | undefined;
-let eventsLoader: Promise<EventsModule> | undefined;
-let eventsExtensionId: string | undefined;
-let tasksLoader: Promise<TasksModule> | undefined;
-let otelLoader: Promise<OtelApi> | undefined;
 
-export const loadClient = (): Promise<ClientModule> => (clientLoader ??= import("@modelcontextprotocol/client").then(mod => {
-  loadedClient = mod;
-  Transport = makeTransport(mod.StreamableHTTPClientTransport);
-  return mod;
-}));
-export const loadEventsExtension = (): Promise<EventsModule> => (eventsLoader ??= import("@modelcontextprotocol/client/ext/events").then(mod => ((eventsExtensionId = mod.EVENTS_EXTENSION_ID), mod)));
-export const loadTasksExtension = (): Promise<TasksModule> => (tasksLoader ??= import("@modelcontextprotocol/client/ext/tasks"));
-const loadSchemas = (): Promise<jsonSchemaValidator> => (schemasLoader ??= import("@modelcontextprotocol/client/validators/cf-worker").then(({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator()));
+export const loadClient = (): Promise<ClientRuntime> => (clientRuntime ??= Promise.all([
+  import("@modelcontextprotocol/client"),
+  import("@modelcontextprotocol/client/validators/cf-worker"),
+]).then(([mod, { CfWorkerJsonSchemaValidator }]) => ({
+  mod: (loadedClient = mod),
+  Transport: makeTransport(mod.StreamableHTTPClientTransport),
+  schemas: new CfWorkerJsonSchemaValidator(),
+})));
 
 /** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
@@ -91,16 +87,15 @@ export function hostedLink(name: string, session: ToolSession): Extract<Link, { 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const open: EndpointLink["open"] = async (resolved, signal, extension) => {
     signal?.throwIfAborted();
-    const [{ Client }, schemas, otel] = await untilAborted(Promise.all([
+    const [{ mod: { Client }, Transport, schemas }, otel] = await untilAborted(Promise.all([
       loadClient(),
-      loadSchemas(),
-      hasGlobalPropagator() ? (otelLoader ??= import("@opentelemetry/api")) : undefined,
+      hasGlobalPropagator() ? import("@opentelemetry/api") : undefined,
     ]), signal);
     const client = new Client(
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
-    const transport = new Transport!(new URL(resolved.endpoint), {
+    const transport = new Transport(new URL(resolved.endpoint), {
       authProvider: resolved.authProvider,
       fetch: (input, init) => {
         const headers = new Headers(init?.headers);
@@ -109,7 +104,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
       },
       requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
     });
-    const ready = client.connect(transport, { prior: peer() });
+    const ready = client.connect(transport, { prior: peer });
     const close = async () => {
       await transport.close();
       await ready.catch(noop);
@@ -124,7 +119,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
   };
   const connected: EndpointLink["connected"] = async (given, run, extension) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(eventsExtensionId !== undefined && extension?.id === eventsExtensionId);
+    const resolved = endpoint(extension?.id === EVENTS_EXTENSION_ID);
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();
@@ -213,7 +208,7 @@ export function expect(schema: object | undefined, label: string): (value: unkno
   return async value => {
     const { valid, errorMessage } = value === undefined
       ? { valid: false, errorMessage: "missing structuredContent" }
-      : (check ??= (await loadSchemas()).getValidator(schema))(value);
+      : (check ??= (await loadClient()).schemas.getValidator(schema))(value);
     if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
   };
 }

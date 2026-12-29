@@ -44,7 +44,7 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
     const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
     if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);
   } catch (error) {
-    const { ProtocolError } = await loadClient();
+    const { mod: { ProtocolError } } = await loadClient();
     if (!allowDefer || !ProtocolError.isInstance(error) || (error.code !== 1001 && error.code !== 1002)) throw error;
     ready = false;
   }

@@ -26,23 +26,14 @@ import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
 
 type OtelApi = typeof import("@opentelemetry/api");
-const otelGlobal = () => (globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")];
-const hasGlobalOtel = () => {
-  const api = otelGlobal();
-  return Boolean(api?.trace || api?.propagation || api?.context);
-};
-const hasTraceHeaders = (headers: IncomingMessage["headers"]) =>
-  headers.traceparent !== undefined || headers.tracestate !== undefined || headers.baggage !== undefined;
+const TRACE_HEADERS = ["traceparent", "tracestate", "baggage"] as const;
+const hasGlobalOtel = () => Symbol.for("opentelemetry.js.api.1") in globalThis;
 
-let mimeTypes: Promise<typeof import("mime").default> | undefined;
-let otelApi: Promise<OtelApi> | undefined;
 let otelPropagation: Promise<OtelApi> | undefined;
-
-const loadOtelApi = () => (otelApi ??= import("@opentelemetry/api"));
 
 function setupPropagation(): Promise<OtelApi> {
   return (otelPropagation ??= Promise.all([
-    loadOtelApi(),
+    import("@opentelemetry/api"),
     import("@opentelemetry/context-async-hooks"),
     import("@opentelemetry/core"),
   ]).then(([api, { AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
@@ -51,6 +42,11 @@ function setupPropagation(): Promise<OtelApi> {
     api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
     return api;
   }));
+}
+
+function telemetryFor(propagate: boolean, headers: IncomingMessage["headers"]): Promise<OtelApi> | undefined {
+  if (!propagate) return hasGlobalOtel() ? import("@opentelemetry/api") : undefined;
+  if (otelPropagation || hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined)) return setupPropagation();
 }
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
@@ -179,17 +175,20 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
-    const api = stopping
-      ? (otelPropagation || hasGlobalOtel() || hasTraceHeaders(req.headers) ? await setupPropagation() : undefined)
-      : (hasGlobalOtel() ? await loadOtelApi() : undefined);
-    const active = api?.propagation.extract(api.context.active(), req.headers);
-    const within = <T>(run: () => T) => holder.run(request, () => (api ? api.context.with(active!, run) : run()));
+    let within = <T>(run: () => T) => holder.run(request, run);
     res.once("close", () => {
       if (!res.writableEnded) {
         request.ended = true;
         within(() => { gone.abort(); abandoned.abort(); });
       }
     });
+    const pending = telemetryFor(Boolean(stopping), req.headers);
+    if (pending) {
+      const api = await pending;
+      if (request.ended) return;
+      const active = api.propagation.extract(api.context.active(), req.headers);
+      within = <T>(run: () => T) => holder.run(request, () => api.context.with(active, run));
+    }
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
       if (!name.startsWith("x-holon-") && name !== "txn-token" && name !== "authorization") for (const value of values) headers.append(name, value);
@@ -229,7 +228,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
   const file = found && (await open(found.name).catch(() => undefined));
   if (!root || !found || !file) return void (await missing(root, url.pathname, req, res));
   try {
-    const type = (await (mimeTypes ??= import("mime").then(module => module.default))).getType(found.name) ?? "application/octet-stream";
+    const type = (await import("mime")).default.getType(found.name) ?? "application/octet-stream";
     const headers: Record<string, string> = { "content-type": type.startsWith("text/") ? `${type}; charset=utf-8` : type, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
     if (type === "text/html") {
       const twin = found.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
