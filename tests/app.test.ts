@@ -477,7 +477,7 @@ const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void =>
 /** Clear the stock. */
 const clear = stockroom.fn.write((): void => { stock = 0; });
 interface Job { job_id: TaskId; state: TaskState }
-const job = (): Job => ({ job_id: newTaskId("app_shop"), state: { status: "working" } });
+const job = (): Job => ({ job_id: newTaskId(), state: { status: "working" } });
 /** Look at a job. */
 const findJob = stockroom.fn.read((_: { job_id: TaskId }): Job | null => null);
 /** Export stock asynchronously. */
