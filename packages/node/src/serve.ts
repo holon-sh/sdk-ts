@@ -25,29 +25,26 @@ import { callerOf } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
 
-type OtelApi = typeof import("@opentelemetry/api");
 const TRACE_HEADERS = ["traceparent", "tracestate", "baggage"] as const;
 const hasGlobalOtel = () => Symbol.for("opentelemetry.js.api.1") in globalThis;
 
-let otelPropagation: Promise<OtelApi> | undefined;
+let otelPropagation: Promise<typeof import("@opentelemetry/api")> | undefined;
 
-function setupPropagation(): Promise<OtelApi> {
-  return (otelPropagation ??= Promise.all([
-    import("@opentelemetry/api"),
-    import("@opentelemetry/context-async-hooks"),
-    import("@opentelemetry/core"),
-  ]).then(([api, { AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
-    const manager = new AsyncLocalStorageContextManager().enable();
-    if (!api.context.setGlobalContextManager(manager)) manager.disable();
-    api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
-    return api;
-  }));
-}
+const setupPropagation = () => (otelPropagation ??= Promise.all([
+  import("@opentelemetry/api"),
+  import("@opentelemetry/context-async-hooks"),
+  import("@opentelemetry/core"),
+]).then(([api, { AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
+  const manager = new AsyncLocalStorageContextManager().enable();
+  if (!api.context.setGlobalContextManager(manager)) manager.disable();
+  api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
+  return api;
+}));
 
-function telemetryFor(propagate: boolean, headers: IncomingMessage["headers"]): Promise<OtelApi> | undefined {
-  if (!propagate) return hasGlobalOtel() ? import("@opentelemetry/api") : undefined;
-  if (hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined)) return setupPropagation();
-}
+const telemetryFor = (propagate: boolean, headers: IncomingMessage["headers"]) =>
+  propagate
+    ? (hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined) ? setupPropagation() : undefined)
+    : (hasGlobalOtel() ? import("@opentelemetry/api") : undefined);
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {

@@ -70,15 +70,12 @@ test("an app's own tracer provider is kept, and the dependency continues its cli
 test("an outbound connection opened before a propagator is registered injects trace headers once one is registered", { timeout: 10000 }, async t => {
   propagation.disable();
   t.after(() => propagation.disable());
-  const seen: Array<string | null> = [];
+  const seen: (string | null)[] = [];
   const customFetch: typeof fetch = async (_input, init) => {
     seen.push(new Headers(init?.headers).get("traceparent"));
     const { id, params } = JSON.parse(String(init?.body)) as { id: number; params?: { cursor?: string } };
-    if (!params?.cursor) {
-      propagation.setGlobalPropagator({ inject: (_ctx, carrier, setter) => setter.set(carrier, "traceparent", INCOMING), extract: ctx => ctx, fields: () => ["traceparent"] });
-      return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools: [{ name: "a", inputSchema: { type: "object" } }], nextCursor: "p2", ttlMs: 0, cacheScope: "private" } });
-    }
-    return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools: [{ name: "b", inputSchema: { type: "object" } }], ttlMs: 0, cacheScope: "private" } });
+    if (!params?.cursor) propagation.setGlobalPropagator({ inject: (_ctx, carrier, setter) => setter.set(carrier, "traceparent", INCOMING), extract: ctx => ctx, fields: () => ["traceparent"] });
+    return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools: [], ...(!params?.cursor && { nextCursor: "p2" }), ttlMs: 0, cacheScope: "private" } });
   };
   const { app } = bindApps({ name: "client", version: "1.0.0" }, { app: null }, { app: { endpoint: "http://peer.localhost/mcp", fetch: customFetch } });
   await app.tools.list();

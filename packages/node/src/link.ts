@@ -1,4 +1,4 @@
-import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, jsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
@@ -31,25 +31,35 @@ const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete
 const STREAM_ENDED = -32000;
 const noop = () => {};
 
-type ClientModule = typeof import("@modelcontextprotocol/client");
-interface ClientRuntime {
-  mod: ClientModule;
-  Transport: typeof StreamableHTTPClientTransport;
-  schemas: jsonSchemaValidator;
-}
-
 const hasGlobalPropagator = () => Boolean((globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")]?.propagation);
-let clientRuntime: Promise<ClientRuntime> | undefined;
-let loadedClient: ClientModule | undefined;
+let loadedClient: typeof import("@modelcontextprotocol/client") | undefined;
+let clientRuntime: ReturnType<typeof initClient> | undefined;
 
-export const loadClient = (): Promise<ClientRuntime> => (clientRuntime ??= Promise.all([
+const initClient = () => Promise.all([
   import("@modelcontextprotocol/client"),
   import("@modelcontextprotocol/client/validators/cf-worker"),
 ]).then(([mod, { CfWorkerJsonSchemaValidator }]) => ({
-  mod: (loadedClient = mod),
-  Transport: makeTransport(mod.StreamableHTTPClientTransport),
+  Client: (loadedClient = mod).Client,
+  Transport: class extends mod.StreamableHTTPClientTransport {
+    override send(...[message, options]: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
+      if (!("id" in message && "method" in message) || options?.onRequestStreamEnd) return super.send(message, options);
+      return super.send(message, {
+        ...options,
+        onRequestStreamEnd: () => this.onmessage?.({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
+        }),
+      });
+    }
+  },
   schemas: new CfWorkerJsonSchemaValidator(),
-})));
+}));
+
+const loadClient = () => (clientRuntime ??= initClient());
+
+export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
+  Boolean(loadedClient?.ProtocolError.isInstance(error) && codes.includes(error.code));
 
 /** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
@@ -62,22 +72,6 @@ export function environment(name: string, identity?: IdentityOverride, events = 
   return { endpoint, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
 }
 
-function makeTransport(Base: typeof StreamableHTTPClientTransport): typeof StreamableHTTPClientTransport {
-  return class extends Base {
-    override send(...[message, options]: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
-      if (!("id" in message && "method" in message) || options?.onRequestStreamEnd) return super.send(message, options);
-      return super.send(message, {
-        ...options,
-        onRequestStreamEnd: () => this.onmessage?.({
-          jsonrpc: "2.0",
-          id: message.id,
-          error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
-        }),
-      });
-    }
-  };
-}
-
 export function hostedLink(name: string, session: ToolSession): Extract<Link, { hosted: true }> {
   return { name, hosted: true, session: async (options = {}, run) => { options.signal?.throwIfAborted(); return run(session, options); } };
 }
@@ -85,7 +79,7 @@ export function hostedLink(name: string, session: ToolSession): Extract<Link, { 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const open: EndpointLink["open"] = async (resolved, signal, extension) => {
     signal?.throwIfAborted();
-    const { mod: { Client }, Transport, schemas } = await untilAborted(loadClient(), signal);
+    const { Client, Transport, schemas } = await untilAborted(loadClient(), signal);
     const client = new Client(
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
@@ -191,9 +185,9 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
 /** Whether an error came from a function, a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
 export function isPassing(error: unknown): boolean {
   if (!loadedClient) return error instanceof TypeError;
-  const { ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError } = loadedClient;
+  const { ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError } = loadedClient;
   if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
-  if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
+  if (isProtocolError(error, ProtocolErrorCode.InternalError, STREAM_ENDED)) return true;
   return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));
 }
 

@@ -20,7 +20,7 @@ import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, loadClient, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
@@ -165,9 +165,11 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
     } satisfies Protocol<Untyped>));
 }
 
+const loadTasks = (signal?: AbortSignal) =>
+  untilAborted(import("@modelcontextprotocol/client/ext/tasks").then(({ TasksClientExtension }) => new TasksClientExtension()), signal);
+
 async function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
-  const { TasksClientExtension } = await untilAborted(import("@modelcontextprotocol/client/ext/tasks"), options?.signal);
-  const tasks = new TasksClientExtension();
+  const tasks = await loadTasks(options?.signal);
   return link.connected(options, (_connection, opts) => run(tasks, patient(opts)), tasks);
 }
 
@@ -193,9 +195,7 @@ function tools(link: Link, contract: Contract | null) {
     const hints = contract?.annotations?.[request.name];
     // A tool whose annotations say nothing of its effect is called without a check.
     if ((hints?.readOnlyHint ?? hints?.destructiveHint) !== undefined) checkCall(label, effectOf(hints));
-    const starting = acceptTask
-      ? await untilAborted(import("@modelcontextprotocol/client/ext/tasks").then(({ TasksClientExtension }) => new TasksClientExtension()), given.signal)
-      : undefined;
+    const starting = acceptTask ? await loadTasks(given.signal) : undefined;
     const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
       let next = request;
@@ -213,7 +213,7 @@ function tools(link: Link, contract: Contract | null) {
           const outcome = starting ? await starting.callTool(next, sent) : undefined;
           result = outcome ? (outcome.kind === "task" ? outcome.task : outcome.result) : await client.callTool(next, sent);
         } catch (error) {
-          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && (await loadClient()).mod.ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
+          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && isProtocolError(error, HEADER_MISMATCH)) {
             refreshed = true;
             const { tools } = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
             inputSchema = tools.find(({ name }) => name === request.name)?.inputSchema ?? inputSchema;
