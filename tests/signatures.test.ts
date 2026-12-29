@@ -539,7 +539,7 @@ test("derive says when the app has no TypeScript to read types with", t => {
 });
 
 test("derived signatures persist across processes without modifying the project and invalidate on any input change", t => {
-  const appOptions = { ...compilerOptions, types: ["node", "extra"], paths: { mapped: ["../overrides/mapped.ts", "../types/mapped.ts"] } };
+  const appOptions = { ...compilerOptions, types: ["node", "extra"], paths: { mapped: ["../vendor/node_modules/mapped.d.ts", "../overrides/mapped.ts", "../types/mapped.ts"] } };
   const include = ["extinc/*.ts", "${configDir}/../extcfg/*.ts", "${configDir}/*.ts", "${configDir}/*.js", "${configDir}/nested/*.ts", "${configDir}/../shared/*.ts", "${configDir}/linked/*.ts"];
   const tool = (name: string, fn: string, doc = `/** ${name}. */\n`) => `import { App } from "holon-sh";\n${doc}export const ${name} = ${made}.fn.read(${fn});\n`;
   const outer = project(t, {
@@ -549,8 +549,9 @@ test("derived signatures persist across processes without modifying the project 
     "app/nested/package.json": { type: "module", imports: { "#tag": "./a.ts" } },
     "app/nested/a.ts": `export type Tag = "a";\n`, "app/nested/b.ts": `export type Tag = "b";\n`, "app/nested/use.ts": `export type { Tag } from "#tag";\n`,
     "shared/item.ts": `export interface Item { id: string }\n`, "types/mapped.ts": `export interface Mapped { m: "a" }\n`, "ext/ext.ts": `export interface Ext { ok: boolean }\n`,
+    "app/node_modules/support/package.json": { name: "support", types: "index.d.ts" }, "app/node_modules/support/index.d.ts": `export interface Support { k: "hoisted" }\n`,
     "app/node_modules/dep/package.json": { name: "dep", exports: { ".": "./a.d.ts", "./shape": ["./shape/deep/override.d.ts", "./shape.d.ts", "./shape/index.d.ts"], "./package.json": "./package.json" } },
-    "app/node_modules/dep/a.d.ts": `export interface Dep { v: "a" }\n`, "app/node_modules/dep/b.d.ts": `export interface Dep { v: "b" }\n`,
+    "app/node_modules/dep/a.d.ts": `export interface Dep { v: "a" }\n`, "app/node_modules/dep/b.d.ts": `import type { Support } from "support"; export interface Dep { v: "b"; sup?: Support }\n`,
     "app/node_modules/dep/shape/package.json": { type: "module" }, "app/node_modules/dep/shape/index.d.ts": `export interface Shape { s: "a" }\n`,
     "store/linkdep-v1/package.json": { name: "linkdep", types: "index.d.ts" }, "store/linkdep-v1/index.d.ts": `export interface LinkDep { l: "v1" }\n`,
     "store/linkdep-v2/package.json": { name: "linkdep", types: "index.d.ts" }, "store/linkdep-v2/index.d.ts": `export interface LinkDep { l: "v2" }\n`,
@@ -588,13 +589,15 @@ test("derived signatures persist across processes without modifying the project 
     [() => writeFiles(root, { "nested/package.json": { type: "module", imports: { "#tag": "./b.ts" } } }), has(/"tag":\{"const":"b"\}/)],
     [() => { const file = join(root, "nested/b.ts"); const immediate = run("derive", server, true, `import fs from "node:fs"; const f = ${JSON.stringify(file)}, st = fs.statSync(f); fs.writeFileSync(f, 'export type Tag = "c";\\n'); fs.utimesSync(f, st.atime, st.mtime);`); assert.deepEqual(run("derive", server, false), immediate); }, has(/"tag":\{"const":"c"\}/)],
     [() => writeFiles(root, { "node_modules/dep/package.json": { name: "dep", exports: { ".": "./b.d.ts", "./shape": ["./shape/deep/override.d.ts", "./shape.d.ts", "./shape/index.d.ts"], "./package.json": "./package.json" } } }), has(/"v":\{"const":"b"\}/)],
-    [() => overwritePreservingTimes(join(root, "node_modules/dep/b.d.ts"), `export interface Dep { v: "c" }\n`), has(/"v":\{"const":"c"\}/)],
+    [() => overwritePreservingTimes(join(root, "node_modules/dep/b.d.ts"), `import type { Support } from "support"; export interface Dep { v: "c"; sup?: Support }\n`), has(/"v":\{"const":"c"\}/)],
+    [() => writeFiles(root, { "node_modules/dep/node_modules/support/package.json": { name: "support", types: "index.d.ts" }, "node_modules/dep/node_modules/support/index.d.ts": `export interface Support { k: "nested" }\n` }), has(/"k":\{"const":"nested"\}/)],
     [() => writeFiles(root, { "node_modules/dep/shape.d.ts": `export interface Shape { s: "b" }\n` }), has(/"s":\{"const":"b"\}/)],
     [() => writeFiles(root, { "node_modules/dep/shape/deep/override.d.ts": `export interface Shape { s: "c" }\n` }), has(/"s":\{"const":"c"\}/)],
     [() => writeFiles(root, { "node_modules/@types/extra/index.d.ts": `interface GlobalExtra { added?: string }\n` }), has(/"added":\{"type":"string"\}/)],
     [() => relink(join(root, "node_modules/linkdep"), join(outer, "store/linkdep-v2")), has(/"l":\{"const":"v2"\}/)],
     [() => relink(join(outer, "shared/rev.d.ts"), join(outer, "store/rev-2.d.ts")), has(/"rev":\{"const":"2"\}/)],
     [() => writeFiles(outer, { "overrides/mapped.ts": `export interface Mapped { m: "b" }\n` }), has(/"m":\{"const":"b"\}/)],
+    [() => writeFiles(outer, { "vendor/node_modules/mapped.d.ts": `export interface Mapped { m: "v" }\n` }), has(/"m":\{"const":"v"\}/)],
     [() => { writeFiles(outer, { "types/settings.json": { id: "a" }, "app/tsconfig.json": { extends: "../base/tsconfig.base.json", compilerOptions: { ...appOptions, resolveJsonModule: true, paths: { ...appOptions.paths, settings: ["../overrides/settings.json", "../types/settings.json"] } } }, "app/json.ts": `import type depPkg from "dep/package.json" with { type: "json" };\nimport type settings from "settings" with { type: "json" };\n${tool("lookup", `(): { id: typeof settings.id; pkg: typeof depPkg.name } => ({ id: "a", pkg: "dep" })`)}` }); assert.equal(run("derive", join(root, "json.ts")).ok, true); assert.equal(run("derive", join(root, "json.ts"), false).ok, true); writeFiles(outer, { "overrides/settings.json": { id: 1 } }); }, r => { has(/"id":\{"type":"number"\}/)(r); rmSync(join(root, "json.ts")); }, "derive", join(root, "json.ts")],
     [() => writeFiles(root, { "tsconfig.json": { extends: "../base/tsconfig.base.json", compilerOptions: { ...appOptions, strict: false } } }), r => { assert.equal(r.ok, false); assert.match(r.message ?? "", /strict or strictNullChecks is required/); }],
     [() => writeFiles(root, { "tsconfig.json": { extends: "../base/tsconfig.base.json" }, "extra.ts": tool("hi", '(): string => "hi"') }), r => { assert.ok("extra.ts" in (r.value?.files ?? {})); assert.deepEqual(run("deriveAll", root, false), r); }, "deriveAll", root],
