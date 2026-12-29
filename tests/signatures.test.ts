@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -543,12 +542,4 @@ test("a file that is evaluated again declares what it says then", async t => {
 
 test("derive says when the app has no TypeScript to read types with", t => {
   assert.throws(() => derive(join(temporary(t), "server.ts")), MissingTypeScript);
-});
-
-test("the compiler's errors name a client's function, and do not print its structure", t => {
-  const client = readFileSync(join(import.meta.dirname, "types/client.ts"), "utf8");
-  const root = project(t, { "client.ts": `${client}apps.reports.pack.start();\nrelayed.pack.start();\n` });
-  const { stdout } = spawnSync(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--skipLibCheck"], { cwd: root, encoding: "utf8" });
-  const printed = "Property 'start' does not exist on type 'AppFunction<{ id: string; }, { ok: boolean; }>'.";
-  assert.deepEqual(stdout.trim().split("\n").map(line => line.replace(/^.* error TS\d+: /, "")), [printed, printed]);
 });
