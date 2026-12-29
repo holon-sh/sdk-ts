@@ -46,7 +46,7 @@ import { embedded, filesExtension, received, refusal, unread } from "./ext/files
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { fitted, tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
-import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { checkCall, refuse, runAs, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
@@ -690,7 +690,7 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
   const answers = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
     context().signal.throwIfAborted();
     const args = [...given(input, received), ...found];
-    const returned = await runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed)));
+    const returned = await runAs(name, effect, async () => run(...args), changed);
     const result = await render(returned);
     return told ? told(returned as Job, result) : result;
   };
@@ -891,7 +891,7 @@ export class App implements McpHttpHandler {
       const direct = (...args: unknown[]): unknown => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
         checkCall(name, effect);
-        return runAs(name, effect, () => (effect === "read" ? run(...args) : after(() => run(...args), this.changed)));
+        return runAs(name, effect, () => run(...args), this.changed);
       };
       Object.defineProperty(direct, "name", { value: name });
       const offered = offer(direct, { name, effect, options, signature, run, ...as?.(name) });
