@@ -1,4 +1,4 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskProgress, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskProgress, Tool, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; status: { folder: string } };
@@ -70,6 +70,9 @@ export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();
 for await (const { ids } of apps.reports.orders.watch({}, { signal: AbortSignal.timeout(1000) })) ids.length satisfies number;
 export const awaited: { url: string } = await apps.reports.exportOrders({ store: "sf" });
+export const listOrders: (input: { store?: string }) => Promise<{ ids: string[] }> = apps.reports.orders;
+export const pack: Tool<{ id: string }, { ok: boolean }> = apps.reports.pack;
+await apps.reports.orders();
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
 
@@ -99,6 +102,8 @@ relayed.orders.watch({});
 apps.mail.search.watch({ query: "invoices" });
 // @ts-expect-error
 await apps.mail.search({ query: 1 });
+// @ts-expect-error
+await apps.mail.search();
 // @ts-expect-error
 await apps.mail.serach({ query: "invoices" });
 // @ts-expect-error

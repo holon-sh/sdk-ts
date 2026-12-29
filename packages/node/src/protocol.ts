@@ -342,6 +342,12 @@ export interface Preparable<I> {
  * @category Calling other apps
  */
 export type Tool<I, O, Options = ToolCallOptions> = ((...input: [...Input<I>, options?: Options]) => Promise<O>) & Preparable<I>;
+/**
+ * A {@link Tool} as a function of a client. An interface, so that the compiler's errors print its name and not its structure.
+ *
+ * @category Calling other apps
+ */
+export interface AppFunction<I, O> extends Tool<I, O> {}
 
 /**
  * What a task has beside its plain call, which starts it and waits for the result. Start it to do something else while
@@ -437,11 +443,11 @@ type Marked<S, Mark extends "tasks" | "reads"> = S extends { [M in Mark]: infer 
  *
  * @category Types of generated clients
  */
-export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as ToolName<K>]: Tool<S["inputs"][K], Result<S, K>> };
+export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as ToolName<K>]: AppFunction<S["inputs"][K], Result<S, K>> };
 /**
  * The client of another app or MCP server, as `apps.<app>`:
  *
- * - each of its functions, as a {@link Tool} to call. One declared with `app.task` is {@link Startable} too, and one
+ * - each of its functions, as an {@link AppFunction} to call. One declared with `app.task` is {@link Startable} too, and one
  *   declared with `app.fn.read` is {@link Watchable}.
  * - each of its events, as an {@link EventSource}.
  * - MCP's own `tools`, `tasks` and `resources`, as {@link Protocol} has them.
@@ -449,7 +455,7 @@ export type Tools<S extends Server> = { readonly [K in keyof S["inputs"] as Tool
  * @category Calling other apps
  */
 export type AppClient<S extends Server> = {
-  readonly [K in keyof S["inputs"] as ToolName<K>]: Tool<S["inputs"][K], Result<S, K>>
+  readonly [K in keyof S["inputs"] as ToolName<K>]: AppFunction<S["inputs"][K], Result<S, K>>
     & (K extends Marked<S, "tasks"> ? Startable<S["inputs"][K], Result<S, K>> : unknown)
     & (K extends Marked<S, "reads"> ? Watchable<S["inputs"][K], Result<S, K>> : unknown);
 } & {
