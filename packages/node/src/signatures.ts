@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { specTypeSchemas, type JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
@@ -502,29 +504,137 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   return found;
 }
 
+interface CachedProjects {
+  stamp: string;
+  tsSync: string;
+  complete: boolean;
+  dirs: string[];
+  allowJs: boolean;
+  tree: string;
+  inputs: Record<string, string>;
+  deps: Record<string, string>;
+  files: Record<string, Signatures>;
+}
+
+const TS_FILE = /\.[cm]?tsx?$/;
+const JS_OR_TS_FILE = /\.[cm]?[jt]sx?$/;
+let selfStamp: string | undefined;
+const cacheStamp = () => (selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8")));
+const cacheDir = () => join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`);
+const cachePath = (config: string) => join(cacheDir(), `${hashOf(config)}.json`);
+const statOf = (path: string) => {
+  const { size, mtimeMs, ctimeMs, ino } = statSync(path);
+  return `${size}:${mtimeMs}:${ctimeMs}:${ino}`;
+};
+const under = (parent: string, child: string) => {
+  const rel = relative(parent, child);
+  return Boolean(rel) && !isAbsolute(rel) && rel.split(sep)[0] !== "..";
+};
+const topDirs = (configs: Iterable<string>) => {
+  const dirs = [...new Set([...configs].map(dirname))].sort();
+  return dirs.filter(dir => !dirs.some(other => other !== dir && under(other, dir)));
+};
+
+function treeHash(dirs: string[], allowJs: boolean): string {
+  const match = allowJs ? JS_OR_TS_FILE : TS_FILE;
+  const found: string[] = [];
+  const visit = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".holon") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) visit(path);
+      else if ((entry.isFile() || entry.isSymbolicLink()) && (match.test(entry.name) || entry.name === "package.json")) found.push(path);
+    }
+  };
+  for (const dir of dirs) visit(dir);
+  return hashOf(found.sort().join("\0"));
+}
+
+function readCache(config: string, tsSync: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> | undefined {
+  try {
+    const cached = JSON.parse(readFileSync(cachePath(config), "utf8")) as CachedProjects;
+    if (cached.stamp !== cacheStamp() || cached.tsSync !== tsSync) return undefined;
+    if (wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) return undefined;
+    if (treeHash(cached.dirs, cached.allowJs) !== cached.tree) return undefined;
+    const texts = new Map<string, string>();
+    for (const [path, expected] of Object.entries(cached.inputs)) {
+      const text = readFileSync(path, "utf8");
+      if (hashOf(text) !== expected) return undefined;
+      texts.set(path, text);
+    }
+    for (const [path, expected] of Object.entries(cached.deps)) {
+      if (statOf(path) !== expected) return undefined;
+    }
+    const files = new Map<string, { text: string; signatures: Signatures }>();
+    for (const [path, signatures] of Object.entries(cached.files)) {
+      const text = texts.get(path);
+      if (text === undefined) return undefined;
+      files.set(path, { text, signatures });
+    }
+    return files;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeCache(config: string, entry: CachedProjects): void {
+  const target = cachePath(config);
+  const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    mkdirSync(cacheDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
+    renameSync(tmp, target);
+  } catch {
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+
 function readProjects(root: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> {
   const require = createRequire(join(root, "app.ts"));
-  let typescript: TypeScript;
+  let tsSync: string, tsAst: string;
   try {
-    typescript = { api: require("typescript/sync"), ast: require("typescript/ast") };
+    [tsSync, tsAst] = [require.resolve("typescript/sync"), require.resolve("typescript/ast")];
   } catch (cause) {
     throw new MissingTypeScript("reading functions from their types needs TypeScript 7.1 or later among the app's dependencies", { cause });
   }
   const directory = findUp(root, "tsconfig.json");
   if (!directory) throw new Error(`reading functions from their types needs a tsconfig.json in ${root}`);
   const config = join(directory, "tsconfig.json");
+  const cached = readCache(config, tsSync, wanted);
+  if (cached) return cached;
+  const typescript: TypeScript = { api: require(tsSync), ast: require(tsAst) };
   const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
   const files: ReturnType<typeof readProjects> = new Map();
+  const inputs: Record<string, string> = {};
+  const deps: Record<string, string> = { [tsSync]: statOf(tsSync) };
+  const visited: string[] = [];
+  let allowJs = false, skipped = false;
   const client = new typescript.api.API({ cwd: directory });
   try {
     const configs = new Set([config]);
     for (const each of configs) {
+      visited.push(each);
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
+      allowJs ||= Boolean(program.getCompilerOptions().allowJs);
+      for (const cfg of program.getConfigFileNames()) {
+        const cfgPath = resolve(cfg);
+        inputs[cfgPath] ??= hashOf(readFileSync(cfgPath, "utf8"));
+      }
+      const pkgDir = findUp(dirname(each), "package.json");
+      if (pkgDir) {
+        const pkg = join(pkgDir, "package.json");
+        inputs[pkg] ??= hashOf(readFileSync(pkg, "utf8"));
+      }
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
-      const sources = program.getSourceFileNames().filter(name => !/node_modules[/\\]/.test(relative(directory, name))).map(name => program.getSourceFile(name)!);
+      const sources: Ast.SourceFile[] = [];
+      for (const name of program.getSourceFileNames()) {
+        const path = resolve(name);
+        if (/node_modules[/\\]/.test(relative(directory, path))) deps[path] ??= statOf(path);
+        else sources.push(program.getSourceFile(name)!);
+      }
       const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
         const home = ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === HOME ? checker.getSymbolAtLocation(stmt.moduleSpecifier) : undefined;
         return home ? [home] : [];
@@ -533,16 +643,30 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
         const path = resolve(source.fileName);
         if (files.has(path)) continue;
         const text = readFileSync(path, "utf8");
+        inputs[path] ??= hashOf(text);
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));
           files.set(path, { text, signatures: Object.assign({}, ...found) });
         } catch (error) {
           if (failing(path)) throw error;
+          skipped = true;
         }
       }
-      if (wanted && files.has(wanted)) return files;
+      if (wanted && files.has(wanted)) break;
     }
-    if (wanted) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
+    if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
+    const dirs = topDirs(visited);
+    writeCache(config, {
+      stamp: cacheStamp(),
+      tsSync,
+      complete: !skipped && visited.length === configs.size,
+      dirs,
+      allowJs,
+      tree: treeHash(dirs, allowJs),
+      inputs,
+      deps,
+      files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),
+    });
     return files;
   } finally {
     client.close();
