@@ -674,18 +674,18 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   };
   const trackAncestors = (from: string, watch = false) => {
     for (let dir = from; ; dir = dirname(dir)) {
-      if (basename(dir) === "node_modules") watch = false;
-      else {
-        const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg);
-        if (watch) { watchedDirs.add(dir); watch = !hasPkg; }
-        if (!seen.has(dir)) {
-          seen.add(dir);
+      const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg), isNm = basename(dir) === "node_modules";
+      if (isNm) watch = false;
+      else if (watch) { watchedDirs.add(dir); watch = !hasPkg; }
+      if (!seen.has(dir)) {
+        seen.add(dir);
+        if (hasPkg) hashPaths.add(pkg);
+        if (!isNm) {
           const nm = join(dir, "node_modules");
           watchedDirs.add(nm);
           if (existsSync(join(nm, "@types"))) roots.add(join(nm, "@types"));
-          if (hasPkg) hashPaths.add(pkg);
-        } else if (!watch) break;
-      }
+        }
+      } else if (!watch) break;
       if (dirname(dir) === dir) break;
     }
   };
