@@ -40,7 +40,7 @@ export function checkCall(called: string, effect: Effect): void {
   if (why) refuse(why);
 }
 
-export function after<T>(run: () => T, done: () => void): T {
+function after<T>(run: () => T, done: () => void): T {
   let returned: T | undefined;
   try {
     returned = run();
@@ -50,9 +50,9 @@ export function after<T>(run: () => T, done: () => void): T {
   }
 }
 
-export function runAs<T>(name: string, effect: Effect, run: () => T): T {
+export function runAs<T>(name: string, effect: Effect, run: () => T, changed?: () => void): T {
   const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
-  return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); });
+  return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); if (effect !== "read") changed?.(); });
 }
 
 const serving = (): number => (globals[SERVING_KEY] as number | undefined) ?? 0;
