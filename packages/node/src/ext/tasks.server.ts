@@ -1,6 +1,6 @@
 // Server side of https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
 import { inputResponse, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { ListToolsResult, McpServer, ServerContext, Tool } from "@modelcontextprotocol/server";
+import type { ListToolsResult, ServerExtensionContext, Tool } from "@modelcontextprotocol/server";
 import { declaresTasksExtension, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context } from "../context.js";
 import { crashed, failure } from "../failures.js";
@@ -27,7 +27,23 @@ export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtens
     }
   };
 
-  return new TasksExtension({
+  return new class extends TasksExtension {
+    override setup(ctx: ServerExtensionContext): void {
+      super.setup(ctx);
+      ctx.use("tools/list", async (request, raw, next) => {
+        const listed = await next(request, raw) as ListToolsResult;
+        const asks = shows("form", raw, ctx.mcp), starts = declaresTasksExtension(raw);
+        return { ...listed, tools: listed.tools.map((tool: Tool): Tool => {
+          const { jobs, signature } = tools.get(tool.name) ?? {};
+          if (starts && jobs?.result) return { ...tool, outputSchema: listed.tools.find(({ name }) => name === jobs.result!.name)?.outputSchema };
+          const answer = signature?.answer?.name;
+          if (!asks || !answer) return tool;
+          const { [answer]: _, question_id, question, ...properties } = tool.inputSchema.properties ?? {};
+          return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: Object.keys(properties) } };
+        }) };
+      });
+    }
+  }({
     create: async ({ context: made }) => ({ status: "working", ...taskOf(String(made?.taskId)) }),
     get: taskId => find(taskId, async ({ jobs, start, job, job: { state }, ref }) => {
       switch (state.status) {
@@ -59,18 +75,4 @@ export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtens
       else if (given.action === "decline") await jobs.cancel?.call(ref, job);
     })),
   });
-}
-
-/** Lists each tool as the client that asks can use it. */
-export async function fitted(tools: ReadonlyMap<string, Offered>, listed: ListToolsResult, raw: ServerContext, server: McpServer): Promise<ListToolsResult> {
-  const asks = shows("form", raw, server), starts = declaresTasksExtension(raw);
-  const fit = (tool: Tool): Tool => {
-    const { jobs, signature } = tools.get(tool.name) ?? {};
-    if (starts && jobs?.result) return { ...tool, outputSchema: listed.tools.find(({ name }) => name === jobs.result!.name)?.outputSchema };
-    const answer = signature?.answer?.name;
-    if (!asks || !answer) return tool;
-    const { [answer]: _, question_id, question, ...properties } = tool.inputSchema.properties ?? {};
-    return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: Object.keys(properties) } };
-  };
-  return { ...listed, tools: listed.tools.map(fit) };
 }
