@@ -327,11 +327,6 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
   return { person: { clientId: client_id ?? "", scopes: (scope ?? "").split(" ").filter(Boolean), extra }, expiresAt };
 }
 
-/**
- * Registers an OTLP tracer provider along with the AsyncLocalStorage context manager and W3C propagators when
- * OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true", unless the app registered its own provider.
- * Without an OTLP endpoint, context propagation is registered lazily on the first traced request.
- */
 async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;
   const [api, { BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
