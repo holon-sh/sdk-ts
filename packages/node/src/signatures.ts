@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -496,17 +496,11 @@ type ProjectFiles = Map<string, { text: string; signatures: Signatures }>;
 
 interface CachedProjects extends Pick<DerivedBundle, "files"> {
   complete: boolean;
-  dirs: string[];
-  depDirs: string[];
-  nmDirs: string[];
-  allowJs?: boolean;
-  tree: string;
-  hashes: Record<string, string>;
-  deps: Record<string, string>;
+  inputs: Record<string, string>;
 }
 
 const SKIP_DIRS = new Set(["node_modules", ".git", ".holon"]);
-const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(each => typeof each === "string");
+const SKIP_REL = /(?:^|[/\\])(?:\.\.|node_modules|\.git|\.holon)(?:[/\\]|$)/;
 let selfStamp: string | undefined;
 const cachePath = (config: string, tsSync: string) =>
   join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
@@ -514,42 +508,51 @@ const owned = (dir: string) => {
   const info = lstatSync(dir);
   return info.isDirectory() && (!process.getuid || info.uid === process.getuid());
 };
-const statOf = (path: string) => {
-  const { size, mtimeMs, ctimeMs, ino } = statSync(path);
-  return `${size}:${mtimeMs}:${ctimeMs}:${ino}`;
-};
+const isDir = (path: string) => Boolean(statSync(path, { throwIfNoEntry: false })?.isDirectory());
+const statOf = (info: Stats) => `${info.size}:${info.mtimeMs}:${info.ctimeMs}:${info.ino}`;
 const linkOf = (path: string) => {
   try { return realpathSync(path); }
   catch { return readlinkSync(path); }
 };
-const readDisk = (path: string, fallback: string): [text: string, matched: boolean] => {
+const readDisk = (path: string, fallback: string | undefined): [text: string, matched: boolean] => {
   try {
     const disk = readFileSync(path, "utf8");
-    return (disk.charCodeAt(0) === 0xFEFF ? disk.slice(1) : disk) === fallback ? [disk, true] : [fallback, false];
+    return disk.replace(/^\uFEFF/, "") === fallback ? [disk, true] : [fallback ?? "", false];
   } catch {
-    return [fallback, false];
+    return [fallback ?? "", false];
   }
 };
 const rootOf = (baseDir: string, spec: string) => {
   const base = resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
   return /[*?]|\.[cm]?[jt]sx?$/i.test(spec) ? base : resolve(baseDir, spec || ".");
 };
+const topRoots = (dirs: Iterable<string>) => {
+  const kept: string[] = [];
+  for (const dir of [...new Set(dirs)].sort((a, b) => a.length - b.length)) {
+    if (!kept.some(parent => { const rel = relative(parent, dir); return !isAbsolute(rel) && !SKIP_REL.test(rel); })) kept.push(dir);
+  }
+  return kept;
+};
+const configRoots = (cfg: string, parsed: Api.ParsedCommandLine, inNodeModules: (path: string) => boolean) => {
+  const dir = dirname(cfg), raw = isRecord(parsed.raw) ? parsed.raw : undefined;
+  const dirs = [...parsed.options.rootDirs ?? [], ...parsed.options.typeRoots ?? []].map(each => resolve(dir, each)).filter(each => !inNodeModules(each));
+  const includes = Array.isArray(raw?.include) ? raw.include.filter((spec): spec is string => typeof spec === "string").map(spec => rootOf(dir, spec)) : [];
+  return [dir, ...dirs, ...includes];
+};
+const sameConfig = (a: Api.ParsedCommandLine | undefined, b: Api.ParsedCommandLine) => isDeepStrictEqual([a?.options, a?.raw], [b.options, b.raw]);
 const dirEntries = (dir: string, scoped = false): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     if (scoped && entry.name.startsWith(".")) return [];
     const path = join(dir, entry.name);
     const item = entry.isSymbolicLink() ? `${path}\t${linkOf(path)}` : path;
-    if (scoped && entry.name.startsWith("@") && (entry.isDirectory() || entry.isSymbolicLink()) && statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
-      return [item, ...dirEntries(path)];
-    }
-    return [item];
+    return scoped && entry.name.startsWith("@") && isDir(path) ? [item, ...dirEntries(path)] : [item];
   });
 
-function treeOf(dirs: string[], depDirs: string[], nmDirs: string[], allowJs = false): string {
+function walkTree(root: string, allowJs: boolean): string {
   const match = allowJs ? /\.[cm]?[jt]sx?$|^package\.json$/ : /\.[cm]?tsx?$|^package\.json$/;
   const seen = new Set<string>(), found: string[] = [];
   const walk = (dir: string) => {
-    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    if (!isDir(dir)) return;
     const real = realpathSync(dir);
     if (seen.has(real)) return;
     seen.add(real);
@@ -561,47 +564,52 @@ function treeOf(dirs: string[], depDirs: string[], nmDirs: string[], allowJs = f
       if (!entry.isDirectory() && match.test(entry.name)) found.push(path);
     }
   };
-  dirs.forEach(walk);
-  for (const dir of depDirs) if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) found.push(...dirEntries(dir));
-  for (const nm of nmDirs) if (statSync(nm, { throwIfNoEntry: false })?.isDirectory()) found.push(realpathSync(nm), ...dirEntries(nm, true));
+  walk(root);
   return hashOf(found.sort().join("\0"));
 }
+
+const dirDigest = (path: string, kind: "d" | "n"): [string] =>
+  [`${kind}:${isDir(path) ? hashOf([realpathSync(path), ...dirEntries(path, kind === "n")].sort().join("\0")) : ""}`];
+
+const DIGESTS = {
+  h: (path: string): [string, string] => { const text = readFileSync(path, "utf8"); return [`h:${hashOf(text)}`, text]; },
+  s: (path: string): [string] => [`s:${statOf(statSync(path))}`],
+  t: (path: string): [string] => [`t:${walkTree(path, false)}`],
+  j: (path: string): [string] => [`j:${walkTree(path, true)}`],
+  d: (path: string): [string] => dirDigest(path, "d"),
+  n: (path: string): [string] => dirDigest(path, "n"),
+};
+type DigestKind = keyof typeof DIGESTS;
+const digestOf = (path: string, kind: string): [string, string?] | undefined =>
+  (Object.hasOwn(DIGESTS, kind) ? DIGESTS[kind as DigestKind](path) : undefined);
 
 function readCache(target: string, wanted?: string): ProjectFiles | undefined {
   try {
     if (!owned(dirname(target))) return undefined;
     const cached: unknown = JSON.parse(readFileSync(target, "utf8"));
-    if (
-      !isRecord(cached) || typeof cached.complete !== "boolean" || typeof cached.tree !== "string" ||
-      !isStringArray(cached.dirs) || !isStringArray(cached.depDirs) || !isStringArray(cached.nmDirs) ||
-      (cached.allowJs !== undefined && typeof cached.allowJs !== "boolean") ||
-      !isRecord(cached.files) || !isRecord(cached.hashes) || !isRecord(cached.deps)
-    ) return undefined;
-    if ((wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) || treeOf(cached.dirs, cached.depDirs, cached.nmDirs, cached.allowJs) !== cached.tree) return undefined;
+    if (!isRecord(cached) || typeof cached.complete !== "boolean" || !isRecord(cached.files) || !isRecord(cached.inputs)) return undefined;
+    if (wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) return undefined;
     const files: ProjectFiles = new Map();
-    for (const [path, expected] of Object.entries(cached.hashes)) {
+    for (const [path, expected] of Object.entries(cached.inputs)) {
       if (typeof expected !== "string") return undefined;
-      const text = readFileSync(path, "utf8");
-      if (hashOf(text) !== expected) return undefined;
-      if (Object.hasOwn(cached.files, path)) {
+      const actual = digestOf(path, expected.slice(0, 1));
+      if (actual?.[0] !== expected) return undefined;
+      if (expected[0] === "h" && Object.hasOwn(cached.files, path)) {
         const signatures = cached.files[path];
         if (!isRecord(signatures) || !Object.values(signatures).every(isRecord)) return undefined;
-        files.set(path, { text, signatures: signatures as Signatures });
+        files.set(path, { text: actual[1]!, signatures: signatures as Signatures });
       }
     }
-    if (files.size !== Object.keys(cached.files).length) return undefined;
-    return Object.entries(cached.deps).every(([path, expected]) => typeof expected === "string" && statOf(path) === expected) ? files : undefined;
+    return files.size === Object.keys(cached.files).length ? files : undefined;
   } catch {
     return undefined;
   }
 }
 
-function writeCache(target: string, entry: Omit<CachedProjects, "tree">, preTrees: Map<string, string>): void {
+function writeCache(target: string, payload: CachedProjects): void {
   const dir = dirname(target);
   const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    for (const [rootDir, before] of preTrees) if (treeOf([rootDir], [], [], true) !== before) return;
-    const payload: CachedProjects = { ...entry, tree: treeOf(entry.dirs, entry.depDirs, entry.nmDirs, entry.allowJs) };
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!owned(dir)) return;
     writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
@@ -629,32 +637,28 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
   const files: ProjectFiles = new Map();
-  const hashes: Record<string, string> = {};
-  const deps: Record<string, string> = {};
+  const inputs: Record<string, string> = {};
   const roots = new Set<string>(), depDirs = new Set<string>(), nmDirs = new Set<string>(), seenPkg = new Set<string>();
   const preTrees = new Map<string, string>();
   let cacheable = true, visited = 0, allowJs = false, skipped = false;
-  const record = (fn: () => void) => { try { fn(); } catch { cacheable = false; } };
+  const record = (fn: () => void) => { if (!cacheable) return; try { fn(); } catch { cacheable = false; } };
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
   const hashPkgs = (from: string) => {
     for (let dir = from; !seenPkg.has(dir); dir = dirname(dir)) {
       seenPkg.add(dir);
-      if (basename(dir) !== "node_modules") {
-        const nm = join(dir, "node_modules");
-        if (!inNodeModules(dir) || existsSync(nm)) nmDirs.add(nm);
-      }
-      const pkg = join(dir, "package.json");
-      if (existsSync(pkg)) record(() => { hashes[pkg] ??= hashOf(readFileSync(pkg, "utf8")); });
+      const nm = join(dir, "node_modules"), pkg = join(dir, "package.json");
+      if (basename(dir) !== "node_modules" && (!inNodeModules(dir) || existsSync(nm))) nmDirs.add(nm);
+      if (existsSync(pkg)) record(() => { inputs[pkg] ??= DIGESTS.h(pkg)[0]; });
       if (dirname(dir) === dir) break;
     }
   };
   const trackDepDirs = (from: string, insideNodeModules: boolean) => {
-    for (let dir = from; insideNodeModules ? inNodeModules(dir) && basename(dir) !== "node_modules" : true; dir = dirname(dir)) {
+    for (let dir = from; !insideNodeModules || (inNodeModules(dir) && basename(dir) !== "node_modules"); dir = dirname(dir)) {
       depDirs.add(dir);
       if ((!insideNodeModules && existsSync(join(dir, "package.json"))) || dirname(dir) === dir) break;
     }
   };
-  record(() => { deps[tsSync] = statOf(tsSync); });
+  record(() => { inputs[tsSync] = DIGESTS.s(tsSync)[0]; });
   hashPkgs(dirname(tsSync));
   const client = new typescript.api.API({ cwd: directory });
   try {
@@ -662,29 +666,38 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     for (const each of configs) {
       visited++;
       const configDir = dirname(each);
-      roots.add(configDir);
       hashPkgs(configDir);
-      if (!preTrees.has(configDir)) record(() => { preTrees.set(configDir, treeOf([configDir], [], [], true)); });
+      let parsedBefore: Api.ParsedCommandLine | undefined;
+      record(() => {
+        parsedBefore = client.parseConfigFile(each);
+        const kind = parsedBefore.options.allowJs || parsedBefore.options.checkJs ? "j" : "t";
+        for (const rootDir of topRoots(configRoots(each, parsedBefore, inNodeModules)))
+          if (!preTrees.has(rootDir)) preTrees.set(rootDir, DIGESTS[kind](rootDir)[0]);
+      });
+      const started = Date.now() - 2000;
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
       const options = program.getCompilerOptions();
       allowJs ||= Boolean(options.allowJs || options.checkJs);
-      for (const dir of [...options.rootDirs ?? [], ...options.typeRoots ?? []]) {
-        const resolved = resolve(configDir, dir);
-        if (!inNodeModules(resolved)) roots.add(resolved);
-      }
-      const raw = isRecord(project.parsedCommandLine.raw) ? project.parsedCommandLine.raw : undefined;
-      if (Array.isArray(raw?.include)) for (const spec of raw.include) if (typeof spec === "string") roots.add(rootOf(configDir, spec));
-      for (const file of program.getConfigFileNames()) {
-        const cfg = resolve(configDir, file);
-        record(() => { hashes[cfg] ??= hashOf(readFileSync(cfg, "utf8")); });
-      }
+      for (const rootDir of configRoots(each, project.parsedCommandLine, inNodeModules)) roots.add(rootDir);
+      record(() => {
+        for (const file of program.getConfigFileNames()) {
+          const cfg = resolve(configDir, file);
+          inputs[cfg] ??= DIGESTS.h(cfg)[0];
+        }
+        if (!sameConfig(parsedBefore, project.parsedCommandLine) || !sameConfig(client.parseConfigFile(each), project.parsedCommandLine)) cacheable = false;
+      });
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       const sources = program.getSourceFileNames().flatMap(name => {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
-        record(() => { deps[path] ??= statOf(path); });
+        record(() => {
+          const info = statSync(path), entry = `s:${statOf(info)}`;
+          const stale = Math.max(info.mtimeMs, info.ctimeMs) >= started && (!readDisk(path, program.getSourceFile(name)?.text)[1] || DIGESTS.s(path)[0] !== entry);
+          if ((inputs[path] ?? entry) !== entry || stale) cacheable = false;
+          inputs[path] = entry;
+        });
         trackDepDirs(dirname(path), true);
         hashPkgs(dirname(path));
         return [];
@@ -702,7 +715,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         roots.add(dir);
         if (/^\.\.[/\\]/.test(relative(configDir, path))) trackDepDirs(dir, false);
         hashPkgs(dir);
-        hashes[path] ??= hashOf(text);
+        inputs[path] ??= `h:${hashOf(text)}`;
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));
           files.set(path, { text, signatures: Object.assign({}, ...found) });
@@ -714,16 +727,12 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       if (wanted && files.has(wanted)) break;
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
-    if (cacheable) writeCache(target, {
-      complete: !skipped && visited === configs.size,
-      dirs: [...roots],
-      depDirs: [...depDirs],
-      nmDirs: [...nmDirs],
-      ...(allowJs && { allowJs }),
-      hashes,
-      deps,
-      files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),
-    }, preTrees);
+    record(() => {
+      for (const [kind, paths] of [[allowJs ? "j" : "t", topRoots(roots)], ["d", depDirs], ["n", nmDirs]] as const)
+        for (const dir of paths) inputs[dir] ??= DIGESTS[kind](dir)[0];
+      if ([...preTrees].every(([dir, before]) => (inputs[dir]?.[0] === before[0] ? inputs[dir] : DIGESTS[before[0] as DigestKind](dir)[0]) === before))
+        writeCache(target, { complete: !skipped && visited === configs.size, inputs, files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])) });
+    });
     return files;
   } finally {
     client.close();
