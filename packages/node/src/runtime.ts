@@ -13,14 +13,14 @@
  *
  * @module holon-sh/runtime
  */
-import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
-import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
+import type { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
@@ -165,8 +165,11 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
     } satisfies Protocol<Untyped>));
 }
 
-function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
-  const tasks = new TasksClientExtension();
+const loadTasks = (signal?: AbortSignal) =>
+  untilAborted(import("@modelcontextprotocol/client/ext/tasks").then(({ TasksClientExtension }) => new TasksClientExtension()), signal);
+
+async function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
+  const tasks = await loadTasks(options?.signal);
   return link.connected(options, (_connection, opts) => run(tasks, patient(opts)), tasks);
 }
 
@@ -180,6 +183,7 @@ const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
 const HEADER_MISMATCH = -32020;
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 const isCreateTaskResult = (value: WireToolResult): value is CreateTaskResult => "resultType" in value && value.resultType === "task";
+const isInputRequiredResult = (value: WireToolResult): value is InputRequiredResult => "resultType" in value && value.resultType === "input_required";
 
 function tools(link: Link, contract: Contract | null) {
   const { name } = link;
@@ -191,7 +195,7 @@ function tools(link: Link, contract: Contract | null) {
     const hints = contract?.annotations?.[request.name];
     // A tool whose annotations say nothing of its effect is called without a check.
     if ((hints?.readOnlyHint ?? hints?.destructiveHint) !== undefined) checkCall(label, effectOf(hints));
-    const starting = acceptTask ? new TasksClientExtension() : undefined;
+    const starting = acceptTask ? await loadTasks(given.signal) : undefined;
     const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
       let next = request;
@@ -206,10 +210,12 @@ function tools(link: Link, contract: Contract | null) {
             ready = files.ready;
           }
           const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
-          const outcome = starting ? await starting.callTool(next, sent) : undefined;
-          result = outcome ? (outcome.kind === "task" ? outcome.task : outcome.result) : await client.callTool(next, sent);
+          if (starting) {
+            const outcome = await starting.callTool(next, sent);
+            result = outcome.kind === "task" ? outcome.task : outcome.result;
+          } else result = await client.callTool(next, sent);
         } catch (error) {
-          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && ProtocolError.isInstance(error) && error.code === HEADER_MISMATCH) {
+          if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && isProtocolError(error, HEADER_MISMATCH)) {
             refreshed = true;
             const { tools } = await connection.client.listTools(undefined, { ...patient(options), cacheMode: "refresh" });
             inputSchema = tools.find(({ name }) => name === request.name)?.inputSchema ?? inputSchema;

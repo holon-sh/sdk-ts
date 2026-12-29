@@ -20,14 +20,31 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { context, propagation, trace } from "@opentelemetry/api";
-import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { CompositePropagator, getBooleanFromEnv, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
+import { context, propagation, ProxyTracerProvider, trace } from "@opentelemetry/api";
 import type { AuthInfo } from "@modelcontextprotocol/client";
-import mime from "mime";
 import { callerOf } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
+
+const TRACE_HEADERS = ["traceparent", "tracestate", "baggage"] as const;
+const NOOP_PROVIDER = new ProxyTracerProvider().getDelegate();
+const hasTracer = () => {
+  const provider = trace.getTracerProvider();
+  return !(provider instanceof ProxyTracerProvider) || provider.getDelegate() !== NOOP_PROVIDER;
+};
+let otelPropagation: Promise<void> | undefined;
+
+const setupPropagation = () => (otelPropagation ??= Promise.all([
+  import("@opentelemetry/context-async-hooks"),
+  import("@opentelemetry/core"),
+]).then(([{ AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
+  const manager = new AsyncLocalStorageContextManager().enable();
+  if (!context.setGlobalContextManager(manager)) manager.disable();
+  propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
+}).catch((error: unknown) => {
+  otelPropagation = undefined;
+  throw error;
+}));
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -155,6 +172,8 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
+    if (stopping && (hasTracer() || TRACE_HEADERS.some(name => req.headers[name] !== undefined))) await setupPropagation();
+    if (res.closed && !res.writableEnded) return;
     const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.once("close", () => {
@@ -165,8 +184,8 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     });
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
-      if (!name.startsWith("x-holon-") && name !== "txn-token" && name !== "authorization") for (const value of values) headers.append(name, value);
-    const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
+      if (!/^(?:x-holon-|txn-token$|authorization$)/.test(name)) for (const value of values) headers.append(name, value);
+    const body = ["GET", "HEAD"].includes(req.method!) ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
     try {
       const response = await within(() =>
         handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal }), { authInfo }),
@@ -196,13 +215,14 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     return;
   }
   const root = directory && (await webRoot(directory));
-  const found = root && (req.method === "GET" || req.method === "HEAD") ? await locate(root, url.pathname) : undefined;
+  if (!root) return void (await missing(undefined, url.pathname, req, res));
+  const found = ["GET", "HEAD"].includes(req.method!) ? await locate(root, url.pathname) : undefined;
   // A pipelined request has no socket until its turn, and is never told if the client leaves before then.
   if (found && !res.socket) await once(res, "socket");
   const file = found && (await open(found.name).catch(() => undefined));
-  if (!root || !found || !file) return void (await missing(root, url.pathname, req, res));
+  if (!found || !file) return void (await missing(root, url.pathname, req, res));
   try {
-    const type = mime.getType(found.name) ?? "application/octet-stream";
+    const type = (await import("mime")).default.getType(found.name) ?? "application/octet-stream";
     const headers: Record<string, string> = { "content-type": type.startsWith("text/") ? `${type}; charset=utf-8` : type, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
     if (type === "text/html") {
       const twin = found.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
@@ -301,19 +321,10 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
   return { person: { clientId: client_id ?? "", scopes: (scope ?? "").split(" ").filter(Boolean), extra }, expiresAt };
 }
 
-/**
- * Registers what an app needs to continue the traces it is called in, unless the app registered its own: an
- * AsyncLocalStorage context manager and the W3C trace context and baggage propagators always, and a tracer provider
- * exporting over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true". Without a provider,
- * context still flows from each request to the calls it makes, and nothing is exported.
- */
 async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
-  const manager = new AsyncLocalStorageContextManager().enable();
-  if (!context.setGlobalContextManager(manager)) manager.disable();
-  propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
-  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || getBooleanFromEnv("OTEL_SDK_DISABLED")) return;
-  // The SDK loads only when it will export, so an app without an endpoint never pays for it.
-  const [{ BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;
+  const [, { BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+    setupPropagation(),
     import("@opentelemetry/sdk-trace"),
     import("@opentelemetry/exporter-trace-otlp-proto"),
     import("@opentelemetry/resources"),
