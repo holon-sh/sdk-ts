@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -498,13 +498,15 @@ interface CachedProjects extends Pick<DerivedBundle, "files"> {
   complete: boolean;
   flags: number;
   hashes: string[];
-  stats: string[];
   dirs: string[];
   trees: string[];
   digest: string;
 }
 
+type FileCheck = string | Buffer | (() => string | undefined);
+
 const SKIP_DIRS = new Set(["node_modules", ".git", ".holon"]);
+const PKG_ROOT = /^(.*[/\\]node_modules[/\\](?:@[^/\\]+[/\\][^/\\]+|[^@/\\][^/\\]*))(?:[/\\]|$)/;
 let selfStamp: string | undefined;
 const cachePath = (config: string, tsSync: string) =>
   join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
@@ -516,43 +518,43 @@ const linkOf = (path: string) => {
   try { return realpathSync(path); }
   catch { return readlinkSync(path); }
 };
-const isStale = (info: Stats, cutoff?: number) => cutoff !== undefined && Math.max(info.mtimeMs, info.ctimeMs) >= cutoff;
+const stripBom = (text: string) => text.replace(/^\uFEFF/, "");
+const pkgRootOf = (path: string) => dirname(path).match(PKG_ROOT)?.[1];
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every(each => typeof each === "string");
 const isCache = (value: unknown): value is CachedProjects =>
   isRecord(value) && typeof value.complete === "boolean" && typeof value.flags === "number" && typeof value.digest === "string"
-  && isRecord(value.files) && [value.hashes, value.stats, value.dirs, value.trees].every(isStrings);
-const dirOf = (baseDir: string, spec: string) => resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
-const configRoots = (cfg: string, { options, raw }: Api.ParsedCommandLine) => {
-  const dir = dirname(cfg);
-  const pathsBase = resolve(dir, ["baseUrl", "pathsBasePath"].map(key => Reflect.get(options, key)).find((value): value is string => typeof value === "string") ?? dir);
+  && isRecord(value.files) && [value.hashes, value.dirs, value.trees].every(isStrings);
+const dirOf = (baseDir: string, spec: string) => resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, ""));
+const configRoots = (configDir: string, dir: string, raw: unknown): string[] => {
+  if (!isRecord(raw)) return [];
+  const at = (spec: string) => spec.replace(/^\$\{configDir\}(?=[/\\]|$)/, configDir);
+  const list = (value: unknown) => (isStrings(value) ? value : []);
+  const opts = isRecord(raw.compilerOptions) ? raw.compilerOptions : {};
+  const base = [opts.baseUrl, opts.pathsBasePath].find((value): value is string => typeof value === "string");
+  const pathsBase = resolve(dir, at(base ?? "."));
   return [
-    dir,
-    ...[...options.rootDirs ?? [], ...options.typeRoots ?? []].map(each => resolve(dir, each)),
-    ...Object.values(options.paths ?? {}).flat().map(spec => dirOf(pathsBase, spec)),
-    ...(isRecord(raw) && Array.isArray(raw.include) ? raw.include.filter((spec): spec is string => typeof spec === "string").map(spec => (/[*?]|\.[cm]?[jt]sx?$|\.json$/i.test(spec) ? dirOf(dir, spec) : resolve(dir, spec || "."))) : []),
-  ];
+    ...list(raw.include).map(spec => (/[*?]|\.[cm]?[jt]sx?$|\.json$/i.test(spec) ? dirOf(dir, at(spec)) : resolve(dir, at(spec)))),
+    ...list(raw.files).map(spec => dirOf(dir, at(spec))),
+    ...[...list(opts.rootDirs), ...list(opts.typeRoots)].map(spec => resolve(dir, at(spec))),
+    ...Object.values(isRecord(opts.paths) ? opts.paths : {}).flatMap(list).map(spec => dirOf(pathsBase, at(spec))),
+  ].filter(root => basename(root) !== "node_modules");
 };
 
 function fingerprint(
-  { hashes, stats, dirs, trees, flags }: Pick<CachedProjects, "hashes" | "stats" | "dirs" | "trees" | "flags">,
-  cutoff?: number,
-  texts?: Map<string, string>,
+  { hashes, dirs, trees, flags }: Pick<CachedProjects, "hashes" | "dirs" | "trees" | "flags">,
+  texts?: Map<string, string | undefined>,
+  verify?: { started: number; files: Map<string, FileCheck>; recent: boolean },
 ): string | undefined {
-  const parts: string[] = [];
-  for (const path of stats) {
-    const info = statSync(path);
-    if (isStale(info, cutoff)) return undefined;
-    parts.push(`${info.size}:${info.mtimeMs}:${info.ctimeMs}:${info.ino}`);
-  }
+  const hash = createHash("sha256").update(`${flags}`);
   const match = new RegExp(`\\.[cm]?${flags & 1 ? "[jt]" : "t"}sx?$|${flags & 2 ? "\\.json$" : "^package\\.json$"}`);
-  let racy = false;
+  const recentDirs = new Set<string>();
   const scan = (roots: string[], recursive: boolean) => {
     const seen = new Set<string>(), found: string[] = [];
-    const walk = (dir: string, scoped: boolean) => {
-      const info = statSync(dir, { throwIfNoEntry: false });
-      if (racy || !info?.isDirectory()) return;
-      if (isStale(info, cutoff)) return void (racy = true);
-      const real = realpathSync(dir);
+    const enter = (dir: string, scoped: boolean) => {
+      if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) walk(dir, realpathSync(dir), scoped);
+    };
+    const walk = (dir: string, real: string, scoped: boolean) => {
+      if (verify && statSync(dir).ctimeMs >= verify.started) { verify.recent = true; recentDirs.add(dir).add(real); }
       if (!recursive || real !== dir) found.push(`${dir}\t${real}`);
       if (seen.has(real)) return;
       seen.add(real);
@@ -563,26 +565,42 @@ function fingerprint(
         const item = entry.isSymbolicLink() ? `${path}\t${linkOf(path)}` : path;
         if (!recursive) {
           found.push(item);
-          if (scoped && name.startsWith("@")) walk(path, false);
+          if (scoped && name.startsWith("@")) enter(path, false);
+        } else if (entry.isDirectory()) {
+          walk(path, join(real, name), false);
         } else {
-          if (entry.isDirectory() || entry.isSymbolicLink()) walk(path, false);
-          if (!entry.isDirectory() && match.test(name)) found.push(item);
+          if (entry.isSymbolicLink()) enter(path, false);
+          if (match.test(name)) found.push(item);
         }
       }
     };
-    for (const root of roots) walk(root, !recursive && basename(root) === "node_modules");
-    parts.push("", ...found.sort());
+    for (const root of roots) enter(root, !recursive && basename(root) === "node_modules");
+    hash.update(`\0${found.sort().join("\0")}\0`);
   };
   scan(dirs, false);
   scan(trees, true);
-  if (racy) return undefined;
+  const hasRecentAncestor = (path: string) => {
+    for (let dir = dirname(path); recentDirs.size; dir = dirname(dir)) {
+      if (recentDirs.has(dir)) return true;
+      if (basename(dir) === "node_modules" || dirname(dir) === dir) return recentDirs.has(dirname(dir));
+    }
+    return false;
+  };
+  const matches = (path: string, buf: Buffer): boolean => {
+    if (!verify) return true;
+    const check = verify.files.get(path);
+    if (typeof check === "string") return stripBom(buf.toString("utf8")) === check;
+    if (Buffer.isBuffer(check)) return buf.equals(check);
+    if (statSync(path).ctimeMs < verify.started && !hasRecentAncestor(path)) return true;
+    return check ? stripBom(buf.toString("utf8")) === check() : (verify.recent = true);
+  };
   for (const path of hashes) {
-    if (cutoff !== undefined && isStale(statSync(path), cutoff)) return undefined;
-    const text = readFileSync(path, "utf8");
-    texts?.set(path, text);
-    parts.push(hashOf(text));
+    const buf = readFileSync(path);
+    hash.update(`\0${path}\0${buf.length}\0`).update(buf);
+    if (texts?.has(path)) texts.set(path, buf.toString("utf8"));
+    if (!matches(path, buf)) return undefined;
   }
-  return hashOf(parts.join("\0"));
+  return hash.digest("hex");
 }
 
 function readCache(target: string, wanted?: string): ProjectFiles | undefined {
@@ -590,8 +608,8 @@ function readCache(target: string, wanted?: string): ProjectFiles | undefined {
     if (!owned(dirname(target))) return undefined;
     const cached: unknown = JSON.parse(readFileSync(target, "utf8"));
     if (!isCache(cached) || (wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete)) return undefined;
-    const texts = new Map<string, string>();
-    if (fingerprint(cached, undefined, texts) !== cached.digest) return undefined;
+    const texts = new Map<string, string | undefined>(Object.keys(cached.files).map(path => [path, undefined]));
+    if (fingerprint(cached, texts) !== cached.digest) return undefined;
     const files: ProjectFiles = new Map();
     for (const [path, signatures] of Object.entries(cached.files)) {
       const text = texts.get(path);
@@ -635,51 +653,74 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
   const files: ProjectFiles = new Map();
-  const hashPaths = new Set<string>(), statPaths = new Set([tsSync]);
+  const hashPaths = new Set([tsSync]), verifiers = new Map<string, FileCheck>();
   const roots = new Set<string>(), watchedDirs = new Set<string>(), seen = new Set<string>();
-  let visited = 0, flags = 0, skipped = false;
+  const visited: [string, Api.Program][] = [];
+  let flags = 0, skipped = false, stale = false;
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
+  const expectText = (path: string, text: string | undefined) => {
+    const prev = verifiers.get(path);
+    if (text === undefined || (typeof prev === "string" && prev !== text)) stale = true;
+    else verifiers.set(path, text);
+  };
   const trackAncestors = (from: string, watch = false) => {
     for (let dir = from; ; dir = dirname(dir)) {
       const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg), isNm = basename(dir) === "node_modules";
       if (isNm) watch = false;
-      else if (watch) { watchedDirs.add(dir); watch = !hasPkg || inNodeModules(dir); }
+      else if (watch) { watchedDirs.add(dir); watch = !hasPkg; }
       if (!seen.has(dir)) {
         seen.add(dir);
         const nm = join(dir, "node_modules");
-        if (!isNm && (!inNodeModules(dir) || existsSync(nm))) watchedDirs.add(nm);
+        if (!isNm && (!inNodeModules(dir) || existsSync(nm))) {
+          watchedDirs.add(nm);
+          if (existsSync(join(nm, "@types"))) roots.add(join(nm, "@types"));
+        }
         if (hasPkg) hashPaths.add(pkg);
       } else if (!watch) break;
       if (dirname(dir) === dir) break;
     }
   };
-  const cutoff = Date.now() - 25;
+  const trackFile = (path: string, watch = false) => {
+    const pkgRoot = inNodeModules(path) ? pkgRootOf(path) : undefined;
+    if (pkgRoot) roots.add(pkgRoot);
+    trackAncestors(dirname(path), inNodeModules(path) ? !pkgRoot : watch);
+  };
+  const started = Date.now() - 2000;
   trackAncestors(dirname(tsSync));
+  trackAncestors(directory);
+  for (const path of hashPaths) {
+    try { verifiers.set(path, readFileSync(path)); }
+    catch { stale = true; }
+  }
   const client = new typescript.api.API({ cwd: directory });
   try {
     const configs = new Set([config]);
     for (const each of configs) {
-      visited++;
       const configDir = dirname(each);
       trackAncestors(configDir);
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
+      visited.push([each, program]);
       const options = program.getCompilerOptions();
       if (options.allowJs || options.checkJs) flags |= 1;
       if (options.resolveJsonModule) flags |= 2;
-      for (const rootDir of configRoots(each, project.parsedCommandLine)) if (!inNodeModules(rootDir)) roots.add(rootDir);
+      roots.add(configDir);
+      for (const rootDir of configRoots(configDir, configDir, { compilerOptions: project.parsedCommandLine.options })) roots.add(rootDir);
       for (const file of program.getConfigFileNames()) {
         const cfg = resolve(configDir, file);
-        trackAncestors(dirname(cfg), inNodeModules(cfg));
+        expectText(cfg, program.getConfigSourceFile(file)?.text);
+        trackFile(cfg);
         hashPaths.add(cfg);
+        for (const rootDir of configRoots(configDir, dirname(cfg), client.readConfigFile(cfg).config)) roots.add(rootDir);
       }
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       const sources = program.getSourceFileNames().flatMap(name => {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
-        trackAncestors(dirname(path), true);
-        statPaths.add(path);
+        trackFile(path);
+        hashPaths.add(path);
+        if (!verifiers.has(path)) verifiers.set(path, () => program.getSourceFile(name)?.text);
         return [];
       });
       const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
@@ -688,11 +729,12 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       }));
       for (const source of sources) {
         const path = resolve(source.fileName);
+        expectText(path, source.text);
         if (files.has(path)) continue;
-        const text = readFileSync(path, "utf8");
-        const dir = dirname(path);
-        roots.add(dir);
-        trackAncestors(dir, /^\.\.[/\\]/.test(relative(configDir, path)));
+        const disk = readFileSync(path, "utf8");
+        const text = stripBom(disk) === source.text ? disk : source.text;
+        roots.add(dirname(path));
+        trackFile(path, /^\.\.[/\\]/.test(relative(configDir, path)));
         hashPaths.add(path);
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));
@@ -705,18 +747,23 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       if (wanted && files.has(wanted)) break;
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
-    try {
+    if (!stale) try {
       const entry = {
-        complete: !skipped && visited === configs.size,
+        complete: !skipped && visited.length === configs.size,
         flags,
         hashes: [...hashPaths],
-        stats: [...statPaths],
         dirs: [...watchedDirs],
         trees: [...roots].sort((a, b) => a.length - b.length),
         files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),
       };
-      const digest = fingerprint(entry, cutoff);
-      if (digest) writeCache(target, { ...entry, digest });
+      const verify = { started, files: verifiers, recent: false };
+      const digest = fingerprint(entry, undefined, verify);
+      const unchanged = (cfg: string, prev: Api.Program) => {
+        const next = client.createSnapshot({ openProjects: [cfg] }).getConfiguredProject(cfg)?.program;
+        return isDeepStrictEqual([next?.getSourceFileNames().toSorted(), next?.getConfigFileNames().toSorted()], [prev.getSourceFileNames().toSorted(), prev.getConfigFileNames().toSorted()]);
+      };
+      if (digest && (!verify.recent || (visited.every(([cfg, prev]) => unchanged(cfg, prev)) && fingerprint(entry) === digest)))
+        writeCache(target, { ...entry, digest });
     } catch {}
     return files;
   } finally {
