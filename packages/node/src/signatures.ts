@@ -550,8 +550,8 @@ const dirEntries = (dir: string, scoped = false): string[] =>
     return scoped && entry.name.startsWith("@") && isDir(path) ? [item, ...dirEntries(path)] : [item];
   });
 
-function walkTree(root: string, allowJs: boolean): string {
-  const match = allowJs ? /\.[cm]?[jt]sx?$|^package\.json$/ : /\.[cm]?tsx?$|^package\.json$/;
+function walkTree(root: string, allowJs: boolean, allowJson: boolean): string {
+  const match = new RegExp(`\\.[cm]?${allowJs ? "[jt]" : "t"}sx?$|${allowJson ? "\\.json$" : "^package\\.json$"}`);
   const seen = new Set<string>(), found: string[] = [];
   const walk = (dir: string) => {
     if (!isDir(dir)) return;
@@ -573,11 +573,14 @@ function walkTree(root: string, allowJs: boolean): string {
 const dirDigest = (path: string, kind: "d" | "n"): [string] =>
   [`${kind}:${isDir(path) ? hashOf([realpathSync(path), ...dirEntries(path, kind === "n")].sort().join("\0")) : ""}`];
 
+const treeKind = (js: boolean, json: boolean): "t" | "j" | "T" | "J" => (json ? (js ? "J" : "T") : js ? "j" : "t");
 const DIGESTS = {
   h: (path: string): [string, string] => { const text = readFileSync(path, "utf8"); return [`h:${hashOf(text)}`, text]; },
   s: (path: string): [string] => [`s:${statOf(statSync(path))}`],
-  t: (path: string): [string] => [`t:${walkTree(path, false)}`],
-  j: (path: string): [string] => [`j:${walkTree(path, true)}`],
+  t: (path: string): [string] => [`t:${walkTree(path, false, false)}`],
+  j: (path: string): [string] => [`j:${walkTree(path, true, false)}`],
+  T: (path: string): [string] => [`T:${walkTree(path, false, true)}`],
+  J: (path: string): [string] => [`J:${walkTree(path, true, true)}`],
   d: (path: string): [string] => dirDigest(path, "d"),
   n: (path: string): [string] => dirDigest(path, "n"),
 };
@@ -642,7 +645,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const inputs: Record<string, string> = {};
   const roots = new Set<string>(), depDirs = new Set<string>(), nmDirs = new Set<string>(), seenPkg = new Set<string>();
   const preTrees = new Map<string, string>();
-  let cacheable = true, recentPkg = false, visited = 0, allowJs = false, skipped = false;
+  let cacheable = true, recentPkg = false, visited = 0, allowJs = false, allowJson = false, skipped = false;
   const record = (fn: () => void) => { if (!cacheable) return; try { fn(); } catch { cacheable = false; } };
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
   const hashPkgs = (from: string, since?: number) => {
@@ -676,7 +679,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       let parsedBefore: Api.ParsedCommandLine | undefined;
       record(() => {
         parsedBefore = client.parseConfigFile(each);
-        const kind = parsedBefore.options.allowJs || parsedBefore.options.checkJs ? "j" : "t";
+        const kind = treeKind(Boolean(parsedBefore.options.allowJs || parsedBefore.options.checkJs), Boolean(parsedBefore.options.resolveJsonModule));
         for (const rootDir of topRoots(configRoots(each, parsedBefore, inNodeModules)))
           if (!preTrees.has(rootDir)) preTrees.set(rootDir, DIGESTS[kind](rootDir)[0]);
       });
@@ -686,6 +689,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       const { program, checker } = project;
       const options = program.getCompilerOptions();
       allowJs ||= Boolean(options.allowJs || options.checkJs);
+      allowJson ||= Boolean(options.resolveJsonModule);
       for (const rootDir of configRoots(each, project.parsedCommandLine, inNodeModules)) roots.add(rootDir);
       record(() => {
         for (const file of program.getConfigFileNames()) {
@@ -738,7 +742,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
     record(() => {
-      for (const [kind, paths] of [[allowJs ? "j" : "t", topRoots(roots)], ["d", depDirs], ["n", nmDirs]] as const)
+      for (const [kind, paths] of [[treeKind(allowJs, allowJson), topRoots(roots)], ["d", depDirs], ["n", nmDirs]] as const)
         for (const dir of paths) inputs[dir] ??= DIGESTS[kind](dir)[0];
       if ([...preTrees].every(([dir, before]) => (inputs[dir]?.[0] === before[0] ? inputs[dir] : DIGESTS[before[0] as DigestKind](dir)[0]) === before))
         writeCache(target, { complete: !skipped && visited === configs.size, inputs, files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])) });
