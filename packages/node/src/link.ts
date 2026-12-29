@@ -1,5 +1,5 @@
 import { context, propagation } from "@opentelemetry/api";
-import type { CacheableRequestOptions, Client, ClientExtension, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
@@ -31,9 +31,9 @@ export type Link = { readonly name: string; readonly hosted: true; session: Sess
 // Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
 const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } } } };
 const STREAM_ENDED = -32000;
+const schemas = new CfWorkerJsonSchemaValidator();
 const noop = () => {};
 
-const schemas = new CfWorkerJsonSchemaValidator();
 let loadedClient: typeof import("@modelcontextprotocol/client") | undefined;
 let clientRuntime: Promise<{ Client: typeof Client; Transport: typeof StreamableHTTPClientTransport }> | undefined;
 
@@ -191,9 +191,9 @@ export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2
 
 export function expect(schema: object | undefined, label: string): (value: unknown) => void {
   if (!schema) return noop;
-  const check = schemas.getValidator(schema);
+  let check: JsonSchemaValidator<unknown> | undefined;
   return value => {
-    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : check(value);
+    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= schemas.getValidator(schema))(value);
     if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
   };
 }
