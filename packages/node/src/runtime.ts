@@ -231,7 +231,7 @@ function tools(link: Link, contract: Contract | null) {
       }
     }, starting);
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
-    if (!result.isError && (acceptTask !== undefined || !contract?.tasks?.[request.name])) await tool?.expectOutput(result.structuredContent);
+    if (!result.isError && (acceptTask !== undefined || !contract?.tasks?.[request.name])) tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
@@ -273,7 +273,7 @@ function tools(link: Link, contract: Contract | null) {
       tasksOf(link, toolName),
       toolName,
       id,
-      async result => (await expectOutput(result.structuredContent), returned(result)),
+      result => (expectOutput(result.structuredContent), returned(result)),
     ));
     const start = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => invoke({ name: toolName, arguments: input }, options, Boolean(task));
     const run = async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
@@ -308,7 +308,7 @@ function resources(link: Link, contract: Contract | null): SessionClient<Named<C
       const { contents: [content] } = await link.session(options, (client, opts) => client.readResource({ uri }, patient(opts)));
       if (!content || !("text" in content)) throw new Error(`Invalid contents from ${name} ${uri}: no text content`);
       const value: unknown = JSON.parse(content.text);
-      await check(value);
+      check(value);
       return value;
     };
     const watch = link.hosted ? undefined : watching(link, uri);

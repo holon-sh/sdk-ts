@@ -20,34 +20,31 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { context, propagation, ProxyTracerProvider, trace } from "@opentelemetry/api";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import { callerOf } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
 
 const TRACE_HEADERS = ["traceparent", "tracestate", "baggage"] as const;
-const hasGlobalOtel = () => Symbol.for("opentelemetry.js.api.1") in globalThis;
-
-let otelPropagation: Promise<typeof import("@opentelemetry/api")> | undefined;
+const NOOP_PROVIDER = new ProxyTracerProvider().getDelegate();
+const hasTracer = () => {
+  const provider = trace.getTracerProvider();
+  return !(provider instanceof ProxyTracerProvider) || provider.getDelegate() !== NOOP_PROVIDER;
+};
+let otelPropagation: Promise<void> | undefined;
 
 const setupPropagation = () => (otelPropagation ??= Promise.all([
-  import("@opentelemetry/api"),
   import("@opentelemetry/context-async-hooks"),
   import("@opentelemetry/core"),
-]).then(([api, { AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
+]).then(([{ AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
   const manager = new AsyncLocalStorageContextManager().enable();
-  if (!api.context.setGlobalContextManager(manager)) manager.disable();
-  api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
-  return api;
+  if (!context.setGlobalContextManager(manager)) manager.disable();
+  propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
 }).catch((error: unknown) => {
   otelPropagation = undefined;
   throw error;
 }));
-
-const telemetryFor = (propagate: boolean, headers: IncomingMessage["headers"]) =>
-  propagate
-    ? (hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined) ? setupPropagation() : undefined)
-    : (hasGlobalOtel() ? import("@opentelemetry/api") : undefined);
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -175,20 +172,16 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
-    let within = <T>(run: () => T) => holder.run(request, run);
+    if (stopping && (hasTracer() || TRACE_HEADERS.some(name => req.headers[name] !== undefined))) await setupPropagation();
+    if (res.closed && !res.writableEnded) return;
+    const active = propagation.extract(context.active(), req.headers);
+    const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
     res.once("close", () => {
       if (!res.writableEnded) {
         request.ended = true;
         within(() => { gone.abort(); abandoned.abort(); });
       }
     });
-    const pending = telemetryFor(Boolean(stopping), req.headers);
-    if (pending) {
-      const api = await pending;
-      if (request.ended) return;
-      const active = api.propagation.extract(api.context.active(), req.headers);
-      within = <T>(run: () => T) => holder.run(request, () => api.context.with(active, run));
-    }
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
       if (!/^(?:x-holon-|txn-token$|authorization$)/.test(name)) for (const value of values) headers.append(name, value);
@@ -330,7 +323,7 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
 
 async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;
-  const [api, { BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+  const [, { BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
     setupPropagation(),
     import("@opentelemetry/sdk-trace"),
     import("@opentelemetry/exporter-trace-otlp-proto"),
@@ -339,7 +332,7 @@ async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, which Holon sets in an app's pod, name the app and its session.
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const provider = new TracerProvider({ resource, spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })] });
-  if (api.trace.setGlobalTracerProvider(provider)) return () => provider.shutdown().catch((error: unknown) => console.error(error));
+  if (trace.setGlobalTracerProvider(provider)) return () => provider.shutdown().catch((error: unknown) => console.error(error));
   await provider.shutdown();
 }
 

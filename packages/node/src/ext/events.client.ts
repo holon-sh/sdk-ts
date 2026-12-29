@@ -92,7 +92,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
         for (let next = iter.next(); !isClosed();) {
           const step = await next;
           if (isClosed() || step.done) break;
-          await check(step.value.data);
+          check(step.value.data);
           const before = sub.cursor;
           next = iter.next();
           next.catch(() => {});

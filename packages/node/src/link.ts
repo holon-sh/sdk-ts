@@ -1,4 +1,6 @@
-import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { context, propagation } from "@opentelemetry/api";
+import type { CacheableRequestOptions, Client, ClientExtension, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
@@ -31,14 +33,11 @@ const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete
 const STREAM_ENDED = -32000;
 const noop = () => {};
 
-const hasGlobalPropagator = () => Boolean((globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")]?.propagation);
+const schemas = new CfWorkerJsonSchemaValidator();
 let loadedClient: typeof import("@modelcontextprotocol/client") | undefined;
-let clientRuntime: ReturnType<typeof initClient> | undefined;
+let clientRuntime: Promise<{ Client: typeof Client; Transport: typeof StreamableHTTPClientTransport }> | undefined;
 
-const initClient = () => Promise.all([
-  import("@modelcontextprotocol/client"),
-  import("@modelcontextprotocol/client/validators/cf-worker"),
-]).then(([mod, { CfWorkerJsonSchemaValidator }]) => ({
+const loadClient = () => (clientRuntime ??= import("@modelcontextprotocol/client").then(mod => ({
   Client: (loadedClient = mod).Client,
   Transport: class extends mod.StreamableHTTPClientTransport {
     override send(...[message, options]: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
@@ -53,10 +52,7 @@ const initClient = () => Promise.all([
       });
     }
   },
-  schemas: new CfWorkerJsonSchemaValidator(),
-}));
-
-const loadClient = () => (clientRuntime ??= initClient().catch((error: unknown) => {
+})).catch((error: unknown) => {
   clientRuntime = undefined;
   throw error;
 }));
@@ -82,19 +78,16 @@ export function hostedLink(name: string, session: ToolSession): Extract<Link, { 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const open: EndpointLink["open"] = async (resolved, signal, extension) => {
     signal?.throwIfAborted();
-    const { Client, Transport, schemas } = await untilAborted(loadClient(), signal);
+    const { Client, Transport } = await untilAborted(loadClient(), signal);
     const client = new Client(
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
     const transport = new Transport(new URL(resolved.endpoint), {
       authProvider: resolved.authProvider,
-      fetch: async (input, init) => {
+      fetch: (input, init) => {
         const headers = new Headers(init?.headers);
-        if (hasGlobalPropagator()) {
-          const { context, propagation } = await import("@opentelemetry/api");
-          propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
-        }
+        propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
         return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
       },
       requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
@@ -196,13 +189,11 @@ export function isPassing(error: unknown): boolean {
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
-export function expect(schema: object | undefined, label: string): (value: unknown) => Promise<void> | void {
+export function expect(schema: object | undefined, label: string): (value: unknown) => void {
   if (!schema) return noop;
-  let check: JsonSchemaValidator<unknown> | undefined;
-  return async value => {
-    const { valid, errorMessage } = value === undefined
-      ? { valid: false, errorMessage: "missing structuredContent" }
-      : (check ??= (await loadClient()).schemas.getValidator(schema))(value);
+  const check = schemas.getValidator(schema);
+  return value => {
+    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : check(value);
     if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
   };
 }

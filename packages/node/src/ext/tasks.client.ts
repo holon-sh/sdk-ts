@@ -29,13 +29,13 @@ export function taskHandle(
   finished: (result: ToolResult<unknown>) => unknown,
   patience: number = MOST_FAILURES,
 ): Task<unknown> {
-  const read = async (task: DetailedTask): Promise<{ state: TaskProgress<unknown>; error?: ToolCallError }> => {
+  const read = (task: DetailedTask): { state: TaskProgress<unknown>; error?: ToolCallError } => {
     if (task.status === "completed") {
       if (task.result.isError) {
         const error = new ToolCallError(link.name, tool, { ...task.result, resultType: "complete", isError: true });
         return { state: { status: "failed", message: error.message }, error };
       }
-      return { state: { status: "completed", value: await finished({ ...task.result, resultType: "complete" } as ToolResult<unknown>) } };
+      return { state: { status: "completed", value: finished({ ...task.result, resultType: "complete" } as ToolResult<unknown>) } };
     }
     if (task.status === "failed") return { state: { status: "failed", message: task.error.message }, error: failedCall(link.name, tool, task.error.message, task.error.data) };
     if (task.status === "cancelled") return { state: { status: "cancelled" }, error: failedCall(link.name, tool, `${link.name}.${tool}: the task was cancelled`) };
@@ -48,7 +48,7 @@ export function taskHandle(
   };
   return Object.freeze({
     id,
-    status: async (options?: CallOptions) => (await read(await get(id, options))).state,
+    status: async (options?: CallOptions) => read(await get(id, options)).state,
     result: async ({ elicit, ...given }: ToolCallOptions = {}) => {
       const stopSignal = scopedSignal(given.signal, link.endpoint().callSignal), options = { ...given, signal: stopSignal };
       const answered = new Set<string>();
@@ -58,7 +58,7 @@ export function taskHandle(
         });
         failures = asked ? 0 : failures + 1;
         if (asked) {
-          const { state, error } = await read(asked);
+          const { state, error } = read(asked);
           if (state.status === "input_required" && elicit) {
             const open = Object.fromEntries(Object.entries(state.inputRequests).filter(([key]) => !answered.has(key)));
             const answers = await untilAborted(answersTo(open, elicit, stopSignal), stopSignal);
