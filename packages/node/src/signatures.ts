@@ -507,6 +507,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 interface CachedProjects extends Pick<DerivedBundle, "files"> {
   complete: boolean;
   dirs: string[];
+  allowJs?: boolean;
   tree: string;
   hashes: Record<string, string>;
   deps: Record<string, string>;
@@ -520,7 +521,8 @@ const statOf = (path: string) => {
   return `${size}:${mtimeMs}:${ctimeMs}:${ino}`;
 };
 
-function tsTree(dirs: string[]): string {
+function tsTree(dirs: string[], allowJs = false): string {
+  const match = allowJs ? /\.[cm]?[jt]sx?$|^package\.json$/ : /\.[cm]?tsx?$|^package\.json$/;
   const seen = new Set<string>(), found: string[] = [];
   const walk = (dir: string) => {
     if (seen.has(dir)) return;
@@ -529,7 +531,7 @@ function tsTree(dirs: string[]): string {
       if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".holon") continue;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (/\.[cm]?tsx?$|^package\.json$/.test(entry.name)) found.push(path);
+      else if (match.test(entry.name)) found.push(path);
     }
   };
   dirs.forEach(walk);
@@ -539,7 +541,7 @@ function tsTree(dirs: string[]): string {
 function readCache(target: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> | undefined {
   try {
     const cached = JSON.parse(readFileSync(target, "utf8")) as CachedProjects;
-    if ((wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) || tsTree(cached.dirs) !== cached.tree) return undefined;
+    if ((wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) || tsTree(cached.dirs, cached.allowJs) !== cached.tree) return undefined;
     const texts = new Map<string, string>();
     for (const [path, expected] of Object.entries(cached.hashes)) {
       const text = readFileSync(path, "utf8");
@@ -586,7 +588,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   const hashes: Record<string, string> = {};
   const deps: Record<string, string> = { [tsSync]: statOf(tsSync) };
   const visited: string[] = [];
-  let skipped = false;
+  let allowJs = false, skipped = false;
   const client = new typescript.api.API({ cwd: directory });
   try {
     const configs = new Set([config]);
@@ -595,6 +597,8 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
+      const { allowJs: js, checkJs } = program.getCompilerOptions();
+      allowJs ||= Boolean(js || checkJs);
       const pkg = findUp(dirname(each), "package.json");
       for (const file of [...program.getConfigFileNames().map(file => resolve(file)), ...(pkg ? [join(pkg, "package.json")] : [])])
         hashes[file] ??= hashOf(readFileSync(file, "utf8"));
@@ -627,7 +631,8 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
     writeCache(target, {
       complete: !skipped && visited.length === configs.size,
       dirs,
-      tree: tsTree(dirs),
+      ...(allowJs && { allowJs }),
+      tree: tsTree(dirs, allowJs),
       hashes,
       deps,
       files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),
