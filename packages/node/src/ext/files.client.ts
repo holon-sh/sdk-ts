@@ -1,9 +1,9 @@
 // Client side of the MCP files extension (draft):
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
-import { ProtocolError, type ClientExtension } from "@modelcontextprotocol/client";
+import type { ClientExtension } from "@modelcontextprotocol/client";
 import { encodeFile } from "#platform";
 import { baseName, EXTENSION, type FileInput } from "./files.shared.js";
-import type { Connection } from "../link.js";
+import { isProtocolError, type Connection } from "../link.js";
 import { isRecord, type CallOptions } from "../protocol.js";
 
 /** Client extension for the MCP files extension: advertises that files are sent and taken inline. */
@@ -44,7 +44,7 @@ export async function inlined(args: Record<string, unknown> | undefined, { label
     const total = [...files.values()].reduce((sum, { size }) => sum + size, 0);
     if (total > most) return refuse(`its files are ${total} bytes, over the ${most} that the server takes`);
   } catch (error) {
-    if (!allowDefer || !ProtocolError.isInstance(error) || (error.code !== 1001 && error.code !== 1002)) throw error;
+    if (!allowDefer || !isProtocolError(error, 1001, 1002)) throw error;
     ready = false;
   }
   const sent = new Map<unknown, FileInput>();
