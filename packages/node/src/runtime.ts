@@ -218,7 +218,7 @@ function tools(link: Link, contract: Contract | null) {
           throw error;
         }
         if (!isInputRequiredResult(result) || !elicit || round++ === 10) return result;
-        const inputResponses = await answersTo(result.inputRequests ?? {}, elicit);
+        const inputResponses = await answersTo(result.inputRequests ?? {}, elicit, options.signal);
         if (!inputResponses) return result;
         options.signal?.throwIfAborted();
         next = { ...next, inputResponses, requestState: result.requestState };
