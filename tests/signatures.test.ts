@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -549,13 +549,19 @@ test("derived signatures persist across processes without modifying the project 
     "app/nested/use.ts": `export type { Tag } from "#tag";\n`,
     "shared/item.ts": `export interface Item { id: string }\n`,
     "ext/ext.ts": `export interface Ext { ok: boolean }\n`,
-    "app/node_modules/dep/package.json": { name: "dep", types: "a.d.ts" },
+    "app/node_modules/dep/package.json": { name: "dep", exports: { ".": "./a.d.ts", "./shape": ["./shape.d.ts", "./shape/index.d.ts"] } },
     "app/node_modules/dep/a.d.ts": `export interface Dep { v: "a" }\n`,
     "app/node_modules/dep/b.d.ts": `export interface Dep { v: "b" }\n`,
-    "app/server.ts": `\uFEFFimport { App } from "holon-sh";\nimport type { Item } from "../shared/item.ts";\nimport type { Ext } from "./linked/ext.ts";\nimport type { Tag } from "./nested/use.ts";\nimport type { Dep } from "dep";\nconst app = ${made};\n/** Look up an item. */\nexport const lookup = app.fn.read(({ id }: { id: string }): { item: Item; ext: Ext; tag: Tag; dep: Dep } => ({ item: { id }, ext: { ok: true }, tag: "a", dep: { v: "a" } }));\nexport default app;\n`,
+    "app/node_modules/dep/shape/index.d.ts": `export interface Shape { s: "a" }\n`,
+    "store/linkdep-v1/package.json": { name: "linkdep", types: "index.d.ts" },
+    "store/linkdep-v1/index.d.ts": `export interface LinkDep { l: "v1" }\n`,
+    "store/linkdep-v2/package.json": { name: "linkdep", types: "index.d.ts" },
+    "store/linkdep-v2/index.d.ts": `export interface LinkDep { l: "v2" }\n`,
+    "app/server.ts": `\uFEFFimport { App } from "holon-sh";\nimport type { Item } from "../shared/item.ts";\nimport type { Ext } from "./linked/ext.ts";\nimport type { Tag } from "./nested/use.ts";\nimport type { Dep } from "dep";\nimport type { Shape } from "dep/shape";\nimport type { LinkDep } from "linkdep";\nconst app = ${made};\n/** Look up an item. */\nexport const lookup = app.fn.read(({ id }: { id: string }): { item: Item; ext: Ext; tag: Tag; dep: Dep; shape: Shape; link: LinkDep } => ({ item: { id }, ext: { ok: true }, tag: "a", dep: { v: "a" }, shape: { s: "a" }, link: { l: "v1" } }));\nexport default app;\n`,
   });
-  const root = join(outer, "app"), server = join(root, "server.ts"), broken = join(root, "broken.ts"), pgdata = join(root, "pgdata"), cacheRoot = temporary(t);
+  const root = join(outer, "app"), server = join(root, "server.ts"), broken = join(root, "broken.ts"), pgdata = join(root, "pgdata"), outerPkg = join(outer, "package.json"), cacheRoot = temporary(t);
   symlinkSync(join(outer, "ext"), join(root, "linked"));
+  symlinkSync(join(outer, "store/linkdep-v1"), join(root, "node_modules/linkdep"));
   type Result = { ok: boolean; value?: { lookup?: { outputSchema?: unknown }; files?: Record<string, unknown> }; message?: string; missingTs?: boolean };
   const run = (fn: "derive" | "deriveAll", target: string, allowCompiler = true): Result => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
 ${allowCompiler ? "" : 'import cp from "node:child_process"; cp.spawn = () => { throw new Error("compiler spawned"); };'}
@@ -566,12 +572,14 @@ catch (e) { console.log(JSON.stringify({ ok: false, message: e.message, missingT
 
   const schemaOf = (r: Result) => JSON.stringify(r.value?.lookup?.outputSchema);
   mkdirSync(pgdata, { mode: 0o000 });
-  t.after(() => { if (existsSync(pgdata)) chmodSync(pgdata, 0o700); });
+  chmodSync(outerPkg, 0o000);
+  t.after(() => { if (existsSync(pgdata)) chmodSync(pgdata, 0o700); if (existsSync(outerPkg)) chmodSync(outerPkg, 0o600); });
   const first = run("derive", server);
   assert.match(schemaOf(first), /"tag":\{"const":"a"\}/);
   assert.equal(existsSync(join(root, ".holon")), false);
   chmodSync(pgdata, 0o700);
   rmSync(pgdata, { recursive: true });
+  chmodSync(outerPkg, 0o600);
   assert.deepEqual(run("derive", server), first);
 
   writeFiles(root, { "dist/index.html": "<p>page</p>", "server.json": { name: "com.example/app" } });
@@ -579,10 +587,13 @@ catch (e) { console.log(JSON.stringify({ ok: false, message: e.message, missingT
   assert.deepEqual(run("deriveAll", root, false).value?.files?.["server.ts"], first.value);
 
   const cases: [() => void, "derive" | "deriveAll", string, (r: Result) => void][] = [
+    [() => { for (const entry of readdirSync(cacheRoot, { recursive: true, encoding: "utf8" })) if (entry.endsWith(".json")) { const file = join(cacheRoot, entry), data = JSON.parse(readFileSync(file, "utf8")); for (const k of Object.keys(data.files)) data.files[k] = null; writeFileSync(file, JSON.stringify(data)); } }, "derive", server, r => assert.deepEqual(r, first)],
     [() => writeFiles(outer, { "shared/second.d.ts": `export {}; declare module "./item.ts" { interface Item { sku: string } }\n` }), "derive", server, r => assert.match(schemaOf(r), /"sku"/)],
     [() => writeFiles(outer, { "ext/more.d.ts": `export {}; declare module "./ext.ts" { interface Ext { count: number } }\n` }), "derive", server, r => assert.match(schemaOf(r), /"count"/)],
     [() => writeFiles(root, { "nested/package.json": { type: "module", imports: { "#tag": "./b.ts" } } }), "derive", server, r => assert.match(schemaOf(r), /"tag":\{"const":"b"\}/)],
-    [() => writeFiles(root, { "node_modules/dep/package.json": { name: "dep", types: "b.d.ts" } }), "derive", server, r => assert.match(schemaOf(r), /"v":\{"const":"b"\}/)],
+    [() => writeFiles(root, { "node_modules/dep/package.json": { name: "dep", exports: { ".": "./b.d.ts", "./shape": ["./shape.d.ts", "./shape/index.d.ts"] } } }), "derive", server, r => assert.match(schemaOf(r), /"v":\{"const":"b"\}/)],
+    [() => writeFiles(root, { "node_modules/dep/shape.d.ts": `export interface Shape { s: "b" }\n` }), "derive", server, r => assert.match(schemaOf(r), /"s":\{"const":"b"\}/)],
+    [() => { rmSync(join(root, "node_modules/linkdep")); symlinkSync(join(outer, "store/linkdep-v2"), join(root, "node_modules/linkdep")); }, "derive", server, r => assert.match(schemaOf(r), /"l":\{"const":"v2"\}/)],
     [() => writeFiles(root, { "tsconfig.json": { compilerOptions: { ...compilerOptions, strict: false }, include } }), "derive", server, r => { assert.equal(r.ok, false); assert.match(r.message ?? "", /strict or strictNullChecks is required/); }],
     [() => writeFiles(root, { "tsconfig.json": { compilerOptions, include }, "extra.ts": `import { App } from "holon-sh";\n/** Say hi. */\nexport const hi = ${made}.fn.read((): string => "hi");\n` }), "deriveAll", root, r => assert.ok("extra.ts" in (r.value?.files ?? {}))],
     [() => { writeFiles(root, { "tsconfig.json": { compilerOptions: { ...compilerOptions, allowJs: true }, include } }); assert.equal(run("deriveAll", root).ok, true); writeFiles(root, { "plain.js": `import { App } from "holon-sh";\n/** Say bye. */\nexport const bye = ${made}.fn.read(() => "bye");\n` }); }, "deriveAll", root, r => assert.ok("plain.js" in (r.value?.files ?? {}))],
