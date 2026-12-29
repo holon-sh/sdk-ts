@@ -21,13 +21,11 @@ export type TaskId = string & Constraint<"taskId"> & { readonly [made]: true };
 const marked = (random: string, owner: string) => random + createHash("sha256").update(`${random}:${owner}`).digest("hex").slice(0, 16);
 
 /**
- * Makes the id of a new task.
- *
- * @param owner - Whose task it is, as {@link Context.owner} said when they called. Without it, the task is the caller's.
+ * Makes the id of a new task for the caller.
  *
  * @category Tasks
  */
-export const newTaskId = (owner: string = context().owner): TaskId => marked(`${Date.now()}:${randomBytes(12).toString("hex")}`, owner) as TaskId;
+export const newTaskId = (): TaskId => marked(`${Date.now()}:${randomBytes(12).toString("hex")}`, context().owner) as TaskId;
 
 /** What a job asks a person. {@link inputRequired} makes one. */
 interface Asking {
