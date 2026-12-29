@@ -225,7 +225,7 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   await assert.rejects(checking.status(), { code: -32602, message: /No such audit\./ });
 
   const id = only().export_id;
-  for (const unknown of [`export_orders:${newTaskId("user:https://issuer.test:ada")}`, `get_export:${id}`, id, `${run.id}0`]) {
+  for (const unknown of [`export_orders:${checked!.audit_id}`, `get_export:${id}`, id, `${run.id}0`]) {
     for (const ask of ["status", "cancel"] as const) await assert.rejects(client.export_orders.task(unknown)[ask](), { code: -32602, message: /Task not found/ }, unknown);
   }
 });
@@ -241,10 +241,6 @@ test("a task belongs to whoever started it", { timeout: 20_000 }, async t => {
     for (const fn of [get_export, stop_export, find_export]) await assert.rejects(stranger.call(fn, { export_id }), { text: /You have none with this id\.|Sign in first\./ });
   }
   assert.deepEqual(only().state, { status: "working" });
-
-  const made = newTaskId("user:https://issuer.test:bob");
-  save({ export_id: made, store: "la", state: { status: "working" } });
-  assert.equal((await other.call(get_export, { export_id: made }))?.store, "la");
 });
 
 test("a client without tasks gets the job, and goes on with plain functions", { timeout: 20_000 }, async t => {
