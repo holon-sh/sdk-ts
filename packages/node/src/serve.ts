@@ -46,7 +46,7 @@ function setupPropagation(): Promise<OtelApi> {
 
 function telemetryFor(propagate: boolean, headers: IncomingMessage["headers"]): Promise<OtelApi> | undefined {
   if (!propagate) return hasGlobalOtel() ? import("@opentelemetry/api") : undefined;
-  if (otelPropagation || hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined)) return setupPropagation();
+  if (hasGlobalOtel() || TRACE_HEADERS.some(name => headers[name] !== undefined)) return setupPropagation();
 }
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
@@ -328,10 +328,9 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
 }
 
 /**
- * Registers what an app needs to continue the traces it is called in, unless the app registered its own: an
- * AsyncLocalStorage context manager and the W3C trace context and baggage propagators always, and a tracer provider
- * exporting over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true". Without a provider,
- * context still flows from each request to the calls it makes, and nothing is exported.
+ * Registers an OTLP tracer provider along with the AsyncLocalStorage context manager and W3C propagators when
+ * OTEL_EXPORTER_OTLP_ENDPOINT is set and OTEL_SDK_DISABLED is not "true", unless the app registered its own provider.
+ * Without an OTLP endpoint, context propagation is registered lazily on the first traced request.
  */
 async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;

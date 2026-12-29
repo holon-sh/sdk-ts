@@ -27,11 +27,9 @@ export interface EndpointLink {
 export type Link = { readonly name: string; readonly hosted: true; session: Session } | EndpointLink;
 
 // Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
-const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
-const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
+const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } } } };
 const STREAM_ENDED = -32000;
 const noop = () => {};
-const asyncNoop = async () => {};
 
 type ClientModule = typeof import("@modelcontextprotocol/client");
 interface ClientRuntime {
@@ -202,8 +200,8 @@ export function isPassing(error: unknown): boolean {
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
-export function expect(schema: object | undefined, label: string): (value: unknown) => Promise<void> {
-  if (!schema) return asyncNoop;
+export function expect(schema: object | undefined, label: string): (value: unknown) => Promise<void> | void {
+  if (!schema) return noop;
   let check: JsonSchemaValidator<unknown> | undefined;
   return async value => {
     const { valid, errorMessage } = value === undefined
