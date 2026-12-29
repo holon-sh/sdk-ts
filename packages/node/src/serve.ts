@@ -191,8 +191,8 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     }
     const headers = new Headers();
     for (const [name, values = []] of Object.entries(req.headersDistinct))
-      if (!name.startsWith("x-holon-") && name !== "txn-token" && name !== "authorization") for (const value of values) headers.append(name, value);
-    const body = req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
+      if (!/^(?:x-holon-|txn-token$|authorization$)/.test(name)) for (const value of values) headers.append(name, value);
+    const body = ["GET", "HEAD"].includes(req.method!) ? undefined : Readable.toWeb(req) as ReadableStream<Uint8Array>;
     try {
       const response = await within(() =>
         handler.fetch(new Request(url, { method: req.method, headers, body, duplex: "half", signal }), { authInfo }),
@@ -222,11 +222,12 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     return;
   }
   const root = directory && (await webRoot(directory));
-  const found = root && (req.method === "GET" || req.method === "HEAD") ? await locate(root, url.pathname) : undefined;
+  if (!root) return void (await missing(undefined, url.pathname, req, res));
+  const found = ["GET", "HEAD"].includes(req.method!) ? await locate(root, url.pathname) : undefined;
   // A pipelined request has no socket until its turn, and is never told if the client leaves before then.
   if (found && !res.socket) await once(res, "socket");
   const file = found && (await open(found.name).catch(() => undefined));
-  if (!root || !found || !file) return void (await missing(root, url.pathname, req, res));
+  if (!found || !file) return void (await missing(root, url.pathname, req, res));
   try {
     const type = (await import("mime")).default.getType(found.name) ?? "application/octet-stream";
     const headers: Record<string, string> = { "content-type": type.startsWith("text/") ? `${type}; charset=utf-8` : type, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };

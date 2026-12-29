@@ -116,8 +116,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
     given?.signal?.throwIfAborted();
     const resolved = endpoint();
     throwIfScopeEnded(resolved.scopeSignal);
-    const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
-    options.signal?.throwIfAborted();
+    const options = { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) };
     const active = await open(resolved, options.signal, extension);
     try {
       return await run(active, options);

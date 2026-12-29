@@ -210,8 +210,10 @@ function tools(link: Link, contract: Contract | null) {
             ready = files.ready;
           }
           const sent: CallToolRequestOptions = { ...patient(options), allowInputRequired: true, ...(inputSchema !== undefined && { toolDefinition: { name: request.name, inputSchema } as ListedTool }) };
-          const outcome = starting ? await starting.callTool(next, sent) : undefined;
-          result = outcome ? (outcome.kind === "task" ? outcome.task : outcome.result) : await client.callTool(next, sent);
+          if (starting) {
+            const outcome = await starting.callTool(next, sent);
+            result = outcome.kind === "task" ? outcome.task : outcome.result;
+          } else result = await client.callTool(next, sent);
         } catch (error) {
           if (connection && (inputSchema !== undefined || acceptTask) && !refreshed && isProtocolError(error, HEADER_MISMATCH)) {
             refreshed = true;
