@@ -266,7 +266,7 @@ function tools(link: Link, contract: Contract | null) {
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
-    const task = !link.hosted && tasks && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
+    const task = !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
       link,
       tasksOf(link, toolName),
       toolName,

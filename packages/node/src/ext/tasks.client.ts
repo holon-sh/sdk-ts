@@ -1,6 +1,6 @@
 import type { InputRequests, InputResponses } from "@modelcontextprotocol/client";
 import { isPassing, retryDelay, scopedSignal, sleep, untilAborted, type EndpointLink } from "../link.js";
-import { textOf, ToolCallError, type CallOptions, type DetailedTask, type Protocol, type ElicitHandler, type Task, type TaskProgress, type ToolCallOptions, type ToolResult, type Untyped } from "../protocol.js";
+import { ToolCallError, type CallOptions, type DetailedTask, type Protocol, type ElicitHandler, type Task, type TaskProgress, type ToolCallOptions, type ToolResult, type Untyped } from "../protocol.js";
 
 // Growing waits of one and a half to three minutes in all, which outlast a restart of the app.
 const MOST_FAILURES = 10;
@@ -31,11 +31,11 @@ export function taskHandle(
 ): Task<unknown> {
   const read = async (task: DetailedTask): Promise<{ state: TaskProgress<unknown>; error?: ToolCallError }> => {
     if (task.status === "completed") {
-      const result = { ...task.result, resultType: "complete" } as ToolResult<unknown>;
-      if (result.resultType === "complete" && result.isError) {
-        return { state: { status: "failed", message: textOf(result.content) || `${link.name}.${tool}: tool failed` }, error: new ToolCallError(link.name, tool, result) };
+      if (task.result.isError) {
+        const error = new ToolCallError(link.name, tool, { ...task.result, resultType: "complete", isError: true });
+        return { state: { status: "failed", message: error.message }, error };
       }
-      return { state: { status: "completed", value: await finished(result) } };
+      return { state: { status: "completed", value: await finished({ ...task.result, resultType: "complete" } as ToolResult<unknown>) } };
     }
     if (task.status === "failed") return { state: { status: "failed", message: task.error.message }, error: failedCall(link.name, tool, task.error.message, task.error.data) };
     if (task.status === "cancelled") return { state: { status: "cancelled" }, error: failedCall(link.name, tool, `${link.name}.${tool}: the task was cancelled`) };

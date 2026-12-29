@@ -108,7 +108,7 @@ export type DetailedTask = TaskFields & (
 export type CreateTaskResult = TaskFields & { resultType: "task"; status: DetailedTask["status"] };
 
 export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-export const textOf = (content: CallToolResult["content"]): string => content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
+const textOf = (content: CallToolResult["content"]): string => content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
 
 function parseJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }
