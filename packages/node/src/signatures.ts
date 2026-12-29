@@ -525,18 +525,19 @@ const matchDisk = (path: string, expected: string | undefined): [text: string, m
     return [expected ?? "", false];
   }
 };
-const rootOf = (baseDir: string, spec: string) =>
-  resolve(baseDir, /[*?]|\.[cm]?[jt]sx?$|\.json$/i.test(spec) ? spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || "." : spec || ".");
+const dirOf = (baseDir: string, spec: string) => resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
 const configRoots = (cfg: string, { options, raw }: Api.ParsedCommandLine) => {
   const dir = dirname(cfg);
   const pathsBase = resolve(dir, ["baseUrl", "pathsBasePath"].map(key => Reflect.get(options, key)).find((value): value is string => typeof value === "string") ?? dir);
   return [
     dir,
     ...[...options.rootDirs ?? [], ...options.typeRoots ?? []].map(each => resolve(dir, each)),
-    ...Object.values(options.paths ?? {}).flat().map(spec => rootOf(pathsBase, spec)),
-    ...(isRecord(raw) && Array.isArray(raw.include) ? raw.include.filter((spec): spec is string => typeof spec === "string").map(spec => rootOf(dir, spec)) : []),
+    ...Object.values(options.paths ?? {}).flat().map(spec => dirOf(pathsBase, spec)),
+    ...(isRecord(raw) && Array.isArray(raw.include) ? raw.include.filter((spec): spec is string => typeof spec === "string").map(spec => (/[*?]|\.[cm]?[jt]sx?$|\.json$/i.test(spec) ? dirOf(dir, spec) : resolve(dir, spec || "."))) : []),
   ];
 };
+const flagsOf = (options: Api.CompilerOptions) =>
+  (options.allowJs || options.checkJs ? 1 : 0) | (options.resolveJsonModule ? 2 : 0);
 const treeMatch = (flags: number) =>
   new RegExp(`\\.[cm]?${flags & 1 ? "[jt]" : "t"}sx?$|${flags & 2 ? "\\.json$" : "^package\\.json$"}`);
 const statsHash = (paths: string[]) => hashOf(paths.map(path => statOf(statSync(path))).join("\0"));
@@ -627,7 +628,9 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const { ast } = typescript;
   const files: ProjectFiles = new Map();
   const hashes: Record<string, string> = {};
-  const statPaths = new Set([tsSync]), roots = new Set<string>(), watchedDirs = new Set<string>(), seen = new Set<string>();
+  const statEntries = new Map<string, string>();
+  const roots = new Set<string>(), watchedDirs = new Set<string>(), seen = new Set<string>();
+  const preChecks: [string[], RegExp, string][] = [];
   let cacheable = true, visited = 0, flags = 0, skipped = false;
   const record = (fn: () => void) => { if (!cacheable) return; try { fn(); } catch { cacheable = false; } };
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
@@ -635,7 +638,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     for (let dir = from; ; dir = dirname(dir)) {
       const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg), isNm = basename(dir) === "node_modules";
       if (isNm) watch = false;
-      else if (watch) { watchedDirs.add(dir); if (hasPkg) watch = false; }
+      else if (watch) { watchedDirs.add(dir); if (hasPkg && !inNodeModules(dir)) watch = false; }
       if (!seen.has(dir)) {
         seen.add(dir);
         const nm = join(dir, "node_modules");
@@ -645,6 +648,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       if (dirname(dir) === dir) break;
     }
   };
+  record(() => { statEntries.set(tsSync, statOf(statSync(tsSync))); });
   trackAncestors(dirname(tsSync));
   const client = new typescript.api.API({ cwd: directory });
   try {
@@ -653,14 +657,21 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       visited++;
       const configDir = dirname(each);
       trackAncestors(configDir);
+      const started = Date.now() - 2000;
+      let parsedBefore: Api.ParsedCommandLine | undefined;
+      record(() => {
+        parsedBefore = client.parseConfigFile(each);
+        const preRoots = configRoots(each, parsedBefore).filter(dir => !inNodeModules(dir)).sort((a, b) => a.length - b.length);
+        const preMatch = treeMatch(flagsOf(parsedBefore.options));
+        preChecks.push([preRoots, preMatch, scanDirs(preRoots, preMatch)]);
+      });
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
-      const options = program.getCompilerOptions();
-      if (options.allowJs || options.checkJs) flags |= 1;
-      if (options.resolveJsonModule) flags |= 2;
+      flags |= flagsOf(program.getCompilerOptions());
       for (const rootDir of configRoots(each, project.parsedCommandLine)) if (!inNodeModules(rootDir)) roots.add(rootDir);
       record(() => {
+        if (!isDeepStrictEqual([parsedBefore?.options, parsedBefore?.raw], [project.parsedCommandLine.options, project.parsedCommandLine.raw])) cacheable = false;
         for (const file of program.getConfigFileNames()) {
           const cfg = resolve(configDir, file);
           const [text, matched] = matchDisk(cfg, program.getConfigSourceFile(file)?.text);
@@ -673,7 +684,12 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
         trackAncestors(dirname(path), true);
-        if (!Object.hasOwn(hashes, path)) statPaths.add(path);
+        if (!Object.hasOwn(hashes, path)) record(() => {
+          const info = statSync(path), stat = statOf(info);
+          if (Math.max(info.mtimeMs, info.ctimeMs) >= started && (!matchDisk(path, program.getSourceFile(name)?.text)[1] || statOf(statSync(path)) !== stat)) cacheable = false;
+          if ((statEntries.get(path) ?? stat) !== stat) cacheable = false;
+          statEntries.set(path, stat);
+        });
         return [];
       });
       const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
@@ -701,12 +717,13 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
     record(() => {
-      const stats = [...statPaths], dirs = [...watchedDirs], trees = [...roots].sort((a, b) => a.length - b.length);
+      if (!preChecks.every(([dirs, match, digest]) => scanDirs(dirs, match) === digest)) return;
+      const dirs = [...watchedDirs], trees = [...roots].sort((a, b) => a.length - b.length);
       writeCache(target, {
         complete: !skipped && visited === configs.size,
         flags,
         hashes,
-        stats: [stats, statsHash(stats)],
+        stats: [[...statEntries.keys()], hashOf([...statEntries.values()].join("\0"))],
         dirs: [dirs, scanDirs(dirs)],
         trees: [trees, scanDirs(trees, treeMatch(flags))],
         files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),

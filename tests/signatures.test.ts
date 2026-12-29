@@ -554,6 +554,7 @@ test("derived signatures persist across processes without modifying the project 
     "app/node_modules/dep/package.json": { name: "dep", exports: { ".": "./a.d.ts", "./shape": ["./shape.d.ts", "./shape/index.d.ts"], "./package.json": "./package.json" } },
     "app/node_modules/dep/a.d.ts": `export interface Dep { v: "a" }\n`,
     "app/node_modules/dep/b.d.ts": `export interface Dep { v: "b" }\n`,
+    "app/node_modules/dep/shape/package.json": { type: "module" },
     "app/node_modules/dep/shape/index.d.ts": `export interface Shape { s: "a" }\n`,
     "store/linkdep-v1/package.json": { name: "linkdep", types: "index.d.ts" },
     "store/linkdep-v1/index.d.ts": `export interface LinkDep { l: "v1" }\n`,
