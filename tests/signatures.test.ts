@@ -551,32 +551,35 @@ test("derived signatures persist across processes without modifying the project 
     "server.ts": `import { App } from "holon-sh";\nimport type { Item } from "./types.ts";\nconst app = ${made};\n/** Look up an item. */\nexport const lookup = app.fn.read(({ id }: { id: string }): Item => ({ id }));\nexport default app;\n`,
   });
   const cacheRoot = temporary(t), server = join(root, "server.ts"), broken = join(root, "broken.ts");
-  const run = (expr: string, allowCompiler = true) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+  type Result = { ok: boolean; value?: { lookup?: { outputSchema?: unknown }; files?: Record<string, unknown> }; message?: string; missingTs?: boolean };
+  const run = (fn: "derive" | "deriveAll", target: string, allowCompiler = true): Result => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
 ${allowCompiler ? "" : 'import cp from "node:child_process"; cp.spawn = () => { throw new Error("compiler spawned"); };'}
-const { derive, deriveAll, MissingTypeScript } = await import(${JSON.stringify(import.meta.resolve("holon-sh/signatures"))});
-try { console.log(JSON.stringify({ ok: true, value: ${expr} })); }
-catch (e) { console.log(JSON.stringify({ ok: false, message: e.message, missingTs: e instanceof MissingTypeScript })); }
+const api = await import(${JSON.stringify(import.meta.resolve("holon-sh/signatures"))});
+try { console.log(JSON.stringify({ ok: true, value: api[${JSON.stringify(fn)}](${JSON.stringify(target)}) })); }
+catch (e) { console.log(JSON.stringify({ ok: false, message: e.message, missingTs: e instanceof api.MissingTypeScript })); }
 `], { cwd: root, env: { ...process.env, TMPDIR: cacheRoot }, encoding: "utf8" }));
+  const setConfig = (extra = {}) => writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { ...compilerOptions, ...extra } }));
 
-  const first = run(`derive(${JSON.stringify(server)})`);
+  const first = run("derive", server);
   assert.deepEqual(first, { ok: true, value: { lookup: { description: "Look up an item.", inputSchema: object({ id: text }), outputSchema: sent({ id: text }) } } });
   assert.equal(existsSync(join(root, ".holon")), false);
 
   mkdirSync(join(root, "dist"));
   writeFileSync(join(root, "dist/index.html"), "<p>page</p>");
   writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/app" }));
-  assert.deepEqual(run(`derive(${JSON.stringify(server)})`, false), first);
-  assert.deepEqual(run(`deriveAll(${JSON.stringify(root)})`, false).value.files["server.ts"], first.value);
+  assert.deepEqual(run("derive", server, false), first);
+  assert.deepEqual(run("deriveAll", root, false).value?.files?.["server.ts"], first.value);
 
-  for (const [mutate, expr, check] of [
-    [() => writeFileSync(join(root, "types.ts"), `export interface Item { id: string; sku: string }\n`), `derive(${JSON.stringify(server)})`, (r: { value: Record<string, { outputSchema: unknown }> }) => assert.deepEqual(r.value.lookup?.outputSchema, sent({ id: text, sku: text }))],
-    [() => writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { ...compilerOptions, strict: false } })), `derive(${JSON.stringify(server)})`, (r: { ok: boolean; message: string }) => { assert.equal(r.ok, false); assert.match(r.message, /strict or strictNullChecks is required/); }],
-    [() => { writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions })); writeFileSync(join(root, "extra.ts"), `import { App } from "holon-sh";\n/** Say hi. */\nexport const hi = ${made}.fn.read((): string => "hi");\n`); }, `deriveAll(${JSON.stringify(root)})`, (r: { value: { files: Record<string, unknown> } }) => assert.ok("extra.ts" in r.value.files)],
-    [() => { writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { ...compilerOptions, allowJs: true } })); assert.equal(run(`deriveAll(${JSON.stringify(root)})`).ok, true); writeFileSync(join(root, "plain.js"), `import { App } from "holon-sh";\n/** Say bye. */\nexport const bye = ${made}.fn.read(() => "bye");\n`); }, `deriveAll(${JSON.stringify(root)})`, (r: { value: { files: Record<string, unknown> } }) => assert.ok("plain.js" in r.value.files)],
-    [() => writeFileSync(broken, `import { App } from "holon-sh";\nexport const bad = ${made}.fn.read((): void => {});\n`), `derive(${JSON.stringify(server)})`, (r: { ok: boolean }) => { assert.equal(r.ok, true); assert.equal(run(`derive(${JSON.stringify(server)})`, false).ok, true); assert.match(run(`derive(${JSON.stringify(broken)})`).message, /needs a doc comment/); assert.match(run(`deriveAll(${JSON.stringify(root)})`).message, /needs a doc comment/); }],
-    [() => rmSync(join(root, "node_modules")), `derive(${JSON.stringify(server)})`, (r: { ok: boolean; missingTs: boolean }) => assert.deepEqual([r.ok, r.missingTs], [false, true])],
-  ] as const) {
+  const cases: [() => void, "derive" | "deriveAll", string, (r: Result) => void][] = [
+    [() => writeFileSync(join(root, "types.ts"), `export interface Item { id: string; sku: string }\n`), "derive", server, r => assert.deepEqual(r.value?.lookup?.outputSchema, sent({ id: text, sku: text }))],
+    [() => setConfig({ strict: false }), "derive", server, r => { assert.equal(r.ok, false); assert.match(r.message ?? "", /strict or strictNullChecks is required/); }],
+    [() => { setConfig(); writeFileSync(join(root, "extra.ts"), `import { App } from "holon-sh";\n/** Say hi. */\nexport const hi = ${made}.fn.read((): string => "hi");\n`); }, "deriveAll", root, r => assert.ok("extra.ts" in (r.value?.files ?? {}))],
+    [() => { setConfig({ allowJs: true }); assert.equal(run("deriveAll", root).ok, true); writeFileSync(join(root, "plain.js"), `import { App } from "holon-sh";\n/** Say bye. */\nexport const bye = ${made}.fn.read(() => "bye");\n`); }, "deriveAll", root, r => assert.ok("plain.js" in (r.value?.files ?? {}))],
+    [() => writeFileSync(broken, `import { App } from "holon-sh";\nexport const bad = ${made}.fn.read((): void => {});\n`), "derive", server, r => { assert.equal(r.ok, true); assert.equal(run("derive", server, false).ok, true); assert.match(run("derive", broken).message ?? "", /needs a doc comment/); assert.match(run("deriveAll", root).message ?? "", /needs a doc comment/); }],
+    [() => rmSync(join(root, "node_modules")), "derive", server, r => assert.deepEqual([r.ok, r.missingTs], [false, true])],
+  ];
+  for (const [mutate, fn, target, check] of cases) {
     mutate();
-    check(run(expr));
+    check(run(fn, target));
   }
 });

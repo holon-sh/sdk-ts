@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -88,6 +88,7 @@ const FILE_INPUT: JsonSchemaType = {
 };
 
 const ANYTHING: JsonSchemaType = {};
+const refName = (ref: string) => ref.slice("#/$defs/".length);
 const literalsOf = (schema: JsonSchemaType) => ("const" in schema ? [schema.const] : schema.enum);
 const kindsOf = (schema: JsonSchemaType) => literalsOf(schema)?.map(value => typeof value as string) ?? (schema.type && [schema.type === "integer" ? "number" : schema.type]);
 const memberOf = ({ properties = {}, additionalProperties = ANYTHING }: JsonSchemaType, key: string) => (Object.hasOwn(properties, key) ? properties[key]! : additionalProperties);
@@ -104,7 +105,7 @@ function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
 function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
   if (typeof schema !== "object" || seen.has(schema)) return false;
   const next = new Set(seen).add(schema);
-  if (schema.$ref) return hasRowId(defs?.[schema.$ref.slice("#/$defs/".length)], defs, next);
+  if (schema.$ref) return hasRowId(defs?.[refName(schema.$ref)], defs, next);
   if (schema.anyOf) return schema.anyOf.length > 0 && schema.anyOf.every(branch => hasRowId(branch, defs, next));
   return schema.type === "object" && Boolean(schema.required?.includes("id")) && isTextOrNumber(schema.properties?.id);
 }
@@ -147,9 +148,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     [TypeFlags.Any, "any says nothing; name the type"],
     [TypeFlags.Unknown, "unknown says nothing; use a concrete type or Json"],
   ] as const;
+  const unalias = (symbol: Api.Symbol | undefined) => (symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
   const exported = (name: string) => {
-    const symbol = checker.getMemberInModuleExports(home, name);
-    return symbol && checker.getDeclaredTypeOfSymbol(symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+    const symbol = unalias(checker.getMemberInModuleExports(home, name));
+    return symbol && checker.getDeclaredTypeOfSymbol(symbol);
   };
   const app = exported("App");
   const [fn, task, eventFn] = ["fn", "task", "event"].map(name => app && checker.getTypeOfPropertyOfType(app, name));
@@ -168,23 +170,16 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   };
   const present = (type: Api.Type) => partsOf(type).filter(({ flags }) => !(flags & (TypeFlags.Undefined | TypeFlags.Void)));
   const membersOf = (symbol: Api.Symbol) => present(checker.getTypeOfSymbol(symbol)).flatMap(type => checker.getPropertiesOfType(type));
-  const constraintsOf = (type: Api.Type) => {
-    const constraints = checker.getPropertyOfType(type, "~holon.constraints");
-    return constraints && membersOf(constraints);
-  };
   const identityFile = checker.getPropertyOfType(exported("Context")!, "caller")?.declarations[0]?.path;
   const json = partsOf(exported("Json")!);
-  const isText = (type: Api.Type): boolean => {
+  const isIn = (type: Api.Type, test: (base: Api.Type) => boolean): boolean => {
     const base = unwrap(type);
-    return Boolean(base.flags & TypeFlags.StringLike) || (base.isIntersectionType() && base.getTypes().some(isText));
+    return test(base) || (base.isIntersectionType() && base.getTypes().some(part => isIn(part, test)));
   };
+  const isText = (type: Api.Type): boolean => isIn(type, base => Boolean(base.flags & TypeFlags.StringLike));
   const isPlatformFile = (type: Api.Type): boolean => {
     const symbol = unwrap(type).getSymbol();
     return symbol?.name === "File" && symbol.declarations.some(decl => PLATFORM_FILE.test(decl.path));
-  };
-  const isFileType = (type: Api.Type): boolean => {
-    const base = unwrap(type);
-    return isPlatformFile(base) || (base.isIntersectionType() && base.getTypes().some(isPlatformFile));
   };
 
   function docOf(node: Ast.Node | undefined, climb = false): string {
@@ -201,10 +196,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   }
 
   function constrained(base: JsonSchemaType, type: Api.Type, where: string, kind = base.type ?? typeof base.const): JsonSchemaType & Partial<FileRules> {
-    const constraints = constraintsOf(type);
+    const constraints = checker.getPropertyOfType(type, "~holon.constraints");
     if (!constraints) return base;
     const schema: JsonSchemaType = { ...base };
-    for (const keyword of constraints) {
+    for (const keyword of membersOf(constraints)) {
       const { on, schema: described } = CONSTRAINTS[keyword.name]!;
       try {
         if (on !== kind) throw new Error(`${keyword.name} only applies to ${on}`);
@@ -243,7 +238,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const primitive = PRIMITIVES.find(([flag]) => flags & flag)?.[1];
       if (primitive) return { type: primitive };
 
-      if (isFileType(type)) {
+      if (isIn(type, isPlatformFile)) {
         if (sending) return refuse(where, "a function that returns a file returns exactly a File");
         const others = type.isIntersectionType() ? type.getTypes().filter(part => !isPlatformFile(part)) : [];
         if (others.flatMap(part => checker.getPropertiesOfType(part)).some(({ name }) => name !== "~holon.constraints")) return refuse(where, "only Accept and MaxSize narrow a File; check the rest in the function");
@@ -319,7 +314,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const always = present(root).length === partsOf(root).length;
     const value = !(schema.anyOf ?? [schema]).every(part => typeof part === "object" && !("x-mcp-file" in part) && (part.$ref || part.type === "object")) || (sending && !always);
     if (refused.size === before && value && !sending) refuse(place, "must be an object (or union of objects) of named arguments");
-    const resolveRef = (each: JsonSchemaType) => (each.$ref && byName.get(each.$ref.slice("#/$defs/".length))) || each;
+    const resolveRef = (each: JsonSchemaType) => (each.$ref && byName.get(refName(each.$ref))) || each;
     const totals = new Map<JsonSchemaType, number | undefined>(), nested = new Set<JsonSchemaType>();
 
     function bytesOf(schema: JsonSchemaType | boolean | undefined, where: string): number {
@@ -368,26 +363,19 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       if (why) refused.add(`${lineOf(expression)}: ${why}`);
     }
   };
-  const callbackOf = (type: Api.Type | undefined): Api.Signature | undefined => {
+  const resolvedDeclaration = (expr: Ast.Expression | undefined): Ast.Node | undefined =>
+    declarationOf(unalias(expr && checker.getSymbolAtLocation(expr)));
+  const callback = (expr: Ast.Expression | undefined, type: Api.Type | undefined) => {
     const parts = type ? present(type) : [];
     const sigs = parts.length === 1 ? checker.getSignaturesOfType(parts[0]!, SignatureKind.Call) : [];
-    return sigs.length === 1 ? sigs[0] : undefined;
-  };
-  const resolvedDeclaration = (expr: Ast.Expression | undefined): Ast.Node | undefined => {
-    const sym = expr && checker.getSymbolAtLocation(expr);
-    return declarationOf(sym && sym.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym);
-  };
-  const propExpr = (obj: Ast.Expression | undefined, name: string): Ast.Expression | undefined => {
-    if (!obj || !ast.isObjectLiteralExpression(obj)) return undefined;
-    const member = obj.properties.find(p => "name" in p && p.name && ast.isIdentifier(p.name) && p.name.text === name);
-    return member && (ast.isPropertyAssignment(member) ? member.initializer : ast.isShorthandPropertyAssignment(member) ? member.name as unknown as Ast.Expression : member as unknown as Ast.Expression);
-  };
-  const callback = (expr: Ast.Expression | undefined, type: Api.Type | undefined) => {
-    const sig = callbackOf(type);
+    const sig = sigs.length === 1 ? sigs[0] : undefined;
     return { sig, expr, body: sig?.declaration?.resolve(project) ?? resolvedDeclaration(expr) };
   };
-  const memberCallback = (obj: Ast.Expression | undefined, objType: Api.Type | undefined, prop: string) =>
-    callback(propExpr(obj, prop), objType && checker.getTypeOfPropertyOfType(objType, prop));
+  const memberCallback = (obj: Ast.Expression | undefined, objType: Api.Type | undefined, prop: string) => {
+    const member = obj && ast.isObjectLiteralExpression(obj) ? obj.properties.find(p => "name" in p && p.name && ast.isIdentifier(p.name) && p.name.text === prop) : undefined;
+    const expr = member && (ast.isPropertyAssignment(member) ? member.initializer : ast.isShorthandPropertyAssignment(member) ? member.name : member) as Ast.Expression;
+    return callback(expr, objType && checker.getTypeOfPropertyOfType(objType, prop));
+  };
   const paramsOf = (sig: Api.Signature): readonly Api.Type[] =>
     sig.getParameters().flatMap((parameter, index) => {
       const [held, at] = [checker.getTypeOfSymbol(parameter), checker.getParameterType(sig, index)];
@@ -404,7 +392,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (takes.type === "boolean") return { name: answer, whole: false, form: form({}, []) };
     const [given, ...others] = (takes.anyOf ?? []).filter(part => typeof part === "object" && part.type !== "null") as JsonSchemaType[];
     if (!given || others.length) return void refuse(`${name} input.${answer}`, "an answer is a boolean, or a type or null, which it is when the person declines");
-    const held = given.$ref ? $defs[given.$ref.slice("#/$defs/".length)] as JsonSchemaType : given;
+    const held = given.$ref ? $defs[refName(given.$ref)] as JsonSchemaType : given;
     const whole = held.type === "object";
     const fields = whole ? held.properties ?? {} : { [answer]: { ...(description && { description }), ...held } };
     const unfit = Object.keys(fields).filter(field => !fitsForm(fields[field]!)).map(field => (whole ? `${answer}.${field}` : answer));
@@ -504,6 +492,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   return found;
 }
 
+type ProjectFiles = Map<string, { text: string; signatures: Signatures }>;
+
 interface CachedProjects extends Pick<DerivedBundle, "files"> {
   complete: boolean;
   dirs: string[];
@@ -516,6 +506,10 @@ interface CachedProjects extends Pick<DerivedBundle, "files"> {
 let selfStamp: string | undefined;
 const cachePath = (config: string, tsSync: string) =>
   join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
+const owned = (dir: string) => {
+  const info = lstatSync(dir);
+  return info.isDirectory() && (!process.getuid || info.uid === process.getuid());
+};
 const statOf = (path: string) => {
   const { size, mtimeMs, ctimeMs, ino } = statSync(path);
   return `${size}:${mtimeMs}:${ctimeMs}:${ino}`;
@@ -538,28 +532,30 @@ function tsTree(dirs: string[], allowJs = false): string {
   return hashOf(found.sort().join("\0"));
 }
 
-function readCache(target: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> | undefined {
+function readCache(target: string, wanted?: string): ProjectFiles | undefined {
   try {
+    if (!owned(dirname(target))) return undefined;
     const cached = JSON.parse(readFileSync(target, "utf8")) as CachedProjects;
     if ((wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete) || tsTree(cached.dirs, cached.allowJs) !== cached.tree) return undefined;
-    const texts = new Map<string, string>();
+    const files: ProjectFiles = new Map();
     for (const [path, expected] of Object.entries(cached.hashes)) {
       const text = readFileSync(path, "utf8");
       if (hashOf(text) !== expected) return undefined;
-      texts.set(path, text);
+      if (Object.hasOwn(cached.files, path)) files.set(path, { text, signatures: cached.files[path]! });
     }
-    if (!Object.entries(cached.deps).every(([path, expected]) => statOf(path) === expected)) return undefined;
-    const entries = Object.entries(cached.files).map(([path, signatures]) => [path, { text: texts.get(path)!, signatures }] as const);
-    return entries.every(([, { text }]) => text !== undefined) ? new Map(entries) : undefined;
+    if (files.size !== Object.keys(cached.files).length) return undefined;
+    return Object.entries(cached.deps).every(([path, expected]) => statOf(path) === expected) ? files : undefined;
   } catch {
     return undefined;
   }
 }
 
 function writeCache(target: string, entry: CachedProjects): void {
+  const dir = dirname(target);
   const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!owned(dir)) return;
     writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
     renameSync(tmp, target);
   } catch {
@@ -567,7 +563,7 @@ function writeCache(target: string, entry: CachedProjects): void {
   }
 }
 
-function readProjects(root: string, wanted?: string): Map<string, { text: string; signatures: Signatures }> {
+function readProjects(root: string, wanted?: string): ProjectFiles {
   const require = createRequire(join(root, "app.ts"));
   let tsSync: string, tsAst: string;
   try {
@@ -584,7 +580,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   const typescript: TypeScript = { api: require(tsSync), ast: require(tsAst) };
   const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
-  const files: ReturnType<typeof readProjects> = new Map();
+  const files: ProjectFiles = new Map();
   const hashes: Record<string, string> = {};
   const deps: Record<string, string> = { [tsSync]: statOf(tsSync) };
   const visited: string[] = [];
@@ -597,8 +593,8 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
-      const { allowJs: js, checkJs } = program.getCompilerOptions();
-      allowJs ||= Boolean(js || checkJs);
+      const options = program.getCompilerOptions();
+      allowJs ||= Boolean(options.allowJs || options.checkJs);
       const pkg = findUp(dirname(each), "package.json");
       for (const file of [...program.getConfigFileNames().map(file => resolve(file)), ...(pkg ? [join(pkg, "package.json")] : [])])
         hashes[file] ??= hashOf(readFileSync(file, "utf8"));
@@ -643,7 +639,7 @@ function readProjects(root: string, wanted?: string): Map<string, { text: string
   }
 }
 
-const known: ReturnType<typeof readProjects> = new Map();
+const known: ProjectFiles = new Map();
 
 /** Reads the signatures of the functions, tasks, and events that `file` declares, in source order. Its nearest tsconfig.json has to include it. */
 export function derive(file: string): Signatures {
