@@ -183,9 +183,6 @@ export function withContext<T>(raw: ServerContext, run: () => T): T {
   }, run);
 }
 
-/** Returns the active request's abort signal when inside a function, task, or event request. */
-export const activeSignal = (): AbortSignal | undefined => activeContext.getStore()?.signal;
-
 /**
  * Returns who is calling, inside a function, a task's or event source's callback, or anything these call.
  *

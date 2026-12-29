@@ -24,7 +24,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { HolonFn, Sent, Signature } from "./index.js";
+import type { HolonFn, Sent, Signature, TaskFn } from "./index.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
@@ -47,11 +47,13 @@ export type TestCallOptions = ToolCallOptions & {
   typed?: string;
 };
 
-type Input<In> = [In] extends [undefined] ? Record<string, never> : Exclude<In, undefined>;
+type Input<In> = [In] extends [undefined] ? Record<string, never> : Sent<Exclude<In, undefined>>;
 
 type Arguments<In> = [Extract<Record<string, never> | undefined, In>] extends [never]
   ? [input: Input<In>, options?: TestCallOptions]
   : [input?: Input<In>, options?: TestCallOptions];
+
+type Output<F extends HolonFn> = F extends TaskFn<any, any> ? any : Sent<F["~holon.fn"]["output"]>;
 
 /** One person's client of an app that a test serves. Close it when the test ends. */
 export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, AsyncDisposable {
@@ -61,7 +63,7 @@ export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, As
    * Calls one of the app's functions over MCP, or runs one of its tasks to its end. Returns what the caller gets, and
    * throws a {@link ToolCallError} when the function refuses.
    */
-  call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Sent<F["~holon.fn"]["output"]>>;
+  call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Output<F>>;
   /** Stops serving the app. */
   close(): Promise<void>;
 }
@@ -101,15 +103,11 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
 
   const call = async ({ name, "~holon.signature": signature }: HolonFn & { "~holon.signature"?: Signature }, input: Record<string, unknown> = {}, { confirm, typed, ...options }: TestCallOptions = {}) => {
     let asked: string | undefined;
-    const started = await client.tasks.start({ name, arguments: input }, {
-      ...options,
-      ...(confirm !== undefined && {
-        elicit: ({ message }) => {
-          asked = message;
-          return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
-        },
-      }),
-    });
+    if (confirm !== undefined) options.elicit = ({ message }) => {
+      asked = message;
+      return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
+    };
+    const started = await client.tasks.start({ name, arguments: input }, options);
     const result = started.resultType === "task"
       ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, done => done, 0).result(options).catch((error: unknown) => {
           if (error instanceof ToolCallError) return error.result;

@@ -13,16 +13,22 @@ test("elicitation forwards declines, bounds repeated questions, and reports unan
   const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "orders", version: "1" });
     server.registerTool("ship", { inputSchema: input }, async ({ id }, ctx) => {
+      const asks = inputRequired.elicit({ message: question, requestedSchema: answer });
+      if (id === "both") return inputRequired({ inputRequests: { size: asks, color: asks } });
       if (id === "connect") return inputRequired({ inputRequests: { link: inputRequired.elicitUrl({ message: "Connect your account.", url: "https://orders.example/connect" }) } });
       const responses = ctx.mcpReq.inputResponses;
       if (responses?.size && !acceptedContent(responses, "size", answer)) return { isError: true, content: [{ type: "text", text: "Nothing shipped" }] };
-      return inputRequired({ inputRequests: { size: inputRequired.elicit({ message: question, requestedSchema: answer }) } });
+      return inputRequired({ inputRequests: { size: asks } });
     });
     return server;
   });
   const app = bindApps({ name: "checkout", version: "1" }, { orders: { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] } as const }, { orders: { endpoint } }).orders;
   await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "decline" }) }), thrown => thrown instanceof ToolCallError && /Nothing shipped/.test(thrown.message));
   await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "M" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
+  const caller = new AbortController();
+  const gone = t.mock.fn(() => { caller.abort(new Error("gone")); return { action: "decline" as const }; });
+  await assert.rejects(app.ship({ id: "both" }, { elicit: gone, signal: caller.signal }), /gone/);
+  assert.equal(gone.mock.callCount(), 1);
   const elicit = t.mock.fn(() => undefined);
   for (const options of [{}, { elicit }]) {
     await assert.rejects(app.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");

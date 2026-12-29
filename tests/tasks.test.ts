@@ -1,12 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { syncBuiltinESMExports } from "node:module";
-import { setTimeout as pause } from "node:timers/promises";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, inputRequired, McpServer, type CallToolResult, type ClientCapabilities, type ElicitResult } from "@modelcontextprotocol/server";
+import type { CallToolResult as ToolAnswer } from "@modelcontextprotocol/client";
+import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, context, ToolError, type TaskState } from "holon-sh";
-import { bindApps, createApps, ToolCallError, type AppClient, type Untyped } from "holon-sh/runtime";
-import { connectClient, environment, openApp, serve, start } from "./helpers.ts";
+import { App, inputRequired, newTaskId, ToolError, type MaxLength, type TaskId, type TaskState } from "holon-sh";
+import { bindApps, createApps, ToolCallError, type AppClient, type ElicitHandler, type Untyped } from "holon-sh/runtime";
+import { connectClient, environment, openApp, serve } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
 const TASKS = "io.modelcontextprotocol/tasks";
@@ -76,286 +76,306 @@ test("a task and a call send the x-mcp-header arguments their contract declares,
 });
 
 const reports = new App({ name: "com.example/reports", version: "1.0.0", description: "Reports" });
-const jobs = new Map<string, TaskState<{ rows: number }>>();
-
-/** Drop a report (non-destructive status update). */
-export const drop = reports.fn.write(({ id }: { id: string }): void => void jobs.set(id, { status: "cancelled" }), { destructive: false });
+interface Export { export_id: TaskId; store: string; state: TaskState; drive?: string | null }
+interface Audit { audit_id: TaskId; state: TaskState }
+const exported = new Map<string, Export>(), audits = new Map<string, Audit>();
+const save = (job: Export): void => void exported.set(job.export_id, job);
 
 /** Destroy everything. */
-const destroyAll = reports.fn.write((): void => jobs.clear());
-const runDestroy = () => destroyAll();
+const wipe = reports.fn.write((): void => audits.clear());
 
-/** Write a report on a store. */
-const report = reports.task.write({
-  destructive: false,
-  start: async ({ store }: { store: string }): Promise<string> => {
-    if (store === "closed") throw new ToolError("The store is closed.", { data: { code: "closed" } });
-    jobs.set(store, store === "quick" ? { status: "completed", value: { rows: 1 } } : { status: "working", message: "Queued" });
-    return store;
-  },
-  status: async (id): Promise<TaskState<{ rows: number }> | null> => {
-    if (id === "locked") throw new ToolError(`${context().principal?.subject ?? "Nobody"} may not see it.`);
-    if (id === "shut") throw new ToolCallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is shut." }] });
-    if (id === "broken") throw new Error("secret");
-    if (id === "badStatus") return { status: "bogus" } as unknown as TaskState<{ rows: number }>;
-    if (id === "leakedMsg") return { status: "cancelled", message: "Should not leak" } as unknown as TaskState<{ rows: number }>;
-    return jobs.get(id) ?? null;
-  },
-  cancel: async (id) => {
-    if (id === "escalate") runDestroy();
-    else drop({ id });
-  },
-  update: (id, { rows }) => void jobs.set(id, { status: "completed", value: { rows: Number((rows as ElicitResult).content?.rows) } }),
-  content: ({ rows }) => `${rows} rows`,
+/** Look at an export. */
+const get_export = reports.fn.read(({ export_id }: { export_id: TaskId }): Export | null => {
+  const job = exported.get(export_id);
+  return job?.store === "forgetful" ? { ...job, state: inputRequired("Which drive?") } : job ?? null;
 });
 
-/** Clear every report. */
-const clear = reports.task({
-  confirm: () => "Clear every report?",
-  start: (): string => (jobs.clear(), "cleared"),
-  status: (): TaskState<void> => ({ status: "completed", value: undefined }),
+/** Export a store's orders. */
+const export_orders = reports.task(
+  reports.fn.write(async ({ store }: { store: string }): Promise<Export> => {
+    if (store === "none") throw new ToolError("No such store.", { data: { code: "none" } });
+    const job: Export = { export_id: newTaskId(), store, state: store === "quick" ? { status: "completed" } : { status: "working" } };
+    if (store !== "unsaved") save(job);
+    return job;
+  }, { destructive: false, confirm: ({ store }) => (store === "all" ? "All?" : null) }),
+  { get: get_export },
+);
+
+/** Pick the drive of an export. */
+const pick_drive = export_orders.update((job, { drive }: { drive: (string & MaxLength<5>) | null }) => save({ ...job, drive, state: { status: "completed" } }));
+
+/** Stop an export. */
+const stop_export = export_orders.cancel(job => save({ ...job, state: { status: "cancelled" } }));
+
+/** Get the address of an export that is ready. */
+const find_export = export_orders.result(({ store, drive }): { url: string } => {
+  if (drive === "gone") throw new ToolError("The drive is gone.", { data: { code: "gone" } });
+  return { url: drive ?? store };
 });
 
-/** Forget to say which task it is. */
-export const forget = reports.task.read({
-  start: (): string => "",
-  status: (): TaskState<string> => ({ status: "completed", value: "" }),
+/** Look at an audit. */
+const get_audit = reports.fn.read(({ audit_id }: { audit_id: TaskId }): Audit & { stores: number } => {
+  const audit = audits.get(audit_id);
+  if (!audit) throw new ToolError("No such audit.");
+  return { ...audit, stores: exported.size };
 });
 
-const sigtermApp = new App({ name: "com.example/sigterm-task", version: "1.0.0", description: "SIGTERM task" });
-let sigtermPolling: (() => void) | undefined;
-let sigtermCancelled = 0;
-/** Long task whose status hangs. */
-const longJob = sigtermApp.task.write({
-  start: (): string => "j1",
-  status: (): Promise<TaskState<{ ok: boolean }>> => { sigtermPolling?.(); return new Promise(() => {}); },
-  cancel: (): void => { sigtermCancelled++; },
-});
-void longJob;
+/** Audit the stores. */
+const audit = reports.task(reports.fn.read((): Audit => {
+  const made: Audit = { audit_id: newTaskId(), state: { status: "working" } };
+  audits.set(made.audit_id, made);
+  return made;
+}), { get: get_audit });
 
-const slowApp = new App({ name: "com.example/slow-task", version: "1.0.0", description: "Slow task" });
-let slowTicks = 0;
-let slowCancelled = 0;
-let hangStatus = false;
-/** Endless task. */
-const endless = slowApp.task.write({
-  start: (): string => "e1",
-  status: (): Promise<TaskState<{ ok: boolean }>> => {
-    slowTicks++;
-    return hangStatus ? new Promise(() => {}) : Promise.resolve({ status: "working" });
-  },
-  cancel: (): void => { slowCancelled++; },
+const wiping = () => wipe();
+/** Stop an audit. */
+const stop_audit = audit.cancel(job => {
+  if (job.state.status === "input_required") wiping();
+  else audits.set(job.audit_id, { ...job, state: { status: "cancelled" } });
 });
-/** Directly awaits endless task in-process. */
-const waitDirect = slowApp.fn.write(async (): Promise<{ ok: boolean }> => await endless());
 
-const questions = { rows: inputRequired.elicit({ message: "How many rows?", requestedSchema: { type: "object", properties: { rows: { type: "integer" } } } }) };
-const asks = { status: "input_required", inputRequests: questions, message: "How many rows?" } as const;
-const askingApp = new App({ name: "com.example/asking", version: "1.0.0", description: "Asks" });
-/** Ask, and take no answers. */
-const ask = askingApp.task.read({
-  start: ({ store }: { store: string }): string => store,
-  status: (id): TaskState<{ rows: number }> => id === "soFar" ? { ...asks, value: { rows: 2 } } : asks,
-});
-void ask;
-
+const url = { type: "object", properties: { url: { type: "string" } }, required: ["url"] };
 const contract = {
   tools: [
-    { name: "report", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { rows: { type: "integer" } }, required: ["rows"] } },
-    { name: "clear", inputSchema: { type: "object" } },
-    { name: "forget", inputSchema: { type: "object" } },
+    { name: "export_orders", inputSchema: { type: "object" }, outputSchema: url },
+    { name: "audit", inputSchema: { type: "object" } },
   ],
-  returns: { clear: "void" },
-  tasks: { report: true, clear: true, forget: true },
+  annotations: { export_orders: { destructiveHint: false }, audit: { readOnlyHint: true } },
+  tasks: { export_orders: true, audit: true },
   events: [{ name: "done" }],
 } as const;
 const shop = { name: "shop", version: "1" };
+const ada = { subject: "ada" }, bob = { subject: "bob" };
 
+/** The app's client in a test and in another app, both of which call as Ada. */
 async function serving(t: TestContext) {
-  t.after(() => jobs.clear());
-  const endpoint = `${await start(t, { default: reports })}/mcp`;
-  return { endpoint, client: bindApps(shop, { reports: contract }, { reports: { endpoint } }).reports };
+  t.after(() => [exported, audits].forEach(jobs => jobs.clear()));
+  const person = await openApp(t, reports, { principal: ada });
+  return { person, client: bindApps(shop, { reports: contract }, { reports: { endpoint: person.url } }).reports };
 }
 
-test("app.task starts work followed by id, runs in-process on direct calls, and returns TaskState from status()", { timeout: 20_000 }, async t => {
-  const { client, endpoint } = await serving(t);
+function become(state: TaskState, more: Partial<Export> = {}): Export {
+  const [job, ...others] = exported.values();
+  assert.equal(others.length, 0);
+  const changed = { ...job!, ...more, state };
+  save(changed);
+  return changed;
+}
+const only = () => [...exported.values()].at(-1)!;
+const accept = (drive: string): ElicitHandler => () => ({ action: "accept", content: { drive } });
 
-  // Direct in-process calls: await report(...) runs start + polls status, and .start / .status / .cancel work cleanly.
-  assert.deepEqual(await report({ store: "quick" }), { rows: 1 });
-  const directId = await report.start({ store: "direct" });
-  assert.deepEqual(await report.status(directId), { status: "working", message: "Queued" });
-  await report.cancel!(directId);
-  assert.deepEqual(await report.status(directId), { status: "cancelled" });
+test("a task starts, tells how it is, and stops with the effect of its own function", { timeout: 20_000 }, async t => {
+  const changed = t.mock.method(reports, "changed", () => {});
+  const { client, person } = await serving(t);
+  const run = await client.export_orders.start({ store: "São:1" });
+  assert.equal(run.id, `export_orders:${only().export_id}`);
+  assert.deepEqual(await run.status(), { status: "working" });
+  become({ status: "working", message: "Reading orders" });
+  const later = client.export_orders.task(run.id);
+  assert.deepEqual(await later.status(), { status: "working", message: "Reading orders" });
+  await assert.rejects(later.result({ signal: AbortSignal.timeout(50) }), { name: "TimeoutError" });
+  become({ status: "completed" });
+  assert.deepEqual(await later.result(), { url: "São:1" });
+  await later.cancel();
+  assert.deepEqual(await later.status(), { status: "completed", value: { url: "São:1" } });
+  const { createdAt, ...told } = await client.tasks.get(run.id);
+  assert.partialDeepStrictEqual(told, { taskId: run.id, status: "completed", ttlMs: null, result: { structuredContent: { url: "São:1" } } });
+  assert.equal(Date.parse(createdAt), Number(run.id.split(":")[1]));
+  assert.deepEqual(await client.export_orders({ store: "quick" }), { url: "quick" });
+  assert.partialDeepStrictEqual(await client.tools.call({ name: "export_orders", arguments: { store: "ny" } }), { structuredContent: { store: "ny" } });
 
-  // Over MCP with tasks capability:
-  const started = await client.report.start({ store: "São:1" });
-  assert.match(started.id, /^report:\d+:São:1$/);
-  assert.deepEqual(await started.status(), { status: "working", message: "Queued" });
-  jobs.set("São:1", { status: "working", message: "Reading orders" });
-  await assert.rejects(started.result({ signal: AbortSignal.timeout(50) }), { name: "TimeoutError" });
-  assert.deepEqual(await started.status(), { status: "working", message: "Reading orders" });
-  jobs.set("São:1", { status: "completed", value: Object.assign({ rows: 3 }, { cost: 7 }) });
-  const saved = client.report.task(started.id);
-  assert.deepEqual([await saved.result(), await saved.status()], [{ rows: 3 }, { status: "completed", value: { rows: 3 } }]);
-  assert.deepEqual(await client.report({ store: "quick" }), { rows: 1 });
-
-  const { createdAt, ...told } = await client.tasks.get(started.id);
-  assert.partialDeepStrictEqual(told, { taskId: started.id, status: "completed", ttlMs: null, result: { content: [{ type: "text", text: "3 rows" }], structuredContent: { rows: 3 } } });
-  assert.equal(Date.parse(createdAt), Number(started.id.split(":")[1]));
-
-  const plain = await connectClient(t, endpoint);
-  assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
-  assert.deepEqual((await plain.listTools()).tools.map(({ name, outputSchema }) => [name, outputSchema?.required]), [
-    ["drop", ["result"]],
-    ["destroyAll", ["result"]],
-    ["report", ["rows"]],
-    ["clear", ["result"]],
-    ["forget", ["result"]],
-  ]);
+  changed.mock.resetCalls();
+  for (const [task, called] of [[await client.export_orders.start({ store: "la" }), "export_orders"], [await client.audit.start(), "audit"]] as const) {
+    await task.cancel();
+    assert.deepEqual(await task.status(), { status: "cancelled" });
+    await assert.rejects(task.result(), { name: "ToolCallError", message: `reports.${called}: the task was cancelled` });
+  }
+  assert.equal(changed.mock.callCount(), 2);
+  assert.deepEqual(await person.call(export_orders, { store: "quick" }), { url: "quick" });
+  assert.deepEqual((await person.call(get_export, { export_id: only().export_id }))?.store, "quick");
 });
 
-test("a task's status() returns failed and cancelled states, result() throws ToolCallError, beganMs and cancel effect are enforced, and statusMessage is only on working", { timeout: 20_000 }, async t => {
+test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   const logged = t.mock.method(console, "error", () => {});
   const { client } = await serving(t);
-  const { id, status, result, cancel } = await client.report.start({ store: "sf" });
-  const changed = t.mock.method(reports, "changed");
-  const notices = () => changed.mock.calls.filter(call => call.this !== reports).length;
-  await cancel();
-  assert.equal(notices(), 2); // after drop, and after cancel
-  assert.deepEqual(await status(), { status: "cancelled" });
-  await assert.rejects(result(), (error: unknown) => error instanceof ToolCallError && error.message === "reports.report: the task was cancelled");
-
-  // statusMessage must NOT be attached when status === "cancelled"
-  const leaked = await client.tasks.get(`report:${Date.now()}:leakedMsg`);
-  assert.equal(leaked.status, "cancelled");
-  assert.equal(leaked.statusMessage, undefined);
-
-  jobs.set("sf", { status: "failed", message: "The store closed." });
-  assert.deepEqual(await status(), { status: "failed", message: "The store closed." });
-  await assert.rejects(cancel().then(() => result()), { name: "ToolCallError", text: "The store closed." });
-  await client.clear.task(`clear:${Date.now()}:all`).cancel(); // no cancel callback
-
-  // Server cancel runs under the task's own declared effect ("write"), so calling destructive destroyAll fails!
-  jobs.set("escalate", { status: "working" });
-  await assert.rejects(client.report.task(`report:${Date.now()}:escalate`).cancel(), { code: -32603, message: /report's cancel failed/ });
-
-  // Invalid task IDs including beganMs === 0 and far-future beganMs > Date.now() + 60_000
-  const future = Date.now() + 120_000;
-  for (const unknown of ["sf", "report:1:la", "report:0:sf", `report:${future}:sf`, `count${id.slice("report".length)}`, `report:${"9".repeat(20)}:sf`]) {
-    await assert.rejects(client.report.task(unknown).status(), { code: -32602, message: /Task not found/ }, unknown);
-    await assert.rejects(client.report.task(unknown).cancel(), { code: -32602, message: /Task not found/ }, unknown);
+  await assert.rejects(client.export_orders.start({ store: "none" }), { name: "ToolCallError", text: "No such store.", data: { code: "none" } });
+  await assert.rejects(client.export_orders.start({ store: "all" }), { name: "ToolCallError", message: /additional input required: All\?/ });
+  for (const [store, why] of [["unsaved", /You have no such export_id/], ["forgetful", /get_export asks a new question each time it is called/]] as const) {
+    await assert.rejects(client.export_orders.start({ store }), { code: -32603, message: /export_orders failed/ });
+    assert.match(String(logged.mock.calls.at(-1)!.arguments[0]), why);
   }
-  await assert.rejects(client.report.task(`report:${Date.now()}:locked`).status(), { code: -32602, message: /Nobody may not see it\./ });
-  await assert.rejects(client.report.task(`report:${Date.now()}:shut`).status(), { code: -32602, message: /The store is shut\./ });
-  jobs.set("sf", { status: "completed", value: { rows: 1.5 } });
-  await assert.rejects(client.report.task(id).status(), /^Error: Invalid structured output from reports\.report/);
-  jobs.set("sf", { status: "completed", value: {} as { rows: number } });
-  for (const crashed of [id, `report:${Date.now()}:broken`, `report:${Date.now()}:badStatus`]) {
-    await assert.rejects(client.report.task(crashed).status(), { code: -32603, message: /^(?!.*secret).*report's status failed/ });
+  exported.clear();
+  const run = await client.export_orders.start({ store: "sf" });
+  become({ status: "failed", message: "The store closed." });
+  assert.deepEqual(await run.status(), { status: "failed", message: "The store closed." });
+  await assert.rejects(run.result(), { name: "ToolCallError", text: "The store closed." });
+  become({ status: "completed" }, { drive: "gone" });
+  assert.deepEqual(await run.status(), { status: "failed", message: "The drive is gone." });
+  await assert.rejects(run.result(), { name: "ToolCallError", text: "The drive is gone.", data: { code: "gone" } });
+  become({ status: "done" } as unknown as TaskState);
+  await assert.rejects(run.status(), { code: -32603, message: /logs have the cause/ });
+  become({ status: "working" });
+
+  const checking = await client.audit.start();
+  const [checked] = audits.values();
+  audits.set(checked!.audit_id, { ...checked!, state: inputRequired("Go on?", { url: "https://example.com/audit" }) });
+  await assert.rejects(checking.cancel(), { code: -32603, message: /audit's task failed/ });
+  assert.equal(audits.size, 1);
+  audits.clear();
+  await assert.rejects(checking.status(), { code: -32602, message: /No such audit\./ });
+
+  const id = only().export_id;
+  for (const unknown of [`export_orders:${newTaskId("user:https://issuer.test:ada")}`, `get_export:${id}`, id, `${run.id}0`]) {
+    for (const ask of ["status", "cancel"] as const) await assert.rejects(client.export_orders.task(unknown)[ask](), { code: -32602, message: /Task not found/ }, unknown);
   }
-  assert.ok(logged.mock.callCount() >= 4);
 });
 
-test("non-task tools/call returns the value of a working task at once, and otherwise holds with progress for as long as the caller keeps it open", { timeout: 20_000 }, async t => {
-  t.mock.method(console, "error", () => {});
-  const { client, endpoint } = await serving(t);
+test("a task belongs to whoever started it", { timeout: 20_000 }, async t => {
+  const { client, person } = await serving(t);
+  const nobody = await openApp(t, reports), other = await openApp(t, reports, { principal: bob });
+  await assert.rejects(nobody.call(export_orders, { store: "sf" }), { text: "Sign in first." });
+  const { id } = await client.export_orders.start({ store: "sf" });
+  const { export_id } = only();
+  for (const stranger of [other, nobody]) {
+    for (const ask of ["get", "cancel"] as const) await assert.rejects(stranger.tasks[ask](id), { code: -32602, message: /Task not found|Sign in first/ });
+    for (const fn of [get_export, stop_export, find_export]) await assert.rejects(stranger.call(fn, { export_id }), { text: /You have none with this id\.|Sign in first\./ });
+  }
+  assert.deepEqual(only().state, { status: "working" });
 
-  // Refusal and confirmation before starting still work cleanly.
-  await assert.rejects(client.report.start({ store: "closed" }), { name: "ToolCallError", text: "The store is closed.", data: { code: "closed" } });
-  await assert.rejects(client.clear(), { name: "ToolCallError", message: /additional input required: Clear every report\?/ });
-  await assert.rejects(client.forget.start(), { code: -32603, message: /forget failed/ });
+  const made = newTaskId("user:https://issuer.test:bob");
+  save({ export_id: made, store: "la", state: { status: "working" } });
+  assert.equal((await other.call(get_export, { export_id: made }))?.store, "la");
+});
 
-  // Non-task client calling tools/call directly on a task:
-  const plain = await connectClient(t, endpoint);
-  // 1) Completes immediately -> normal CallToolResult
-  assert.partialDeepStrictEqual(await plain.callTool({ name: "report", arguments: { store: "quick" } }), { structuredContent: { rows: 1 }, content: [{ type: "text", text: "1 rows" }] });
-  // 2) Finishes during hold + emits MCP notifications/progress when progressToken is provided
-  const progress: Array<{ progress: number; message?: string }> = [];
-  const holding = plain.callTool({ name: "report", arguments: { store: "slow" } }, { onprogress: p => void progress.push({ progress: p.progress, message: p.message }) });
-  while (!progress.length) await pause(10);
-  jobs.set("slow", { status: "completed", value: { rows: 5 } });
-  assert.partialDeepStrictEqual(await holding, { structuredContent: { rows: 5 }, content: [{ type: "text", text: "5 rows" }] });
-  assert.equal(progress[0]!.message, "Queued");
-  // 3) Fails during hold -> isError: true with failure message
-  const failing = plain.callTool({ name: "report", arguments: { store: "willFail" } });
-  while (!jobs.has("willFail")) await pause(10);
-  jobs.set("willFail", { status: "failed", message: "Out of disk." });
-  assert.partialDeepStrictEqual(await failing, { isError: true, content: [{ type: "text", text: "Out of disk." }] });
-  // 4) Cancelled during hold -> isError: true
-  const cancelling = plain.callTool({ name: "report", arguments: { store: "willCancel" } });
-  while (!jobs.has("willCancel")) await pause(10);
-  jobs.set("willCancel", { status: "cancelled" });
-  assert.partialDeepStrictEqual(await cancelling, { isError: true, content: [{ type: "text", text: "report was cancelled." }] });
+test("a client without tasks gets the job, and goes on with plain functions", { timeout: 20_000 }, async t => {
+  const { person } = await serving(t);
+  const plain = await connectClient(t, person.url);
+  assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
+  const listed = Object.fromEntries((await plain.listTools()).tools.map(tool => [tool.name, tool]));
+  assert.deepEqual(Object.keys(listed.export_orders!.outputSchema!.properties!), ["export_id", "store", "state", "drive"]);
+  assert.deepEqual(Object.keys(listed.pick_drive!.inputSchema.properties!), ["export_id", "question_id", "question", "drive"]);
+  assert.deepEqual([export_orders, pick_drive, stop_export, find_export, audit, stop_audit].map(({ name }) => {
+    const { readOnlyHint, destructiveHint } = listed[name]!.annotations!;
+    return [name, readOnlyHint ? "read" : destructiveHint ? "destructive" : "write"];
+  }), [["export_orders", "write"], ["pick_drive", "write"], ["stop_export", "write"], ["find_export", "read"], ["audit", "read"], ["stop_audit", "read"]]);
+  assert.doesNotMatch(JSON.stringify(listed), /x-holon/);
 
-  const soFar = plain.callTool({ name: "report", arguments: { store: "soFar" } });
-  while (!jobs.has("soFar")) await pause(10);
-  jobs.set("soFar", { status: "working", value: { rows: 2 } });
-  assert.partialDeepStrictEqual(await soFar, { structuredContent: { rows: 2 }, content: [{ type: "text", text: "2 rows" }] });
-  assert.deepEqual(await client.report.task(`report:${Date.now()}:soFar`).status(), { status: "working" });
+  const call = (name: string, args: Record<string, unknown>) => plain.callTool({ name, arguments: args }) as Promise<ToolAnswer>;
+  const said = async (name: string, args: Record<string, unknown>) => (await call(name, args)).content.map(part => part.type === "text" && part.text).join("\n");
+  const goesOn = "It is still working, so don't start it again. Look at it later with get_export.";
+  const started = await call("export_orders", { store: "sf" });
+  assert.partialDeepStrictEqual(started, { structuredContent: { store: "sf", state: { status: "working" } } });
+  assert.partialDeepStrictEqual(started.content.at(-1), { text: goesOn });
+  const job = { export_id: only().export_id };
+  assert.equal(await said("find_export", job), goesOn);
 
-  // 5) No clock ends the hold, through polling and through a hung status lookup. A caller that hangs up ends it, without cancelling the task.
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  syncBuiltinESMExports();
-  t.after(() => { hangStatus = false; t.mock.timers.reset(); syncBuiltinESMExports(); });
-  const inProc = bindApps(shop, { slow: null }, { slow: { endpoint: "http://slow.localhost/mcp", fetch: ((input, init) => slowApp.fetch(new Request(input, init))) as typeof fetch } }).slow;
-  const tenMinutes = async () => {
-    for (let second = 0; second < 600; second++) {
-      await new Promise(resolve => setImmediate(resolve));
-      t.mock.timers.tick(1000);
-    }
+  const asks = inputRequired("Which drive?");
+  become(asks);
+  const waits = "It waits for a person's answer: Which drive? Ask them, then call pick_drive.";
+  assert.ok((await said("get_export", job)).endsWith(waits));
+  assert.equal(await said("find_export", job), waits);
+  const asked = { ...job, question_id: asks.id, question: asks.question };
+  for (const wrong of [{ question_id: "other" }, { question: "Which car?" }]) assert.equal(await said("pick_drive", { ...asked, ...wrong, drive: "C" }), "It asks another question now. Look at it with get_export.");
+  assert.match(await said("pick_drive", { ...asked, drive: "too long" }), /drive: .*too long/);
+  assert.equal(await said("pick_drive", { ...asked, drive: "C" }), "Taken. Look at how it goes on with get_export.");
+  assert.equal(await said("pick_drive", { ...asked, drive: "D" }), "It waits for no answer.");
+  assert.ok((await said("get_export", job)).endsWith("It is done. Get what it made with find_export."));
+  assert.partialDeepStrictEqual(await call("find_export", job), { structuredContent: { url: "C" } });
+  assert.equal(await said("stop_export", job), "It has already ended.");
+
+  become({ status: "working" });
+  await call("stop_export", job);
+  assert.equal(await said("find_export", job), "It was cancelled.");
+  exported.clear();
+  assert.equal(await said("get_export", job), "You have no such export_id.");
+});
+
+test("a person answers what a task asks", { timeout: 20_000 }, async t => {
+  const { client } = await serving(t);
+  const { update } = client.tasks;
+  const run = await client.export_orders.start({ store: "sf" });
+  const asking = async () => {
+    const state = await run.status();
+    assert.equal(state.status, "input_required");
+    return Object.keys(state.inputRequests)[0]!;
   };
-  for (const hung of [false, true]) {
-    hangStatus = hung;
-    slowTicks = 0;
-    slowCancelled = 0;
-    const caller = new AbortController();
-    let answered = false;
-    const held = inProc.tools.call({ name: "endless", arguments: {} }, { signal: caller.signal }).finally(() => { answered = true; });
-    await tenMinutes();
-    assert.equal(answered, false);
-    assert.ok(hung ? slowTicks === 1 : slowTicks > 60, `asked ${slowTicks} times`);
-    caller.abort();
-    await assert.rejects(held, /aborted/);
-    const asked = slowTicks;
-    await tenMinutes();
-    assert.equal(slowTicks, asked);
-    assert.equal(slowCancelled, 0);
+  const first = inputRequired("Which car?");
+  become(first);
+  const old = await asking();
+  become({ ...first, question: "Which drive?" });
+  const key = await asking();
+  const waiting = await run.status();
+  assert.deepEqual(waiting, {
+    status: "input_required",
+    message: "Which drive?",
+    inputRequests: { [key]: { method: "elicitation/create", params: { mode: "form", message: "Which drive?", requestedSchema: { type: "object", properties: { drive: { type: "string", maxLength: 5 } }, required: ["drive"] } } } },
+  });
+  await assert.rejects(run.result(), { name: "ToolCallError", message: /Which drive\?/ });
+
+  await update(run.id, { [old]: { action: "accept", content: { drive: "A" } } });
+  await update(run.id, { [key]: { action: "cancel" } });
+  for (const [content, why] of [[{}, /drive/], [{ drive: "too long" }, /too long/]] as const) await assert.rejects(update(run.id, { [key]: { action: "accept", content } }), { code: -32602, message: why });
+  assert.deepEqual(await run.status(), waiting);
+  await update(run.id, { [key]: { action: "accept", content: { drive: "C" } } });
+  assert.deepEqual(await run.result(), { url: "C" });
+  await update(run.id, { [key]: { action: "accept", content: { drive: "D" } } });
+  assert.equal(only().drive, "C");
+
+  become(inputRequired("Which drive?"));
+  const again = await asking();
+  assert.notEqual(again, key);
+  await update(run.id, { [again]: { action: "decline" } });
+  assert.partialDeepStrictEqual(only(), { drive: null, state: { status: "completed" } });
+});
+
+test("the clients of a person who can be asked put a task's question to them", { timeout: 20_000 }, async t => {
+  const { client, person } = await serving(t);
+  const run = await client.export_orders.start({ store: "sf" });
+  const asked: string[] = [];
+  const answer: ElicitHandler = question => (asked.push(question.message), { action: "accept", content: { drive: "C" } });
+  become(inputRequired("Which drive?"));
+  await assert.rejects(run.result({ elicit: () => ({ action: "cancel" }) }), { name: "ToolCallError", message: /Which drive\?/ });
+  await assert.rejects(run.result({ signal: AbortSignal.timeout(50), elicit: () => new Promise(() => {}) }), { name: "TimeoutError" });
+  assert.deepEqual(await run.result({ elicit: answer }), { url: "C" });
+  assert.deepEqual(asked, ["Which drive?"]);
+
+  const asks = inputRequired("Which drive?");
+  become(asks);
+  const listed = (await person.tools.list()).find(({ name }) => name === "pick_drive")!;
+  assert.deepEqual(listed.inputSchema.required, ["export_id"]);
+  const sent = { name: "pick_drive", arguments: { export_id: only().export_id, drive: "agent" } };
+  const waiting = await person.tools.call(sent);
+  assert.equal(waiting.resultType, "input_required");
+  const [key] = Object.keys(waiting.inputRequests!);
+  assert.partialDeepStrictEqual(await person.tools.call({ ...sent, inputResponses: { [key!]: { action: "cancel" } } }), { isError: true, content: [{ type: "text", text: "Nobody answered, so it still waits." }] });
+  assert.deepEqual(only().state, asks);
+  await person.tools.call(sent, { elicit: accept("C") });
+  assert.partialDeepStrictEqual(only(), { drive: "C", state: { status: "completed" } });
+});
+
+test("only a client that can show a question gets it", { timeout: 20_000 }, async t => {
+  const { client, person } = await serving(t);
+  const { id } = await client.export_orders.start({ store: "sf" });
+  const told = async (elicitation?: ClientCapabilities["elicitation"]) => {
+    const tasks = new TasksClientExtension();
+    await connectClient(t, person.url, { extensions: [tasks], capabilities: elicitation ? { elicitation } : {} });
+    return tasks.get(id);
+  };
+  const page = inputRequired("Sign in.", { url: "https://example.com/drives" });
+  for (const [question, shows, words] of [[inputRequired("Which drive?"), undefined, "Ask them, then call pick_drive."], [page, { form: {} }, `They do that at ${page.url}`]] as const) {
+    become(question);
+    const { status, statusMessage } = await told(shows);
+    assert.ok(status === "working" && statusMessage?.endsWith(words), statusMessage);
   }
-});
 
-test("SIGTERM releases an active non-task hold immediately even while status is pending, without cancelling the task", { timeout: 10_000 }, async t => {
-  const exit = new Promise<void>(resolve => t.mock.method(process, "exit", (() => resolve()) as typeof process.exit));
-  const polling = Promise.withResolvers<void>();
-  sigtermPolling = polling.resolve;
-  sigtermCancelled = 0;
-  const sigtermOrigin = await start(t, { default: sigtermApp });
-  const sigtermClient = await connectClient(t, `${sigtermOrigin}/mcp`);
-  const began = performance.now();
-  const pending = sigtermClient.callTool({ name: "longJob", arguments: {} });
-  await polling.promise;
-  process.emit("SIGTERM");
-  assert.partialDeepStrictEqual(await pending, { isError: true, content: [{ type: "text", text: "Still running. It goes on; do not start it again." }] });
-  assert.equal(sigtermCancelled, 0);
-  assert.ok(performance.now() - began < 5000, "SIGTERM released hold immediately");
-  await exit;
-});
-
-test("direct in-process task waits stop polling when the active request disconnects, without cancelling the task", { timeout: 10_000 }, async t => {
-  const logged = t.mock.method(console, "error", () => {});
-  hangStatus = false;
-  slowTicks = 0;
-  slowCancelled = 0;
-  const client = await openApp(t, slowApp);
-  const controller = new AbortController();
-  const call = client.call(waitDirect, {}, { signal: controller.signal });
-  while (slowTicks < 1) await pause(10);
-  controller.abort();
-  await assert.rejects(call);
-  const ticksAtAbort = slowTicks;
-  await pause(250);
-  assert.equal(slowTicks, ticksAtAbort);
-  assert.equal(slowCancelled, 0);
-  assert.equal(logged.mock.callCount(), 0);
+  const waiting = await client.export_orders.task(id).status();
+  assert.equal(waiting.status, "input_required");
+  const [key, asked] = Object.entries(waiting.inputRequests)[0]!;
+  assert.deepEqual(asked.params, { mode: "url", message: "Sign in.", url: page.url });
+  await client.tasks.update(id, { [key]: { action: "accept" } });
+  assert.deepEqual(only().state, page);
+  await client.tasks.update(id, { [key]: { action: "decline" } });
+  assert.deepEqual(only().state, { status: "cancelled" });
 });
 
 test("a wait for a task outlasts a server that is away for a while, and a start needs a task", { timeout: 20_000 }, async t => {
@@ -382,54 +402,20 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
 });
 
 test("an app starts another app's task at that app, as the caller it acts for, and asks Holon for events", { timeout: 20_000 }, async t => {
-  t.after(() => jobs.clear());
+  t.after(() => exported.clear());
   const asked: unknown[] = [];
-  const { endpoint } = await serve(t, reports.createServer, ({ url, headers }) => asked.push([url, headers["mcp-method"], headers["x-holon-subject"], headers.authorization]));
+  const { endpoint } = await serve(t, reports.createServer, req => {
+    const { url, headers } = req, sub = headers["x-holon-subject"];
+    asked.push([url, headers["mcp-method"], sub, headers.authorization]);
+    Object.assign(req, { auth: { clientId: "test", scopes: [], extra: { iss: "https://issuer.test", sub } } });
+  });
   environment(t, { REPORTS_MCP_URL: endpoint, REPORTS_MCP_TOKEN: "direct-only", HOLON_APPS_URL: `${new URL(endpoint).origin}/` });
   const apps = createApps(shop, { reports: contract }).actAs("ada");
-  assert.deepEqual(await apps.reports.report({ store: "quick" }), { rows: 1 });
+  assert.deepEqual(await apps.reports.export_orders({ store: "quick" }), { url: "quick" });
   await assert.rejects(apps.reports.done.now({}), /Method not found/);
   assert.deepEqual(asked, [
     ["/mcp", "tools/call", "ada", "Bearer direct-only"],
     ["/mcp", "tasks/get", "ada", "Bearer direct-only"],
     ["/reports/mcp", "events/list", "ada", undefined],
   ]);
-});
-
-test("a test calls a task via testApp, and gets the result", { timeout: 20_000 }, async t => {
-  const client = await openApp(t, reports, { principal: { subject: "ada" } });
-  t.after(() => jobs.clear());
-  assert.deepEqual(await client.call(report, { store: "quick" }), { rows: 1 });
-  assert.equal(await client.call(clear, {}, { confirm: "Clear every report?" }), undefined);
-  await assert.rejects(client.call(report, { store: "broken" }), { code: -32603, message: /report's status failed/ });
-  await assert.rejects(client.tasks.get(`report:${Date.now()}:locked`), { message: /ada may not see it\./ });
-});
-
-test("a task that waits for a person says what it asks, takes the answers to that, and can be cancelled", { timeout: 20_000 }, async t => {
-  const { client } = await serving(t);
-  const run = await client.report.start({ store: "sf" });
-  const answers = { rows: { action: "accept", content: { rows: 7 } } } as const;
-  await client.tasks.update(run.id, answers);
-  assert.deepEqual(await run.status(), { status: "working", message: "Queued" });
-
-  jobs.set("sf", { ...asks, value: { rows: 0 } });
-  assert.deepEqual(await run.status(), asks);
-  await client.tasks.update(run.id, { earlier: answers.rows });
-  await assert.rejects(run.result(), { name: "ToolCallError", result: { resultType: "input_required", inputRequests: questions } });
-  await client.tasks.update(run.id, answers);
-  assert.deepEqual(await run.result(), { rows: 7 });
-
-  jobs.set("sf", asks);
-  await run.cancel();
-  assert.deepEqual(await run.status(), { status: "cancelled" });
-});
-
-test("a task that waits for a person ends the call of a client without tasks with its value or an error", { timeout: 20_000 }, async t => {
-  const endpoint = `${await start(t, { default: askingApp })}/mcp`;
-  const plain = await connectClient(t, endpoint);
-  assert.partialDeepStrictEqual(await plain.callTool({ name: "ask", arguments: { store: "soFar" } }), { structuredContent: { rows: 2 } });
-  assert.partialDeepStrictEqual(await plain.callTool({ name: "ask", arguments: { store: "sf" } }), { isError: true, content: [{ type: "text", text: "Waiting for an answer that this client cannot give: How many rows?\nIt goes on; do not start it again." }] });
-
-  const { asking } = bindApps(shop, { asking: null }, { asking: { endpoint } });
-  await assert.rejects(asking.tasks.update(`ask:${Date.now()}:sf`, { rows: { action: "decline" } }), { code: -32602, message: /ask takes no answers\./ });
 });

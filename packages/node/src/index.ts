@@ -33,28 +33,28 @@
  *
  * @module holon-sh
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired, inputResponse, isCallToolResult, McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, ClientCapabilities, ContentBlock, CreateMcpHandlerOptions, Implementation, InputResponses, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
+import { createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired as requireInput, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, ListToolsResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
-import { activeSignal, context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
+import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
-import { created, tasksExtension, type TaskSource } from "./ext/tasks.server.js";
-import { after, checkCall, holder, refuse, runAs, type Effect } from "./holder.js";
-import { scopedSignal, sleep, untilAborted } from "./link.js";
+import { fitted, tasksExtension } from "./ext/tasks.server.js";
+import { crashed, failure, indented, wire } from "./failures.js";
+import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint, type Task, type TaskState } from "./protocol.js";
-import { derive, findUp, hashOf, keyOf, readServerDefaults, type DerivedBundle } from "./signatures.js";
+import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
+import { derive, findUp, hashOf, keyOf, readServerDefaults, TASK_ID, type DerivedBundle } from "./signatures.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 
-export { context, downloads, getContext, ToolError };
-export type { AddressClaims, Caller, Context, IdentityClaims, Principal, RequestContext, Task, TaskState };
+export { context, downloads, getContext, inputRequired, newTaskId, ToolError };
+export type { AddressClaims, Caller, Context, IdentityClaims, Principal, RequestContext, TaskFn, TaskId, TaskState, Waits };
 
 /**
  * The platform's own `File`. A function takes one as an argument that also states its {@link MaxSize}, and returns one
@@ -103,8 +103,6 @@ export interface EgressDestination { host: string; ports: number[] }
  * @category Bindings
  */
 export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
-
-type Awaitable<T> = T | Promise<T>;
 
 /**
  * Constrains a `number` to whole numbers (`"type": "integer"`).
@@ -208,7 +206,7 @@ export function ask(question: string, { typed }: { typed?: string } = {}): Quest
 }
 
 /**
- * A function or task declared with `app.fn` or `app.task`, as {@link "holon-sh/testing".TestApp.call | testApp} takes it.
+ * A function declared with `app.fn`, or a task declared with `app.task`, as {@link "holon-sh/testing".TestApp.call | testApp} takes it.
  *
  * @category Types of declarations
  */
@@ -216,18 +214,6 @@ export interface HolonFn<In = unknown, Out = unknown, E extends Effect = Effect>
   /** The name of its tool. */
   readonly name: string;
   readonly "~holon.fn": { readonly input: In; readonly output: Out; readonly effect: E };
-}
-
-/**
- * A task declared with `app.task`.
- *
- * @category Types of declarations
- */
-export interface HolonTask<In = unknown, Out = unknown, E extends Effect = Effect> extends HolonFn<In, Out, E> {
-  /** Its `status`, by the id that `start` returned. */
-  readonly status: (id: string) => Promise<TaskState<Out> | null>;
-  /** Its `cancel`, if it has one. */
-  readonly cancel?: ((id: string) => Promise<void>) & { readonly "~holon.fn": { readonly effect: E } };
 }
 
 /**
@@ -242,12 +228,10 @@ export interface HolonEvent<In = unknown, Row = unknown> {
 }
 
 type AppFunction = (() => unknown) | ((input: never) => unknown);
-type StartFunction = (() => Awaitable<string>) | ((input: never) => Awaitable<string>);
 type FunctionInput<F> = F extends (...args: infer P) => unknown ? (Required<P> extends [] ? undefined : P[0]) : never;
 type FunctionOutput<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
-type FunctionArgs<F> = F extends (...args: infer P) => unknown ? P : never;
-type Asked = Awaitable<string | Question | null>;
-type ConfirmCallback<F> = [FunctionInput<F>] extends [undefined] ? () => Asked : (input: NoInfer<FunctionInput<F>>) => Asked;
+type Asks = Awaitable<string | Question | null>;
+type ConfirmCallback<F> = [FunctionInput<F>] extends [undefined] ? () => Asks : (input: NoInfer<FunctionInput<F>>) => Asks;
 type Content<T> = (output: Sent<NoInfer<T>>) => [T] extends [string | void | undefined | File] ? never : Awaitable<string | ContentBlock[]>;
 
 /**
@@ -257,6 +241,7 @@ type Content<T> = (output: Sent<NoInfer<T>>) => [T] extends [string | void | und
  * @category Types of declarations
  */
 export type Sent<T> =
+  T extends TaskId ? string :
   T extends string ? (`${T}` extends `${infer S}` ? S : string) :
   T extends number ? (number extends T ? number : `${T}` extends `${infer N extends number}` ? N : number) :
   T extends true ? true :
@@ -297,27 +282,6 @@ interface WriteOptions<Out, D extends boolean = true> extends Options<Out> {
 type Writes<D extends boolean> = [D] extends [false] ? "write" : "destructive";
 type Declared<F, E extends Effect> = HolonFn<FunctionInput<F>, FunctionOutput<F>, E>;
 
-/** @inline */
-type CallableTask<F extends StartFunction, Out, E extends Effect> =
-  ((...args: FunctionArgs<F>) => Promise<Out>)
-  & HolonTask<FunctionInput<F>, Out, E>
-  & { readonly start: ((...args: FunctionArgs<F>) => Promise<string>) & { readonly "~holon.fn": { readonly effect: E } } };
-
-/** @inline */
-interface TaskBase<F extends StartFunction, Out> extends Options<Out> {
-  /** Starts the work and returns an id for it that nobody can guess, such as `randomUUID()`. */
-  start: F;
-  /**
-   * Says where the work with that id is, or `null` if there is none, or none that is the caller's. Anyone who may call
-   * the task can ask about any id, so compare {@link Context.owner}. It runs often, so it should only look.
-   */
-  status: (id: string) => Awaitable<TaskState<Out> | null>;
-  /** Stops the work. It runs only while `status` says that the caller's task is not at its end. */
-  cancel?: (id: string) => Awaitable<void>;
-  /** Gets the answers to what a task with the status `input_required` asked. It runs only while `status` says that the caller's task waits for them. */
-  update?: (id: string, inputResponses: InputResponses) => Awaitable<void>;
-}
-
 interface WriteFn {
   /**
    * Declares a function that may change something, and that asks its caller first. It runs only as a tool call: the
@@ -336,21 +300,6 @@ interface WriteFn {
    * @returns The function, which the app's own code can call like any other.
    */
   <F extends AppFunction, D extends boolean = true>(run: F, options?: WriteOptions<FunctionOutput<F>, D>): F & Declared<F, Writes<D>>;
-}
-interface WriteTask {
-  /**
-   * Declares a task that may change something, and that asks its caller before it starts.
-   *
-   * @param spec The task. `confirm` gets the input of `start` and works as it does for a function.
-   */
-  <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D> & { confirm: ConfirmCallback<F> }): HolonTask<FunctionInput<F>, Out, Writes<D>>;
-  /**
-   * Declares a task that may change something.
-   *
-   * @returns The task. The app's own code can call it, which waits for the result, or call its `start`, which returns
-   * the id.
-   */
-  <F extends StartFunction, Out, D extends boolean = true>(spec: TaskBase<F, Out> & WriteOptions<Out, D>): CallableTask<F, Out, Writes<D>>;
 }
 
 /**
@@ -389,48 +338,56 @@ export interface FnDeclarator extends WriteFn {
 
 /**
  * Declares the tasks of an {@link App}, as `app.task`: work that goes on after the call that started it, such as an
- * export or an agent's run. Callers see a function that returns what `status` completes with, and may start it and come
- * back for the result.
+ * export or an agent's run. Wrap the function that starts the work. It returns the job at once, and `get` finds that job
+ * again:
  *
  * ```ts
- * /** Export the caller's orders as CSV. *\/
- * export const export_orders = app.task.write({
- *   destructive: false,
- *   start: async (): Promise<string> => {
- *     const id = randomUUID();
- *     await addExport(id, context().owner);
- *     return id;
- *   },
- *   status: async (id): Promise<TaskState<{ csv: string }> | null> => findExport(id, context().owner),
- *   cancel: async (id) => stopExport(id),
- * });
+ * interface Run { run_id: TaskId; workflow: string; state: TaskState; shipped?: boolean }
+ *
+ * /** Look at a run. *\/
+ * export const get_run = app.fn.read(({ run_id }: { run_id: TaskId }): Promise<Run | null> => findRun(run_id));
+ *
+ * /** Run a workflow once a person approves it. *\/
+ * export const run_workflow = app.task(
+ *   app.fn.write(async ({ workflow }: { workflow: string }): Promise<Run> => {
+ *     const run = { run_id: newTaskId(), workflow, state: inputRequired("Ship it?") };
+ *     await saveRun(run);
+ *     return run;
+ *   }),
+ *   { get: get_run },
+ * );
+ *
+ * /** Answer a run that waits. *\/
+ * export const answer_run = run_workflow.update((run, { ship }: { ship: boolean }) =>
+ *   saveRun({ ...run, shipped: ship, state: { status: "completed" } }));
+ *
+ * /** Cancel a run. *\/
+ * export const cancel_run = run_workflow.cancel(run => saveRun({ ...run, state: { status: "cancelled" } }));
  * ```
  *
- * A task that needs a person says so with the status `input_required` and its `inputRequests`, and gets the answers
- * through `update`. A client without MCP's tasks cannot answer. Its call ends with the `value` that goes with the status,
- * or with an error that says what the task waits for.
+ * A client that knows MCP's tasks starts `run_workflow`, and the SDK answers its `tasks/get` with `get_run`, its
+ * `tasks/update` with `answer_run` and its `tasks/cancel` with `cancel_run`. Any other client gets the job, and calls the
+ * same functions by their names.
  *
  * The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or
- * ends it, so keep what must survive in a database.
+ * ends it, so keep what must survive in a database. Two calls may change a job at once: save only where its `state` is
+ * still the one that the function got.
  *
- * A client that knows MCP's tasks gets the id at once. For any other client the call waits for the result, as a call of
- * a slow function does. For work that outlasts a call, let `status` return the job so far as the `value` of a working
- * task: such a client then gets it at once, and asks again through a function that the app declares.
- *
- * `app.task(...)` is short for `app.task.write(...)`.
+ * A task belongs to the caller that started it. For a job that several people share, declare ordinary functions.
  *
  * @category Declarations
  */
-export interface TaskDeclarator extends WriteTask {
+export interface TaskDeclarator {
   /**
-   * Declares a task that changes nothing.
+   * Declares a task on the function that starts its work.
    *
-   * @returns The task. The app's own code can call it, which waits for the result, or call its `start`, which returns
-   * the id.
+   * @param start An `app.fn(...)` or `app.fn.read(...)`, written here, that returns the job.
+   * @param options `get` is the `app.fn.read` that returns a job by its {@link TaskId}, or `null` when there is none. A job
+   * has that id, under the same name, and `state`, a {@link TaskState}. Tasks with the same `get` share their `update`,
+   * `cancel` and `result`.
+   * @returns The function, with the ways to declare those that belong to the task.
    */
-  readonly read: <F extends StartFunction, Out>(spec: TaskBase<F, Out>) => CallableTask<F, Out, "read">;
-  /** Declares a task that may change something. It has the two forms that `app.task(...)` has. */
-  readonly write: WriteTask;
+  <F, Id extends Record<string, TaskId>, Job extends Id & { state: TaskState }, E extends Effect>(start: F & HolonFn<unknown, Job, E>, options: { get: HolonFn<Id, NoInfer<Job> | null, "read"> }): F & TaskFn<Job, Id, E>;
 }
 
 /**
@@ -473,13 +430,14 @@ export interface EventDeclarator {
  */
 export interface Signature {
   description: string;
-  task?: boolean;
   event?: boolean;
   inputSchema?: JsonSchemaType;
   outputSchema?: JsonSchemaType;
   maxInlineBytes?: number;
   value?: boolean;
   file?: boolean;
+  /** The argument that a person answers, and MCP's form for it. With `whole`, the form's fields make up the argument. */
+  answer?: { name: string; whole: boolean; form: ElicitRequestFormParams["requestedSchema"] };
 }
 
 /**
@@ -518,16 +476,12 @@ export interface AppConfig extends Partial<Implementation>, McpServerOptions {
 }
 
 type Run = (...args: unknown[]) => unknown;
-type Declaration = WriteOptions<unknown, boolean> & { confirm?: (...args: unknown[]) => Asked };
-type TaskDeclaration = Declaration & TaskBase<(...args: unknown[]) => Awaitable<string>, unknown>;
+type Declaration = WriteOptions<unknown, boolean> & { confirm?: (...args: unknown[]) => Asks };
 type EventDeclaration = {
   now: (...args: unknown[]) => Awaitable<string | number | null>;
   poll: (...args: unknown[]) => Awaitable<unknown[]>;
 };
 
-const HOLD_POLL_MS = 250;
-const HOLD_POLL_MAX_MS = 1000;
-const STILL_RUNNING = "Still running. It goes on; do not start it again.";
 const START = "start";
 
 function calledFrom() {
@@ -572,7 +526,7 @@ const crashing = Symbol("holon.crashing");
 
 function confirmations() {
   let codec: RequestStateCodec<string> | undefined;
-  return async (name: string, input: unknown, { question, typed }: Question, accepted: boolean, raw: ServerContext, { server }: McpServer) => {
+  return async (name: string, input: unknown, { question, typed }: Question, accepted: boolean, raw: ServerContext, server: McpServer) => {
     codec ??= createRequestStateCodec<string>({
       key: crypto.getRandomValues(new Uint8Array(32)),
       bind: ({ http = {} }) => {
@@ -589,22 +543,13 @@ function confirmations() {
       if (isDeepStrictEqual(content ?? {}, typed === undefined ? {} : { confirmation: typed })) return true;
       return failure(`${name} was not confirmed, so it did nothing.${typed === undefined ? "" : ` Type ${typed} to confirm.`}`);
     }
-    const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined = raw.mcpReq.envelope;
-    const { elicitation } = ((server.getNegotiatedProtocolVersion() ?? "") < "2026-07-28" ? server.getClientCapabilities() : envelope?.[CLIENT_CAPABILITIES_META_KEY]) ?? {};
-    if (!elicitation || (elicitation.url && !elicitation.form)) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
-    return inputRequired({
-      inputRequests: { confirm: inputRequired.elicit({ message: question, requestedSchema: { type: "object", properties: typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } }, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
+    if (!shows("form", raw, server)) return failure(`${name} asks its caller to confirm first, which this client cannot do.`);
+    return requireInput({
+      inputRequests: { confirm: requireInput.elicit({ message: question, requestedSchema: { type: "object", properties: typed === undefined ? {} : { confirmation: { type: "string", title: `Type ${typed} to confirm` } }, ...(typed !== undefined && { required: ["confirmation"] }) } }) },
       requestState: await codec.mint(current, raw),
     });
   };
 }
-
-const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value, function (this: Record<string, unknown>, key, member) {
-  if (typeof member === "number" && !Number.isFinite(member)) throw new Error(`${key} is ${member}, which is not JSON`);
-  if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
-  if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
-  return member;
-}));
 
 const validator = new CfWorkerJsonSchemaValidator();
 const branches = new WeakMap<object, JsonSchemaValidator<unknown>>();
@@ -662,33 +607,27 @@ function declaredOnly(value: unknown, schema: JsonSchemaType, defs: JsonSchemaTy
   }));
 }
 
-function withFiles(value: unknown, schema: JsonSchemaType, take: (file: FileInput, rules: FileRules) => unknown, defs: JsonSchemaType["$defs"] = schema.$defs): unknown {
-  const within = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? withFiles(member, held, take, defs) : member);
+/** Replaces each part of a value whose schema has the keyword `mark` with what `take` returns for it. */
+function replaced(value: unknown, schema: JsonSchemaType, mark: string, take: (part: unknown, rules: unknown) => unknown, defs: JsonSchemaType["$defs"] = schema.$defs): unknown {
+  const within = (member: unknown, held: JsonSchemaType | boolean | undefined) => (typeof held === "object" ? replaced(member, held, mark, take, defs) : member);
   if (schema.$ref) return within(value, deref(schema, defs));
   if (schema.anyOf) return within(value, schema.anyOf.find(branch => typeof branch === "object" && checkOf(branch, defs)(value).valid));
-  if ("x-mcp-file" in schema) return take(value as FileInput, schema["x-mcp-file"] as FileRules);
+  if (mark in schema) return take(value, schema[mark as keyof JsonSchemaType]);
   if (Array.isArray(value)) return value.map(item => within(item, schema.items));
   if (typeof value !== "object" || value === null) return value;
   return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, within(member, propOf(schema, key))]));
 }
 
+/** A schema as callers see it, who don't need to know which strings are the ids of tasks. */
+const listed = <S extends JsonSchemaType | undefined>(schema: S): S => schema && JSON.parse(JSON.stringify(schema, (key, held) => (key === TASK_ID ? undefined : held)));
+
 const NOTHING: JsonSchemaType = { type: "object", properties: { result: { type: "null" } }, required: ["result"] };
 
 const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value === "string" ? [{ type: "text", text: value }] : value);
-const failure = (message: string): ToolErrorResult => ({ isError: true, content: blocks(message) });
-const indented = (text: string): string =>
-  text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
-
-/** Logs an error that a function did not mean, and returns what its caller hears of it. */
-function crashed(name: string, error: unknown): ProtocolError {
-  const reference = crypto.randomUUID();
-  console.error(`${name} failed (${reference})\n  ${indented(inspect(error))}`);
-  return new ProtocolError(ProtocolErrorCode.InternalError, `${name} failed. The app's logs have the cause, under ${reference}.`);
-}
 
 function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
   try {
-    if (error instanceof ToolError) return { ...failure(error.message), ...(error.data && { structuredContent: wire(error.data) }) };
+    if (error instanceof ToolError) return failure(error.message, error.data);
     if (error instanceof ToolCallError) return failure(error.message);
   } catch (unsent) {
     error = unsent;
@@ -698,41 +637,45 @@ function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResu
   return failure(crash.message);
 }
 
-/** The request that polls an event source, which the events extension does not pass on. */
-const polling = new AsyncLocalStorage<ServerContext>();
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
-function fileSupport(name: string, { inputSchema, maxInlineBytes }: Signature) {
+function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
   const taking = maxInlineBytes ? inputSchema : undefined;
-  const given = (arg: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? withFiles(arg, taking, take) : arg] : []);
-  const checkFiles = (input: unknown) => {
+  const naming = JSON.stringify(inputSchema)?.includes(`"${TASK_ID}"`) ? inputSchema : undefined;
+  const given = (arg: unknown, take: (file: FileInput) => File) => (inputSchema ? [taking ? replaced(arg, taking, "x-mcp-file", file => take(file as FileInput)) : arg] : []);
+  const check = (input: unknown) => {
+    if (naming) replaced(input, naming, TASK_ID, id => checkTaskId(id as string));
     if (!taking) return;
     const files: [FileInput, FileRules][] = [];
-    withFiles(input, taking, (...each) => files.push(each));
+    replaced(input, taking, "x-mcp-file", (...each) => files.push(each as [FileInput, FileRules]));
     const refused = refusal(files);
     if (refused) throw new ToolError(`${name} did nothing: ${refused}.`);
   };
-  return { given, checkFiles };
+  return { given, check, schema: fromJsonSchema<Record<string, unknown>>(listed(inputSchema) ?? { type: "object", properties: {}, additionalProperties: false }, explaining) };
 }
 
-function tool(
-  name: string,
-  effect: Effect,
-  run: Run,
-  options: Declaration,
-  signature: Signature,
-  page: Page | undefined,
-  confirmed: ReturnType<typeof confirmations>,
-  closing: AbortSignal,
-  telling: (run: Run) => Run,
-  taskSpec?: Pick<TaskDeclaration, "status" | "cancel" | "update"> & { tasks: Map<string, TaskSource> },
-): (server: McpServer) => void {
+/** What makes a tool. */
+interface Made {
+  readonly name: string;
+  readonly effect: Effect;
+  readonly run: Run;
+  readonly options: Declaration;
+  readonly signature: Signature;
+  readonly jobs?: Jobs;
+  /** Turns the result of a function that returns a job into what its caller gets. */
+  readonly told?: (job: Job, result: CallToolResult) => Promise<CallToolResult>;
+  /** Puts the question that the job asks to the person, where the client can show a form. The agent can't answer it then. */
+  readonly answering?: (input: unknown, raw: ServerContext) => Promise<CallToolResult | InputRequiredResult>;
+}
+
+function tool({ name, effect, run, options, signature, jobs, told, answering }: Made, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, changed: () => void): Offered {
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   const bad = [...Object.keys(unknown), ...(effect === "read" ? (["destructive", "idempotent", "confirm"] as const).filter(k => options[k] !== undefined) : [])];
-  if (bad.length) throw new TypeError(`${name}: app.${taskSpec ? "task" : "fn"}.${effect === "read" ? "read" : "write"} has no option ${bad[0]}`);
-  const { description, inputSchema, outputSchema, value, file } = signature;
+  if (bad.length) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${bad[0]}`);
+  const { description, value, file } = signature;
+  const outputSchema = listed(signature.outputSchema);
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
-  const { given, checkFiles } = fileSupport(name, signature);
+  const { given, check, schema } = takes(name, signature);
   const output = file ? undefined : fromJsonSchema<Record<string, unknown>>(outputSchema ?? NOTHING, explaining);
   const render = async (returned: unknown): Promise<CallToolResult> => {
     if (file) return embedded(returned as File);
@@ -740,127 +683,78 @@ function tool(
     const wired = await output!["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema) ?? null));
     if (wired.issues) throw new Error(`${name} returned a value its signature does not describe: ${wired.issues[0]?.message}`);
     const sent = value ? wired.value.result : wired.value;
-    const told = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
-    if (!isCallToolResult({ content: told })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
-    return { structuredContent: wired.value, content: told };
+    const said = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
+    if (!isCallToolResult({ content: said })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
+    return { structuredContent: wired.value, content: said };
   };
-
-  const pollStatus = async (id: string, raw: ServerContext): Promise<Awaited<ReturnType<TaskSource["get"]>>> =>
-    withContext(raw, () => runAs(`${name}'s status`, "read", async () => {
-      const state = await taskSpec!.status(id);
-      if (!state) return null;
-      if (state.status === "completed") return { status: "completed", result: await render(state.value) };
-      if ((state.status === "working" || state.status === "input_required") && state.value !== undefined && !declaresTasksExtension(raw)) return { status: "completed", result: await render(state.value) };
-      if (state.status === "input_required") {
-        const { inputRequests, message } = state;
-        if (declaresTasksExtension(raw)) return { status: "input_required", inputRequests, statusMessage: message };
-        return { status: "completed", result: failure(`Waiting for an answer that this client cannot give${message ? `: ${message}` : "."}\nIt goes on; do not start it again.`) };
-      }
-      if (state.status === "failed") return { status: "completed", result: failure(state.message) };
-      if (state.status === "cancelled") return { status: "cancelled" };
-      if (state.status === "working") return { status: "working", statusMessage: state.message };
-      throw new Error(`${name}'s status returned an unknown task status: ${inspect(state)}`);
-    }));
-
-  if (taskSpec) {
-    const asking = <T>(what: string, ask: () => Promise<T>): Promise<T> => ask().catch((error: unknown) => {
-      throw error instanceof ToolError || error instanceof ToolCallError ? new ProtocolError(ProtocolErrorCode.InvalidParams, error.message) : crashed(`${name}'s ${what}`, error);
-    });
-    taskSpec.tasks.set(name, {
-      get: (id, raw) => asking("status", () => pollStatus(id, raw)),
-      cancel: (id, raw) => asking("cancel", () => withContext(raw, () => runAs(`${name}'s cancel`, effect, async () => {
-        if (!taskSpec.cancel) return;
-        await telling(async () => taskSpec.cancel!(id))();
-      }))),
-      update: (id, inputResponses, raw) => asking("update", () => withContext(raw, () => runAs(`${name}'s update`, effect, async () => {
-        if (!taskSpec.update) throw new ToolError(`${name} takes no answers.`);
-        await telling(async () => taskSpec.update!(id, inputResponses))();
-      }))),
-    });
-  }
-
-  const holdTask = async (id: string, raw: ServerContext): Promise<CallToolResult> => {
-    const wake = scopedSignal(raw.mcpReq.signal, closing, holder.getStore()?.stopping)!;
-    const progressToken = raw.mcpReq._meta?.progressToken;
-    for (let step = 1; !wake.aborted; step++) {
-      const state = await untilAborted(pollStatus(id, raw), wake).catch((error: unknown) => {
-        if (!wake.aborted) throw error;
-      });
-      if (!state) break;
-      if (state.status === "completed") return state.result;
-      if (state.status === "cancelled") return failure(`${name} was cancelled.`);
-      if (progressToken !== undefined) {
-        await untilAborted(
-          raw.mcpReq.notify({
-            method: "notifications/progress",
-            params: { progressToken, progress: step, message: state.statusMessage },
-          }),
-          wake,
-        ).catch(() => {});
-      }
-      await sleep(Math.min(HOLD_POLL_MAX_MS, HOLD_POLL_MS * step), wake);
-    }
-    return failure(raw.mcpReq.signal.aborted ? `${name} was cancelled.` : STILL_RUNNING);
+  const answers = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
+    context().signal.throwIfAborted();
+    const args = [...given(input, received), ...found];
+    const returned = await runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed)));
+    const result = await render(returned);
+    return told ? told(returned as Job, result) : result;
+  };
+  const checked = async (input: unknown): Promise<unknown> => {
+    const read = await schema["~standard"].validate(input);
+    if (read.issues) throw new ToolError(`Input validation error: Invalid arguments for tool ${name}: ${read.issues[0]?.message}`);
+    check(read.value);
+    return read.value;
   };
 
   const config = {
     ...(title && { title }),
     description,
-    inputSchema: fromJsonSchema(inputSchema ?? { type: "object", properties: {}, additionalProperties: false }, explaining),
+    inputSchema: answering ? { "~standard": { ...schema["~standard"], validate: (value: unknown) => ({ value }) } } : schema,
     ...(output ? { outputSchema: output } : {}),
     annotations: { readOnlyHint: effect === "read", ...(effect !== "read" && { destructiveHint: effect === "destructive" }), ...(idempotent !== undefined && { idempotentHint: idempotent }) },
     ...(shown && page && { _meta: { ui: { ...page.meta.ui, ...(shown !== true && shown) } } }),
   };
-  return (server: McpServer) => void server.registerTool(name, config, async (input: unknown, raw: ServerContext) => {
+  const register = (server: McpServer) => void server.registerTool(name, config, (input: unknown, raw: ServerContext) => withContext(raw, async () => {
     try {
-      checkFiles(input);
-      const answer = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
-      if (answer && answer.kind === "elicit" && answer.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
+      if (answering) return shows("form", raw, server) ? await answering(input, raw) : await answers(await checked(input));
+      check(input);
+      const confirming = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
+      if (confirming && confirming.kind === "elicit" && confirming.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
       const askedFor = confirm ? await withContext(raw, () => runAs(`${name}'s confirm`, "read", () => confirm(...given(structuredClone(input), unread)))) : null;
       if (askedFor === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
       if (askedFor !== null) {
         const asked = typeof askedFor === "string" ? ask(askedFor) : askedFor;
         if (!asked.question.trim() || asked.typed?.trim() === "") throw new Error(`${name}'s confirm returned no question, or no text to type`);
-        const settled = await confirmed(name, input, asked, Boolean(answer && answer.kind === "elicit"), raw, server);
+        const settled = await confirmed(name, input, asked, Boolean(confirming && confirming.kind === "elicit"), raw, server);
         if (settled !== true) return settled;
       }
-      raw.mcpReq.signal.throwIfAborted();
-      const args = given(input, received);
-      const returned = await withContext(raw, () => runAs(name, effect, telling(async () => run(...args))));
-      if (!taskSpec) return await withContext(raw, () => render(returned));
-      if (typeof returned !== "string" || !returned) throw new Error(`${name} is a task, so start must return a non-empty task id`);
-      return declaresTasksExtension(raw) ? created(name, returned) : await holdTask(returned, raw);
+      return await answers(input);
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
-  });
+  }));
+  return { name, signature, jobs, render, call: async (input, job) => answers(await checked(input), job), register };
 }
 
 function registerEvent(name: string, spec: EventDeclaration, signature: Signature, events: EventsExtension): void {
   const { now, poll, ...unknown } = spec as EventDeclaration & Record<string, unknown>;
   for (const option in unknown) throw new TypeError(`${name}: app.event has no option ${option}`);
-  const { description, inputSchema, outputSchema } = signature;
+  const { description } = signature, outputSchema = listed(signature.outputSchema);
   if (!outputSchema) throw new TypeError(`${name}: app.event requires poll to return a list of objects with an id`);
-  const { given, checkFiles } = fileSupport(name, signature);
+  const { given, check, schema } = takes(name, signature);
   const rowSchema = fromJsonSchema<Record<string, unknown>>(outputSchema, explaining);
   events.registerEvent(name, {
     description,
-    inputSchema: fromJsonSchema<Record<string, unknown>>(inputSchema ?? { type: "object", properties: {}, additionalProperties: false }, explaining),
+    inputSchema: schema,
     payloadSchema: rowSchema,
     delivery: { push: false, webhook: false },
     check: async ({ maxEvents }, args, cursor) => {
-      const raw = polling.getStore()!;
       try {
-        checkFiles(args);
+        check(args);
         const input = given(args, received);
         if (cursor === null) {
-          const position = await withContext(raw, () => runAs(`${name}'s now`, "read", async () => now(...input)));
+          const position = await runAs(`${name}'s now`, "read", async () => now(...input));
           if (position == null || position === "") return { events: [], cursor: START, hasMore: false };
           if (!isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; a cursor is text, a whole number, or null`);
           return { events: [], cursor: String(position), hasMore: false };
         }
         const since = cursor === START ? null : cursor;
-        const rows = await withContext(raw, () => runAs(name, "read", async () => poll(...input, since)));
+        const rows = await runAs(name, "read", async () => poll(...input, since));
         if (!Array.isArray(rows)) throw new Error(`${name}'s poll must return an array of rows`);
         const hasMore = maxEvents !== undefined && rows.length > maxEvents;
         const page = rows.slice(0, maxEvents);
@@ -874,7 +768,7 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         const last = String(validated.at(-1)?.id ?? cursor);
         return { events: validated.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore };
       } catch (error) {
-        raw.mcpReq.signal.throwIfAborted();
+        context().signal.throwIfAborted();
         throw error instanceof ToolError || error instanceof ToolCallError ? new EventsError("forbidden", error.message) : crashed(name, error);
       }
     },
@@ -901,7 +795,7 @@ function resolvePage(page: Page | URL | undefined): { page?: Page; frontend?: UR
 export class App implements McpHttpHandler {
   /** Declares functions: `app.fn.read` and `app.fn.write`. `app.fn(...)` is short for `app.fn.write(...)`. */
   readonly fn: FnDeclarator;
-  /** Declares tasks: `app.task.read` and `app.task.write`. `app.task(...)` is short for `app.task.write(...)`. */
+  /** Declares tasks, around the function that starts their work. */
   readonly task: TaskDeclarator;
   /** Declares event sources. Callers find them in MCP's `events/list` and not among the tools. */
   readonly event: EventDeclarator;
@@ -914,7 +808,7 @@ export class App implements McpHttpHandler {
   readonly frontend?: URL;
   /** Answers one MCP request over HTTP, as the MCP SDK's `createMcpHandler` does. */
   readonly fetch: McpHttpHandler["fetch"];
-  /** Ends the app's streams and stops it from waiting for tasks. */
+  /** Ends the app's streams. */
   readonly close: McpHttpHandler["close"];
   /** Sends the MCP SDK's own notices, such as that a resource of `setup` changed. */
   readonly notify: McpHttpHandler["notify"];
@@ -936,27 +830,28 @@ export class App implements McpHttpHandler {
     if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
-    const closing = new AbortController();
-    const tools = new Map<string, (server: McpServer) => void>();
+    const tools = new Map<string, Offered>(), declared = new WeakMap<Run, Made>(), kinds = new WeakMap<Run, Jobs>();
     const events = extensions.find(each => each instanceof EventsExtension) ?? new EventsExtension({ maxSubscriptions: Number.MAX_SAFE_INTEGER });
-    const asking = new Set<string>(), taking = new Map<string, number>(), tasks = new Map<string, TaskSource>();
-    let subscribable = false, sources = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+    const asking = new Set<string>(), taking = new Map<string, number>();
+    const tasks = tasksExtension(tools);
+    let subscribable = false, sources = false, tasked = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
     const serve = (request?: McpRequestContext): McpServer => {
       const capabilities = subscribable ? { ...options.capabilities, resources: { ...options.capabilities?.resources, subscribe: true } } : options.capabilities;
-      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasks.size ? [tasksExtension(tasks)] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
+      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasked ? [tasks] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
-      for (const register of tools.values()) register(server);
+      for (const { register } of tools.values()) register(server);
       server.server.use("tools/call", async (call, ctx, next) => {
         const crash: { error?: Error } = {};
         const result = await next(call, { ...ctx, mcpReq: Object.assign({ ...ctx.mcpReq, [crashing]: crash }, asking.has(String(call.params?.name)) && { [confirming]: true }) });
         if (crash.error) throw crash.error;
         return result;
       });
-      server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
+      server.server.use("tools/list", async (list, ctx, next) => fitted(tools, await next(list, ctx) as ListToolsResult, ctx, server));
+      for (const method of ["events/poll", "tasks/get", "tasks/update", "tasks/cancel"]) server.server.use(method, (request, ctx, next) => withContext(ctx, () => next(request, ctx)));
       return server;
     };
     const first = serve();
@@ -982,54 +877,100 @@ export class App implements McpHttpHandler {
       if (needed > maxBody) handlers.unshift(served({ bus: this.bus, maxRequestBodySize: (maxBody = needed) }));
     };
 
-    /** Adds the tool of the function or task whose `run` is being declared, and returns the ways to call it from the app's own code. */
-    const declareTool = <R>(read: boolean, run: (...args: unknown[]) => R, options: Declaration, task?: Pick<TaskDeclaration, "status" | "cancel" | "update">) => {
-      const effect: Effect = read ? "read" : options.destructive === false ? "write" : "destructive";
+    const offer = (fn: Run, made: Made): Offered => {
+      const offered = tool(made, page, confirmed, () => this.changed());
+      tools.set(made.name, offered);
+      declared.set(fn, made);
+      Object.defineProperty(fn, "~holon.signature", { get: () => offered.jobs?.result?.signature ?? made.signature, configurable: true });
+      return offered;
+    };
+
+    /** Offers `run` as a tool, or what `as` makes of it, and returns it for the app's own code to call. */
+    const declare = (effect: Effect, run: Run, options: Declaration, as?: (name: string) => Pick<Made, "run" | "answering">) => {
       const [name, signature] = signatureHere();
-      const telling = <A extends unknown[], T>(run: (...args: A) => T) => (read ? run : (...args: A): T => after(() => run(...args), this.changed));
-      const register = tool(name, effect, run, options, signature, page, confirmed, closing.signal, telling, task && { ...task, tasks });
-      trackFiles(name, signature);
-      register(first);
-      if (options.confirm) asking.add(name);
-      tools.set(name, register);
-      const invoke = <A extends unknown[], T>(run: (...args: A) => T) => (...args: A): T => {
-        checkCall(name, effect);
-        return runAs(name, effect, () => telling(run)(...args));
-      };
-      const direct = (...args: unknown[]): R => {
+      const direct = (...args: unknown[]): unknown => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
-        return invoke(run)(...args);
+        checkCall(name, effect);
+        return runAs(name, effect, () => (effect === "read" ? run(...args) : after(() => run(...args), this.changed)));
       };
-      return { name, invoke, direct, named: { name: { value: name }, "~holon.signature": { value: signature } } };
+      Object.defineProperty(direct, "name", { value: name });
+      const offered = offer(direct, { name, effect, options, signature, run, ...as?.(name) });
+      trackFiles(name, signature);
+      offered.register(first);
+      if (options.confirm) asking.add(name);
+      subscribable ||= effect === "read";
+      return { name, direct, offered };
     };
 
-    const declareFn = (read: boolean, given: Run, options: Declaration = {}): Run => {
-      const { direct, named } = declareTool(read, given, options);
-      subscribable ||= read;
-      return Object.defineProperties(direct, named);
+    const declareFn = (read: boolean, run: Run, options: Declaration = {}): Run =>
+      declare(read ? "read" : options.destructive === false ? "write" : "destructive", run, options).direct;
+
+    const jobsOf = (get: Run): Jobs => {
+      const reads = declared.get(get)!;
+      const [id] = Object.keys(reads.signature.inputSchema!.properties!) as [string];
+      const jobs = new Jobs(get, id);
+      const { signature: { outputSchema: { $defs, properties } = {}, value } } = reads;
+      const held = value ? (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) as JsonSchemaType[] : [];
+      const [only = {}, ...others] = held;
+      const found = value && { value: false, outputSchema: { $defs, ...(others.length ? { type: "object", anyOf: held } : only.$ref ? deref(only, $defs) as JsonSchemaType : only) } };
+      offer(get, { ...reads, run: async input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: async (job, result) => jobs.told(job, result) });
+      return jobs;
     };
 
-    const declareTask = (read: boolean, { start, status, cancel, update, ...options }: TaskDeclaration): Run => {
-      const { name, invoke, direct, named } = declareTool(read, async (...args) => start(...args), options, { status, cancel, update });
-      const runStatus = (id: string): Promise<TaskState<unknown> | null> => runAs(`${name}'s status`, "read", async () => status(id));
-      const whole = async (...args: unknown[]): Promise<unknown> => {
-        const signal = activeSignal();
-        signal?.throwIfAborted();
-        const id = await direct(...args);
-        for (;; await sleep(100, signal)) {
-          signal?.throwIfAborted();
-          const state = await untilAborted(runStatus(id), signal);
-          if (!state) throw new Error(`${name}: task ${id} not found`);
-          if (state.status === "completed") return state.value;
-          if (state.status === "failed") throw new ToolError(state.message);
-          if (state.status === "cancelled") throw new ToolError(`${name} was cancelled.`);
-        }
+    const declareTask = (start: Run, { get }: { get: Run }) => {
+      const starts = declared.get(start)!;
+      const { name, effect } = starts;
+      const jobs = kinds.get(get) ?? jobsOf(get);
+      kinds.set(get, jobs);
+      tasked = true;
+      offer(start, {
+        ...starts,
+        jobs,
+        told: async (job, result) => {
+          const { mcp } = context();
+          if (!declaresTasksExtension(mcp)) return jobs.told(job, result);
+          const id = String(job[jobs.id]);
+          await jobs.find(id).catch((cause: unknown) => { throw new Error(`${jobs.get.name} does not find the job that ${name} returned`, { cause }); });
+          return tasks.create(mcp, { ttlMs: null, context: { taskId: `${name}:${id}` } });
+        },
+      });
+      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
+      const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (job: Job) => Promise<unknown>) => {
+        if (jobs[part]) throw new TypeError(`the task has a ${part}, ${jobs[part].name}`);
+        const { direct, offered } = declare(effect, run, {}, () => ({ run: async (input, job) => call(await find(input, job)) }));
+        jobs[part] = offered;
+        return direct;
       };
-      return Object.defineProperties(whole, {
-        ...named,
-        status: { value: runStatus, enumerable: true },
-        ...(!options.confirm && { start: { value: direct, enumerable: true } }),
-        ...(cancel && { cancel: { value: invoke(async (id: string) => cancel(id)), enumerable: true } }),
+      return Object.assign(start, {
+        update: (run: Run) => {
+          const { name, direct, offered } = declare(effect, run, {}, name => ({
+            answering: async (input, raw) => {
+              const job = await find(input), state = jobs.asked(name, job), key = questionKey(state);
+              const said = inputResponse(raw.mcpReq.inputResponses, key);
+              if (said.kind !== "elicit") return requireInput({ inputRequests: { [key]: jobs.asks(state) } });
+              return await jobs.answer(job, state, said) ?? failure("Nobody answered, so it still waits.");
+            },
+            run: async (input, given) => {
+              const { [jobs.id]: _, question_id, question, ...answer } = input as Asked & Record<string, unknown>;
+              const job = await find(input, given);
+              jobs.asked(name, job, { question_id, question });
+              await run(job, answer);
+              return jobs.taken;
+            },
+          }));
+          jobs.updates.set(name, offered);
+          return direct;
+        },
+        cancel: (run: Run) => only("cancel", effect, run, async job => {
+          if (job.state.status !== "working" && job.state.status !== "input_required") throw new ToolError("It has already ended.");
+          await run(job);
+          return jobs.taken;
+        }),
+        result: (run: Run) => only("result", "read", run, async job => {
+          const { state } = job;
+          if (state.status === "completed") return run(job);
+          throw new ToolError(jobs.waits(state) ?? (state.status === "failed" ? state.message : "It was cancelled."));
+        }),
       });
     };
 
@@ -1043,15 +984,12 @@ export class App implements McpHttpHandler {
     };
 
     this.fn = Object.freeze(Object.assign(declareFn.bind(undefined, false), { read: declareFn.bind(undefined, true), write: declareFn.bind(undefined, false) })) as FnDeclarator;
-    this.task = Object.freeze(Object.assign(declareTask.bind(undefined, false), { read: declareTask.bind(undefined, true), write: declareTask.bind(undefined, false) })) as TaskDeclarator;
+    this.task = declareTask as unknown as TaskDeclarator;
     this.event = declareEvent as EventDeclarator;
     const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
     const handlers: [McpHttpHandler, ...McpHttpHandler[]] = [served()];
     ({ notify: this.notify, bus: this.bus } = handlers[0]);
-    this.close = async () => {
-      closing.abort();
-      await Promise.all(handlers.map(handler => handler.close()));
-    };
+    this.close = async () => void await Promise.all(handlers.map(handler => handler.close()));
     this.fetch = (request, { authInfo, ...options } = {}) => handlers[0].fetch(request, { ...options, ...(authInfo && { authInfo: { ...authInfo, token: "" } }) });
   }
 }

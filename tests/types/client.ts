@@ -1,4 +1,4 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskState, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskProgress, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; status: { folder: string } };
@@ -64,7 +64,7 @@ export const found: { threads: string[] } = await tools.search({ query: "invoice
 export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, status: true };
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
 export const { url }: { url: string } = await apps.asApp().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
-const state: TaskState<{ url: string }> = await exporting.status();
+const state: TaskProgress<{ url: string }> = await exporting.status();
 export const progress: string | undefined = state.status === "completed" ? state.value.url : state.status === "cancelled" ? undefined : state.message;
 export const tidied: Task<void> = await apps.reports.tidy.start();
 await exporting.cancel();

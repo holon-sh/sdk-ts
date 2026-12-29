@@ -1,62 +1,76 @@
 // Server side of https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
-import { fromJsonSchema, MissingRequiredClientCapabilityError, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { CallToolResult, InputRequests, InputResponses, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
-import { declaresTasksExtension, TASKS_EXTENSION_ID, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
-import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
+import { inputResponse, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
+import type { ListToolsResult, McpServer, ServerContext, Tool } from "@modelcontextprotocol/server";
+import { declaresTasksExtension, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
+import { context } from "../context.js";
+import { crashed, failure } from "../failures.js";
+import { keyOf, NoJob, shows, type Job, type Jobs, type Offered } from "../jobs.js";
+import { ToolCallError, ToolError } from "../protocol.js";
 
-/** The tasks that one function starts, by the ids that it returns. */
-export interface TaskSource {
-  get(id: string, raw: ServerContext): Promise<
-    | { status: "working"; statusMessage?: string }
-    | { status: "input_required"; inputRequests: InputRequests; statusMessage?: string }
-    | { status: "completed"; result: CallToolResult }
-    | { status: "cancelled" }
-    | null
-  >;
-  cancel(id: string, raw: ServerContext): Promise<unknown>;
-  update(id: string, inputResponses: InputResponses, raw: ServerContext): Promise<unknown>;
+const taskOf = (taskId: string) => ({ taskId, createdAt: new Date(Number(taskId.split(":")[1])).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
+
+type Asked = { jobs: Jobs; start: Offered; job: Job; ref: Record<string, string> };
+
+export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtension {
+  const find = async <T>(taskId: string, run: (asked: Asked) => Promise<T>) => {
+    const [, name = "", id = ""] = /^([^:]+):(.+)$/s.exec(taskId) ?? [];
+    const start = tools.get(name);
+    if (!start?.jobs) return undefined;
+    const { jobs } = start;
+    try {
+      const told = await run({ jobs, start, job: await jobs.find(id), ref: { [jobs.id]: id } });
+      return { ...taskOf(taskId), ...told };
+    } catch (error) {
+      if (error instanceof NoJob) return undefined;
+      if (error instanceof ToolError || error instanceof ToolCallError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
+      throw crashed(`${name}'s task`, error);
+    }
+  };
+
+  return new TasksExtension({
+    create: async ({ context: made }) => ({ status: "working", ...taskOf(String(made?.taskId)) }),
+    get: taskId => find(taskId, async ({ jobs, start, job, job: { state }, ref }) => {
+      switch (state.status) {
+        case "working": return { status: "working", ...(state.message && { statusMessage: state.message }) };
+        case "input_required":
+          if (!shows(state.url === undefined ? "form" : "url", context().mcp)) return { status: "working", statusMessage: jobs.waits(state) };
+          return { status: "input_required", inputRequests: { [keyOf(state)]: jobs.asks(state) }, statusMessage: state.question };
+        case "completed": return {
+          status: "completed",
+          result: await (jobs.result?.call(ref, job) ?? start.render(job)).catch((error: unknown) => {
+            if (error instanceof ToolError) return failure(error.message, error.data);
+            if (error instanceof ToolCallError) return failure(error.message);
+            throw error;
+          }),
+        };
+        case "failed": return { status: "completed", result: failure(state.message) };
+        case "cancelled": return { status: "cancelled" };
+        default: throw new Error(`a job has the state ${JSON.stringify(state)}, which is no TaskState`);
+      }
+    }),
+    cancel: async taskId => Boolean(await find(taskId, async ({ jobs, job, job: { state }, ref }) => {
+      if (state.status === "working" || state.status === "input_required") await jobs.cancel?.call(ref, job);
+    })),
+    update: async (taskId, responses) => Boolean(await find(taskId, async ({ jobs, job, job: { state }, ref }) => {
+      if (state.status !== "input_required") return;
+      const given = inputResponse(responses, keyOf(state));
+      if (given.kind !== "elicit") return;
+      if (state.url === undefined) await jobs.answer(job, state, given);
+      else if (given.action === "decline") await jobs.cancel?.call(ref, job);
+    })),
+  });
 }
 
-const params = fromJsonSchema<{ taskId: string }>({ type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }, new CfWorkerJsonSchemaValidator());
-
-const fields = (taskId: string, began: number) => ({ taskId, createdAt: new Date(began).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
-
-/** The answer to a call that started a task. Its id carries the tool name (for access rules) and creation timestamp. */
-export function created(name: string, id: string): TaskToolResult {
-  const began = Date.now();
-  return { resultType: "task", content: [], status: "working", ...fields(`${name}:${began}:${id}`, began) };
+/** Lists each tool as the client that asks can use it. */
+export async function fitted(tools: ReadonlyMap<string, Offered>, listed: ListToolsResult, raw: ServerContext, server: McpServer): Promise<ListToolsResult> {
+  const asks = shows("form", raw, server), starts = declaresTasksExtension(raw);
+  const fit = (tool: Tool): Tool => {
+    const { jobs, signature } = tools.get(tool.name) ?? {};
+    if (starts && jobs?.result) return { ...tool, outputSchema: listed.tools.find(({ name }) => name === jobs.result!.name)?.outputSchema };
+    const answer = signature?.answer?.name;
+    if (!asks || !answer) return tool;
+    const { [answer]: _, question_id, question, ...properties } = tool.inputSchema.properties ?? {};
+    return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: Object.keys(properties) } };
+  };
+  return { ...listed, tools: listed.tools.map(fit) };
 }
-
-export const tasksExtension = (sources: ReadonlyMap<string, TaskSource>): ServerExtension => ({
-  id: TASKS_EXTENSION_ID,
-  setup(ctx) {
-    const find = async (taskId: string, raw: ServerContext) => {
-      if (!declaresTasksExtension(raw)) throw new MissingRequiredClientCapabilityError({ requiredCapabilities: { extensions: { [TASKS_EXTENSION_ID]: {} } } });
-      const [, name = "", beganRaw, id = ""] = /^([^:]+):(\d{1,15}):(.+)$/s.exec(taskId) ?? [];
-      const began = Number(beganRaw);
-      const source = Number.isSafeInteger(began) && began > 0 && began <= Date.now() + 60_000 ? sources.get(name) : undefined;
-      const state = await source?.get(id, raw);
-      if (!source || !state) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Task not found");
-      return { source, state, began, id };
-    };
-    ctx.setRequestHandler("tasks/get", { params }, async ({ taskId }, raw) => {
-      const { state, began } = await find(taskId, raw);
-      return { ...fields(taskId, began), ...state };
-    });
-    ctx.setRequestHandler("tasks/cancel", { params }, async ({ taskId }, raw) => {
-      const { source, state, id } = await find(taskId, raw);
-      if (state.status === "working" || state.status === "input_required") await source.cancel(id, raw);
-      return {};
-    });
-    ctx.setRequestHandler("tasks/update", { params }, async ({ taskId }, raw) => {
-      const { inputResponses, droppedInputResponseKeys: dropped = [] } = raw.mcpReq;
-      if (dropped.length) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `inputResponses entries must be bare results; refused: ${dropped.join(", ")}`);
-      if (!inputResponses) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "tasks/update requires inputResponses");
-      const { source, state, id } = await find(taskId, raw);
-      if (state.status !== "input_required") return {};
-      const outstanding = Object.entries(inputResponses).filter(([key]) => Object.hasOwn(state.inputRequests, key));
-      if (outstanding.length) await source.update(id, Object.fromEntries(outstanding) as InputResponses, raw);
-      return {};
-    });
-  },
-});
