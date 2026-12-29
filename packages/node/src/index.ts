@@ -910,7 +910,9 @@ export class App implements McpHttpHandler {
       const [id] = Object.keys(reads.signature.inputSchema!.properties!) as [string];
       const jobs = new Jobs(get, id);
       const { signature: { outputSchema: { $defs, properties } = {}, value } } = reads;
-      const found = value && { value: false, outputSchema: { type: "object", $defs, anyOf: (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) } satisfies JsonSchemaType };
+      const held = value ? (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) as JsonSchemaType[] : [];
+      const [only = {}, ...others] = held;
+      const found = value && { value: false, outputSchema: { $defs, ...(others.length ? { type: "object", anyOf: held } : only.$ref ? deref(only, $defs) as JsonSchemaType : only) } };
       offer(get, { ...reads, run: async input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: async (job, result) => jobs.told(job, result) });
       return jobs;
     };
@@ -967,7 +969,7 @@ export class App implements McpHttpHandler {
         result: (run: Run) => only("result", "read", run, async job => {
           const { state } = job;
           if (state.status === "completed") return run(job);
-          throw new ToolError(jobs.waits(state) ?? `It is ${state.status}${"message" in state ? `: ${state.message}` : "."}`);
+          throw new ToolError(jobs.waits(state) ?? (state.status === "failed" ? state.message : "It was cancelled."));
         }),
       });
     };

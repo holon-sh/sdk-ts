@@ -190,6 +190,8 @@ export class Jobs {
   }
 
   waits(state: TaskState): string | undefined {
+    if (state.status === "working") return `It is still working, so don't start it again. Look at it later with ${this.get.name}.`;
+    if (state.status === "completed") return this.result && `It is done. Get what it made with ${this.result.name}.`;
     if (state.status !== "input_required") return undefined;
     if (state.url !== undefined) return `It waits for a person: ${state.question} They do that at ${state.url}`;
     return `It waits for a person's answer: ${state.question} Ask them, then call ${this.updateFor(state).name}.`;

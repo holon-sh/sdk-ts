@@ -262,10 +262,12 @@ test("a client without tasks gets the job, and goes on with plain functions", { 
 
   const call = (name: string, args: Record<string, unknown>) => plain.callTool({ name, arguments: args }) as Promise<ToolAnswer>;
   const said = async (name: string, args: Record<string, unknown>) => (await call(name, args)).content.map(part => part.type === "text" && part.text).join("\n");
-  assert.partialDeepStrictEqual(await call("export_orders", { store: "sf" }), { structuredContent: { store: "sf", state: { status: "working" } } });
+  const goesOn = "It is still working, so don't start it again. Look at it later with get_export.";
+  const started = await call("export_orders", { store: "sf" });
+  assert.partialDeepStrictEqual(started, { structuredContent: { store: "sf", state: { status: "working" } } });
+  assert.partialDeepStrictEqual(started.content.at(-1), { text: goesOn });
   const job = { export_id: only().export_id };
-  become({ status: "working", message: "Half way" });
-  assert.equal(await said("find_export", job), "It is working: Half way");
+  assert.equal(await said("find_export", job), goesOn);
 
   const asks = inputRequired("Which drive?");
   become(asks);
@@ -277,12 +279,13 @@ test("a client without tasks gets the job, and goes on with plain functions", { 
   assert.match(await said("pick_drive", { ...asked, drive: "too long" }), /drive: .*too long/);
   assert.equal(await said("pick_drive", { ...asked, drive: "C" }), "Taken. Look at how it goes on with get_export.");
   assert.equal(await said("pick_drive", { ...asked, drive: "D" }), "It waits for no answer.");
+  assert.ok((await said("get_export", job)).endsWith("It is done. Get what it made with find_export."));
   assert.partialDeepStrictEqual(await call("find_export", job), { structuredContent: { url: "C" } });
   assert.equal(await said("stop_export", job), "It has already ended.");
 
   become({ status: "working" });
   await call("stop_export", job);
-  assert.equal(await said("find_export", job), "It is cancelled.");
+  assert.equal(await said("find_export", job), "It was cancelled.");
   exported.clear();
   assert.equal(await said("get_export", job), "You have no such export_id.");
 });
