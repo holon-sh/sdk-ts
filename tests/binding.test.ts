@@ -17,28 +17,32 @@ function orders() {
 const contract = { tools: [{ name: "get_order", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } }] } as const;
 const identity = { name: "checkout", version: "1" };
 
-test("an explicit and an environment-bound call each send a server one request, clients declare only that they can be asked and take files, and the environment is read on every call with the environment's bearer token", { timeout: 10000 }, async t => {
+test("an explicit and an environment-bound call each send a server one request, clients declare only that they can be asked and take files, and the environment is read on every call with the environment's bearer token, which Holon's own address never gets", { timeout: 10000 }, async t => {
   environment(t, { PAYMENTS_MCP_URL: "" });
   const authorization = new Set();
   const requests: unknown[] = [];
+  const paths: unknown[] = [];
   const { endpoint } = await serve(t, orders, req => {
     authorization.add(req.headers.authorization);
     requests.push(req.headers["mcp-method"]);
+    paths.push(req.url);
   });
   const bound = bindApps(identity, { orders: contract }, { orders: { endpoint } });
   const { structuredContent } = await bound.orders.get_order({ id: "a" }) as { structuredContent: unknown };
   assert.deepEqual(structuredContent, { id: "a", declared: { elicitation: { form: {}, url: {} }, extensions: { "io.modelcontextprotocol/files": {} } } });
   await bound.orders.get_order({ id: "b" });
   const apps = createApps(identity, { payments: null });
-  process.env.PAYMENTS_MCP_URL = endpoint;
+  process.env.HOLON_APPS_URL = `${new URL(endpoint).origin}/`;
   // payments has no contract: a client that calls any tool by name without validation. PAYMENTS_MCP_TOKEN is read on every call too and sent as the bearer token.
-  for (const [id, token, header] of [["d", "", undefined], ["e", "secret", "Bearer secret"]]) {
+  for (const [id, url, token, header] of [["d", endpoint, "", undefined], ["e", endpoint, "secret", "Bearer secret"], ["f", "", "secret", undefined]]) {
+    process.env.PAYMENTS_MCP_URL = url;
     process.env.PAYMENTS_MCP_TOKEN = token;
     authorization.clear();
     await apps.payments.tools.call({ name: "get_order", arguments: { id } });
     assert.deepEqual([...authorization], [header]);
   }
-  assert.deepEqual(requests, Array(4).fill("tools/call"));
+  assert.deepEqual(requests, Array(5).fill("tools/call"));
+  assert.deepEqual(paths, [...Array(4).fill("/mcp"), "/payments/mcp"]);
 });
 
 test("an endpoint binding's OAuth provider discards the credentials its authorization server refuses", { timeout: 10000 }, async t => {

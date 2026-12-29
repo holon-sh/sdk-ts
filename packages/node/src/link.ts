@@ -60,13 +60,13 @@ const loadClient = () => (clientRuntime ??= import("@modelcontextprotocol/client
 export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
   Boolean(loadedClient?.ProtocolError.isInstance(error) && codes.includes(error.code));
 
-/** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
+/** Where an app's environment says the server `name` is: its own endpoint, or Holon's for `events` or a server that has none here. */
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const direct = process.env[`${prefix}URL`];
-  if (!direct) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
-  const holon = events ? process.env.HOLON_APPS_URL : undefined;
+  const holon = events || !direct ? process.env.HOLON_APPS_URL : undefined;
   const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
+  if (!endpoint) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
   const token = holon ? undefined : process.env[`${prefix}TOKEN`];
   return { endpoint, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
 }
