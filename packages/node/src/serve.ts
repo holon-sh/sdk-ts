@@ -39,6 +39,9 @@ const setupPropagation = () => (otelPropagation ??= Promise.all([
   if (!api.context.setGlobalContextManager(manager)) manager.disable();
   api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
   return api;
+}).catch((error: unknown) => {
+  otelPropagation = undefined;
+  throw error;
 }));
 
 const telemetryFor = (propagate: boolean, headers: IncomingMessage["headers"]) =>

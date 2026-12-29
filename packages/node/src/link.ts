@@ -56,7 +56,10 @@ const initClient = () => Promise.all([
   schemas: new CfWorkerJsonSchemaValidator(),
 }));
 
-const loadClient = () => (clientRuntime ??= initClient());
+const loadClient = () => (clientRuntime ??= initClient().catch((error: unknown) => {
+  clientRuntime = undefined;
+  throw error;
+}));
 
 export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
   Boolean(loadedClient?.ProtocolError.isInstance(error) && codes.includes(error.code));
