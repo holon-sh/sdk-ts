@@ -561,7 +561,7 @@ function walkTree(root: string, allowJs: boolean): string {
       if (SKIP_DIRS.has(entry.name)) continue;
       const path = join(dir, entry.name);
       if (entry.isDirectory() || entry.isSymbolicLink()) walk(path);
-      if (!entry.isDirectory() && match.test(entry.name)) found.push(path);
+      if (!entry.isDirectory() && match.test(entry.name)) found.push(entry.isSymbolicLink() ? `${path}\t${linkOf(path)}` : path);
     }
   };
   walk(root);
@@ -692,14 +692,14 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       const sources = program.getSourceFileNames().flatMap(name => {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
+        hashPkgs(dirname(path));
         record(() => {
-          const info = statSync(path), entry = `s:${statOf(info)}`;
-          const stale = Math.max(info.mtimeMs, info.ctimeMs) >= started && (!readDisk(path, program.getSourceFile(name)?.text)[1] || DIGESTS.s(path)[0] !== entry);
-          if ((inputs[path] ?? entry) !== entry || stale) cacheable = false;
+          const info = statSync(path), cur = inputs[path], stat = `s:${statOf(info)}`, entry = cur?.startsWith("h:") ? DIGESTS.h(path)[0] : stat;
+          const stale = Math.max(info.mtimeMs, info.ctimeMs) >= started && (!readDisk(path, program.getSourceFile(name)?.text)[1] || DIGESTS.s(path)[0] !== stat);
+          if ((cur ?? entry) !== entry || stale) cacheable = false;
           inputs[path] = entry;
         });
         trackDepDirs(dirname(path), true);
-        hashPkgs(dirname(path));
         return [];
       });
       const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
