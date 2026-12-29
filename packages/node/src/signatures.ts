@@ -503,6 +503,7 @@ interface CachedProjects extends Pick<DerivedBundle, "files"> {
   deps: Record<string, string>;
 }
 
+const SKIP_DIRS = new Set(["node_modules", ".git", ".holon"]);
 let selfStamp: string | undefined;
 const cachePath = (config: string, tsSync: string) =>
   join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
@@ -514,29 +515,33 @@ const statOf = (path: string) => {
   const { size, mtimeMs, ctimeMs, ino } = statSync(path);
   return `${size}:${mtimeMs}:${ctimeMs}:${ino}`;
 };
-
+const readText = (path: string, fallback: string) => {
+  try {
+    const disk = readFileSync(path, "utf8");
+    return (disk.charCodeAt(0) === 0xFEFF ? disk.slice(1) : disk) === fallback ? disk : fallback;
+  } catch {
+    return fallback;
+  }
+};
 const rootOf = (baseDir: string, spec: string) => {
-  const glob = spec.search(/[*?]/);
-  if (glob >= 0) return resolve(baseDir, spec.slice(0, glob).replace(/[^/\\]*$/, "") || ".");
-  const full = resolve(baseDir, spec || ".");
-  const info = statSync(full, { throwIfNoEntry: false });
-  return info ? (info.isDirectory() ? full : dirname(full)) : /\.[cm]?[jt]sx?$/i.test(full) ? dirname(full) : full;
+  const base = resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
+  return /[*?]|\.[cm]?[jt]sx?$/i.test(spec) ? base : resolve(baseDir, spec || ".");
 };
 
 function tsTree(dirs: string[], allowJs = false): string {
   const match = allowJs ? /\.[cm]?[jt]sx?$|^package\.json$/ : /\.[cm]?tsx?$|^package\.json$/;
   const seen = new Set<string>(), found: string[] = [];
   const walk = (dir: string) => {
-    if (!existsSync(dir)) return;
+    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
     const real = realpathSync(dir);
     if (seen.has(real)) return;
     seen.add(real);
     if (real !== dir) found.push(`${dir}\t${real}`);
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".holon") continue;
+      if (SKIP_DIRS.has(entry.name)) continue;
       const path = join(dir, entry.name);
-      if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(path, { throwIfNoEntry: false })?.isDirectory())) walk(path);
-      else if (match.test(entry.name)) found.push(path);
+      if (entry.isDirectory() || entry.isSymbolicLink()) walk(path);
+      if (!entry.isDirectory() && match.test(entry.name)) found.push(path);
     }
   };
   dirs.forEach(walk);
@@ -595,25 +600,18 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const files: ProjectFiles = new Map();
   const hashes: Record<string, string> = {};
   const deps: Record<string, string> = {};
-  const roots = new Set<string>(), checkedPkg = new Set<string>(), checkedDep = new Set<string>();
+  const roots = new Set<string>(), seenPkg = new Set<string>();
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
-  const hashPkg = (from: string) => {
-    for (let dir = from; !checkedPkg.has(dir); dir = dirname(dir)) {
-      checkedPkg.add(dir);
+  const hashPkgs = (from: string) => {
+    for (let dir = from; !seenPkg.has(dir); dir = dirname(dir)) {
+      seenPkg.add(dir);
       const pkg = join(dir, "package.json");
       if (existsSync(pkg)) hashes[pkg] ??= hashOf(readFileSync(pkg, "utf8"));
       if (dirname(dir) === dir) break;
     }
   };
-  const trackDep = (path: string) => {
-    deps[path] ??= statOf(path);
-    for (let dir = dirname(path); !checkedDep.has(dir) && inNodeModules(dir); dir = dirname(dir)) {
-      checkedDep.add(dir);
-      const pkg = join(dir, "package.json");
-      if (existsSync(pkg)) deps[pkg] ??= statOf(pkg);
-    }
-  };
-  trackDep(tsSync);
+  deps[tsSync] = statOf(tsSync);
+  hashPkgs(dirname(tsSync));
   let visited = 0, allowJs = false, skipped = false;
   const client = new typescript.api.API({ cwd: directory });
   try {
@@ -622,7 +620,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       visited++;
       const configDir = dirname(each);
       roots.add(configDir);
-      hashPkg(configDir);
+      hashPkgs(configDir);
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program, checker } = project;
@@ -641,7 +639,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
       const sources = program.getSourceFileNames().flatMap(name => {
         const path = resolve(name);
-        return inNodeModules(path) ? (trackDep(path), []) : [program.getSourceFile(name)!];
+        return inNodeModules(path) ? (deps[path] ??= statOf(path), hashPkgs(dirname(path)), []) : [program.getSourceFile(name)!];
       });
       const homes = new Set(sources.flatMap(file => file.statements).flatMap(stmt => {
         const home = ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === HOME ? checker.getSymbolAtLocation(stmt.moduleSpecifier) : undefined;
@@ -650,9 +648,9 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       for (const source of sources) {
         const path = resolve(source.fileName);
         if (files.has(path)) continue;
-        const { text } = source;
+        const text = readText(path, source.text);
         roots.add(dirname(path));
-        hashPkg(dirname(path));
+        hashPkgs(dirname(path));
         hashes[path] ??= hashOf(text);
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));

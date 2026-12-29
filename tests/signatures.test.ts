@@ -450,7 +450,7 @@ import type { Cents } from "./web/main.ts";
 export const hello = app.fn.read((input: { cents: Cents }): string => "hello");
 export default app;
 `,
-    "tools/echo.ts": `import { app } from "../app.ts";
+    "tools/echo.ts": `\uFEFFimport { app } from "../app.ts";
 /** Echo text. */
 export const echo = app.fn.read(({ text }: { text: string }): string => text);
 /** Shout text. */
@@ -552,7 +552,7 @@ test("derived signatures persist across processes without modifying the project 
     "app/node_modules/dep/package.json": { name: "dep", types: "a.d.ts" },
     "app/node_modules/dep/a.d.ts": `export interface Dep { v: "a" }\n`,
     "app/node_modules/dep/b.d.ts": `export interface Dep { v: "b" }\n`,
-    "app/server.ts": `import { App } from "holon-sh";\nimport type { Item } from "../shared/item.ts";\nimport type { Ext } from "./linked/ext.ts";\nimport type { Tag } from "./nested/use.ts";\nimport type { Dep } from "dep";\nconst app = ${made};\n/** Look up an item. */\nexport const lookup = app.fn.read(({ id }: { id: string }): { item: Item; ext: Ext; tag: Tag; dep: Dep } => ({ item: { id }, ext: { ok: true }, tag: "a", dep: { v: "a" } }));\nexport default app;\n`,
+    "app/server.ts": `\uFEFFimport { App } from "holon-sh";\nimport type { Item } from "../shared/item.ts";\nimport type { Ext } from "./linked/ext.ts";\nimport type { Tag } from "./nested/use.ts";\nimport type { Dep } from "dep";\nconst app = ${made};\n/** Look up an item. */\nexport const lookup = app.fn.read(({ id }: { id: string }): { item: Item; ext: Ext; tag: Tag; dep: Dep } => ({ item: { id }, ext: { ok: true }, tag: "a", dep: { v: "a" } }));\nexport default app;\n`,
   });
   const root = join(outer, "app"), server = join(root, "server.ts"), broken = join(root, "broken.ts"), pgdata = join(root, "pgdata"), cacheRoot = temporary(t);
   symlinkSync(join(outer, "ext"), join(root, "linked"));
