@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { SpanKind, trace } from "@opentelemetry/api";
+import { propagation, SpanKind, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { McpServer } from "@modelcontextprotocol/server";
+import { bindApps } from "holon-sh/runtime";
 import { load } from "holon-sh/serve";
 import { connectClient, environment, listen, readBody, serve as serveMcp, spawnServe, start } from "./helpers.ts";
 
@@ -64,4 +65,22 @@ test("an app's own tracer provider is kept, and the dependency continues its cli
   const sent = `00-${TRACE}-${client?.spanContext().spanId}-01`;
   assert.deepEqual(metas, [sent]);
   assert.ok(headers.includes(sent), JSON.stringify(headers));
+});
+
+test("an outbound connection opened before a propagator is registered injects trace headers once one is registered", { timeout: 10000 }, async t => {
+  propagation.disable();
+  t.after(() => propagation.disable());
+  const seen: Array<string | null> = [];
+  const customFetch: typeof fetch = async (_input, init) => {
+    seen.push(new Headers(init?.headers).get("traceparent"));
+    const { id, params } = JSON.parse(String(init?.body)) as { id: number; params?: { cursor?: string } };
+    if (!params?.cursor) {
+      propagation.setGlobalPropagator({ inject: (_ctx, carrier, setter) => setter.set(carrier, "traceparent", INCOMING), extract: ctx => ctx, fields: () => ["traceparent"] });
+      return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools: [{ name: "a", inputSchema: { type: "object" } }], nextCursor: "p2", ttlMs: 0, cacheScope: "private" } });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools: [{ name: "b", inputSchema: { type: "object" } }], ttlMs: 0, cacheScope: "private" } });
+  };
+  const { app } = bindApps({ name: "client", version: "1.0.0" }, { app: null }, { app: { endpoint: "http://peer.localhost/mcp", fetch: customFetch } });
+  await app.tools.list();
+  assert.deepEqual(seen, [null, INCOMING]);
 });

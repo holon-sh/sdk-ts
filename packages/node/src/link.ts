@@ -85,19 +85,19 @@ export function hostedLink(name: string, session: ToolSession): Extract<Link, { 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const open: EndpointLink["open"] = async (resolved, signal, extension) => {
     signal?.throwIfAborted();
-    const [{ mod: { Client }, Transport, schemas }, otel] = await untilAborted(Promise.all([
-      loadClient(),
-      hasGlobalPropagator() ? import("@opentelemetry/api") : undefined,
-    ]), signal);
+    const { mod: { Client }, Transport, schemas } = await untilAborted(loadClient(), signal);
     const client = new Client(
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
     const transport = new Transport(new URL(resolved.endpoint), {
       authProvider: resolved.authProvider,
-      fetch: (input, init) => {
+      fetch: async (input, init) => {
         const headers = new Headers(init?.headers);
-        otel?.propagation.inject(otel.context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
+        if (hasGlobalPropagator()) {
+          const { context, propagation } = await import("@opentelemetry/api");
+          propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
+        }
         return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
       },
       requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
