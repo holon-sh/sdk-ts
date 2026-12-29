@@ -1,6 +1,6 @@
-import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
+import type { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { inlined } from "./files.client.js";
-import { expect, isPassing, patient, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
+import { expect, isPassing, loadEventsExtension, patient, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
 import { ToolError, type CallOptions, type Event, type EventSource, type EventSubscribeOptions } from "../protocol.js";
 
 export function eventSource(link: EndpointLink, event: string, outputSchema?: object): EventSource<Record<string, unknown>, unknown> {
@@ -11,6 +11,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
     signal?.throwIfAborted();
     const expired = new AbortController();
     const { resolved, stopSignal } = scoped(link, signal, true, expired.signal);
+    const { EventsClientExtension } = await loadEventsExtension();
     const ext = new EventsClientExtension();
     let connection: Connection;
     try {
@@ -91,7 +92,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
         for (let next = iter.next(); !isClosed();) {
           const step = await next;
           if (isClosed() || step.done) break;
-          check(step.value.data);
+          await check(step.value.data);
           const before = sub.cursor;
           next = iter.next();
           next.catch(() => {});

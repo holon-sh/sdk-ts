@@ -1,7 +1,4 @@
-import { context, propagation } from "@opentelemetry/api";
-import { Client, ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, type CacheableRequestOptions, type ClientExtension, type JsonSchemaValidator, type PriorDiscovery } from "@modelcontextprotocol/client";
-import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/client/ext/events";
-import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
+import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, jsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
 import type { CallOptions } from "./protocol.js";
@@ -30,10 +27,35 @@ export interface EndpointLink {
 export type Link = { readonly name: string; readonly hosted: true; session: Session } | EndpointLink;
 
 // Stands in for asking a server what it supports, so that the request itself reaches the server and its refusal reaches the caller.
-const peer: PriorDiscovery = { kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [EVENTS_EXTENSION_ID]: {} } } } };
+const peer = (): PriorDiscovery => ({ kind: "modern", discover: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(eventsExtensionId && { extensions: { [eventsExtensionId]: {} } }) } } });
 const STREAM_ENDED = -32000;
-const schemas = new CfWorkerJsonSchemaValidator();
 const noop = () => {};
+const asyncNoop = async () => {};
+
+type ClientModule = typeof import("@modelcontextprotocol/client");
+type EventsModule = typeof import("@modelcontextprotocol/client/ext/events");
+type TasksModule = typeof import("@modelcontextprotocol/client/ext/tasks");
+type OtelApi = typeof import("@opentelemetry/api");
+
+const hasGlobalPropagator = () => Boolean((globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")]?.propagation);
+
+let clientLoader: Promise<ClientModule> | undefined;
+let loadedClient: ClientModule | undefined;
+let Transport: typeof StreamableHTTPClientTransport | undefined;
+let schemasLoader: Promise<jsonSchemaValidator> | undefined;
+let eventsLoader: Promise<EventsModule> | undefined;
+let eventsExtensionId: string | undefined;
+let tasksLoader: Promise<TasksModule> | undefined;
+let otelLoader: Promise<OtelApi> | undefined;
+
+export const loadClient = (): Promise<ClientModule> => (clientLoader ??= import("@modelcontextprotocol/client").then(mod => {
+  loadedClient = mod;
+  Transport = makeTransport(mod.StreamableHTTPClientTransport);
+  return mod;
+}));
+export const loadEventsExtension = (): Promise<EventsModule> => (eventsLoader ??= import("@modelcontextprotocol/client/ext/events").then(mod => ((eventsExtensionId = mod.EVENTS_EXTENSION_ID), mod)));
+export const loadTasksExtension = (): Promise<TasksModule> => (tasksLoader ??= import("@modelcontextprotocol/client/ext/tasks"));
+const loadSchemas = (): Promise<jsonSchemaValidator> => (schemasLoader ??= import("@modelcontextprotocol/client/validators/cf-worker").then(({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator()));
 
 /** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
@@ -46,18 +68,20 @@ export function environment(name: string, identity?: IdentityOverride, events = 
   return { endpoint, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
 }
 
-class Transport extends StreamableHTTPClientTransport {
-  override send(...[message, options]: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
-    if (!("id" in message && "method" in message) || options?.onRequestStreamEnd) return super.send(message, options);
-    return super.send(message, {
-      ...options,
-      onRequestStreamEnd: () => this.onmessage?.({
-        jsonrpc: "2.0",
-        id: message.id,
-        error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
-      }),
-    });
-  }
+function makeTransport(Base: typeof StreamableHTTPClientTransport): typeof StreamableHTTPClientTransport {
+  return class extends Base {
+    override send(...[message, options]: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
+      if (!("id" in message && "method" in message) || options?.onRequestStreamEnd) return super.send(message, options);
+      return super.send(message, {
+        ...options,
+        onRequestStreamEnd: () => this.onmessage?.({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: STREAM_ENDED, message: "Response stream ended before a result was received; the outcome is unknown" },
+        }),
+      });
+    }
+  };
 }
 
 export function hostedLink(name: string, session: ToolSession): Extract<Link, { hosted: true }> {
@@ -66,20 +90,26 @@ export function hostedLink(name: string, session: ToolSession): Extract<Link, { 
 
 export function endpointLink(identity: Identity, name: string, endpoint: EndpointLink["endpoint"]): EndpointLink {
   const open: EndpointLink["open"] = async (resolved, signal, extension) => {
+    signal?.throwIfAborted();
+    const [{ Client }, schemas, otel] = await untilAborted(Promise.all([
+      loadClient(),
+      loadSchemas(),
+      hasGlobalPropagator() ? (otelLoader ??= import("@opentelemetry/api")) : undefined,
+    ]), signal);
     const client = new Client(
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
-    const transport = new Transport(new URL(resolved.endpoint), {
+    const transport = new Transport!(new URL(resolved.endpoint), {
       authProvider: resolved.authProvider,
       fetch: (input, init) => {
         const headers = new Headers(init?.headers);
-        propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
+        otel?.propagation.inject(otel.context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
         return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
       },
       requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
     });
-    const ready = client.connect(transport, { prior: peer });
+    const ready = client.connect(transport, { prior: peer() });
     const close = async () => {
       await transport.close();
       await ready.catch(noop);
@@ -94,7 +124,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
   };
   const connected: EndpointLink["connected"] = async (given, run, extension) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(extension?.id === EVENTS_EXTENSION_ID);
+    const resolved = endpoint(eventsExtensionId !== undefined && extension?.id === eventsExtensionId);
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();
@@ -167,6 +197,8 @@ export function patient(options?: CacheableRequestOptions): CacheableRequestOpti
 
 /** Whether an error came from a function, a server or a network that broke, so that the same request may work later. Anything else is a refusal. */
 export function isPassing(error: unknown): boolean {
+  if (!loadedClient) return error instanceof TypeError;
+  const { ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError } = loadedClient;
   if (SdkHttpError.isInstance(error)) return error.status === undefined || error.status === 429 || error.status >= 500;
   if (ProtocolError.isInstance(error)) return error.code === ProtocolErrorCode.InternalError || error.code === STREAM_ENDED;
   return error instanceof TypeError || (SdkError.isInstance(error) && [SdkErrorCode.ConnectionClosed, SdkErrorCode.RequestTimeout].includes(error.code));
@@ -175,11 +207,13 @@ export function isPassing(error: unknown): boolean {
 /** How long to wait after so many failures in a row: about twice as long each time, up to half a minute. */
 export const retryDelay = (failures: number): number => (0.5 + Math.random() / 2) * Math.min(30_000, 500 * 2 ** failures);
 
-export function expect(schema: object | undefined, label: string): (value: unknown) => void {
-  if (!schema) return noop;
+export function expect(schema: object | undefined, label: string): (value: unknown) => Promise<void> {
+  if (!schema) return asyncNoop;
   let check: JsonSchemaValidator<unknown> | undefined;
-  return value => {
-    const { valid, errorMessage } = value === undefined ? { valid: false, errorMessage: "missing structuredContent" } : (check ??= schemas.getValidator(schema))(value);
+  return async value => {
+    const { valid, errorMessage } = value === undefined
+      ? { valid: false, errorMessage: "missing structuredContent" }
+      : (check ??= (await loadSchemas()).getValidator(schema))(value);
     if (!valid) throw new Error(`Invalid ${label}: ${JSON.stringify(errorMessage)}`);
   };
 }

@@ -20,14 +20,38 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { context, propagation, trace } from "@opentelemetry/api";
-import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { CompositePropagator, getBooleanFromEnv, W3CBaggagePropagator, W3CTraceContextPropagator } from "@opentelemetry/core";
 import type { AuthInfo } from "@modelcontextprotocol/client";
-import mime from "mime";
 import { callerOf } from "./context.js";
 import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
+
+type OtelApi = typeof import("@opentelemetry/api");
+const otelGlobal = () => (globalThis as Record<symbol, Record<string, unknown> | undefined>)[Symbol.for("opentelemetry.js.api.1")];
+const hasGlobalOtel = () => {
+  const api = otelGlobal();
+  return Boolean(api?.trace || api?.propagation || api?.context);
+};
+const hasTraceHeaders = (headers: IncomingMessage["headers"]) =>
+  headers.traceparent !== undefined || headers.tracestate !== undefined || headers.baggage !== undefined;
+
+let mimeTypes: Promise<typeof import("mime").default> | undefined;
+let otelApi: Promise<OtelApi> | undefined;
+let otelPropagation: Promise<OtelApi> | undefined;
+
+const loadOtelApi = () => (otelApi ??= import("@opentelemetry/api"));
+
+function setupPropagation(): Promise<OtelApi> {
+  return (otelPropagation ??= Promise.all([
+    loadOtelApi(),
+    import("@opentelemetry/context-async-hooks"),
+    import("@opentelemetry/core"),
+  ]).then(([api, { AsyncLocalStorageContextManager }, { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator }]) => {
+    const manager = new AsyncLocalStorageContextManager().enable();
+    if (!api.context.setGlobalContextManager(manager)) manager.disable();
+    api.propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
+    return api;
+  }));
+}
 
 /** An app's module: the MCP handler it exports by default, and the directory of its page. */
 export interface App {
@@ -155,8 +179,11 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
-    const active = propagation.extract(context.active(), req.headers);
-    const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
+    const api = stopping
+      ? (otelPropagation || hasGlobalOtel() || hasTraceHeaders(req.headers) ? await setupPropagation() : undefined)
+      : (hasGlobalOtel() ? await loadOtelApi() : undefined);
+    const active = api?.propagation.extract(api.context.active(), req.headers);
+    const within = <T>(run: () => T) => holder.run(request, () => (api ? api.context.with(active!, run) : run()));
     res.once("close", () => {
       if (!res.writableEnded) {
         request.ended = true;
@@ -202,7 +229,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
   const file = found && (await open(found.name).catch(() => undefined));
   if (!root || !found || !file) return void (await missing(root, url.pathname, req, res));
   try {
-    const type = mime.getType(found.name) ?? "application/octet-stream";
+    const type = (await (mimeTypes ??= import("mime").then(module => module.default))).getType(found.name) ?? "application/octet-stream";
     const headers: Record<string, string> = { "content-type": type.startsWith("text/") ? `${type}; charset=utf-8` : type, "x-content-type-options": "nosniff", "accept-ranges": "bytes" };
     if (type === "text/html") {
       const twin = found.index ? `${url.pathname.replace(/\/?$/, "/")}index.md` : `${url.pathname}.md`;
@@ -308,12 +335,9 @@ function readToken(token: string): { person?: Omit<AuthInfo, "token">; expiresAt
  * context still flows from each request to the calls it makes, and nothing is exported.
  */
 async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
-  const manager = new AsyncLocalStorageContextManager().enable();
-  if (!context.setGlobalContextManager(manager)) manager.disable();
-  propagation.setGlobalPropagator(new CompositePropagator({ propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()] }));
-  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || getBooleanFromEnv("OTEL_SDK_DISABLED")) return;
-  // The SDK loads only when it will export, so an app without an endpoint never pays for it.
-  const [{ BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+  if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_SDK_DISABLED?.trim().toLowerCase() === "true") return;
+  const [api, { BatchSpanProcessor, TracerProvider }, { OTLPTraceExporter }, { defaultResource, detectResources, envDetector }] = await Promise.all([
+    setupPropagation(),
     import("@opentelemetry/sdk-trace"),
     import("@opentelemetry/exporter-trace-otlp-proto"),
     import("@opentelemetry/resources"),
@@ -321,7 +345,7 @@ async function setupTelemetry(): Promise<(() => Promise<void>) | undefined> {
   // OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, which Holon sets in an app's pod, name the app and its session.
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const provider = new TracerProvider({ resource, spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })] });
-  if (trace.setGlobalTracerProvider(provider)) return () => provider.shutdown().catch((error: unknown) => console.error(error));
+  if (api.trace.setGlobalTracerProvider(provider)) return () => provider.shutdown().catch((error: unknown) => console.error(error));
   await provider.shutdown();
 }
 

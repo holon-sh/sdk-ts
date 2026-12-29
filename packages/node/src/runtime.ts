@@ -13,14 +13,14 @@
  *
  * @module holon-sh/runtime
  */
-import { isInputRequiredResult, ProtocolError, type CacheableRequestOptions, type CallToolRequest, type CallToolRequestOptions, type CallToolResult, type InputRequiredResult, type ReadResourceRequest, type ReadResourceResult, type Tool as ListedTool, type ToolAnnotations } from "@modelcontextprotocol/client";
-import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
+import type { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, loadClient, loadTasksExtension, patient, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
@@ -165,7 +165,8 @@ function client(link: Link, contract: Contract | null): SessionClient<Untyped> {
     } satisfies Protocol<Untyped>));
 }
 
-function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
+async function withTasks<T>(link: EndpointLink, options: CallOptions | undefined, run: (tasks: TasksClientExtension, options: CallOptions) => Promise<T>): Promise<T> {
+  const { TasksClientExtension } = await loadTasksExtension();
   const tasks = new TasksClientExtension();
   return link.connected(options, (_connection, opts) => run(tasks, patient(opts)), tasks);
 }
@@ -191,7 +192,10 @@ function tools(link: Link, contract: Contract | null) {
     const hints = contract?.annotations?.[request.name];
     // A tool whose annotations say nothing of its effect is called without a check.
     if ((hints?.readOnlyHint ?? hints?.destructiveHint) !== undefined) checkCall(label, effectOf(hints));
-    const starting = acceptTask ? new TasksClientExtension() : undefined;
+    const [{ isInputRequiredResult, ProtocolError }, starting] = await Promise.all([
+      loadClient(),
+      acceptTask ? loadTasksExtension().then(({ TasksClientExtension }) => new TasksClientExtension()) : undefined,
+    ]);
     const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
       let next = request;
@@ -225,7 +229,7 @@ function tools(link: Link, contract: Contract | null) {
       }
     }, starting);
     if (isInputRequiredResult(result) || isCreateTaskResult(result)) return result;
-    if (!result.isError && (acceptTask !== undefined || !contract?.tasks?.[request.name])) tool?.expectOutput(result.structuredContent);
+    if (!result.isError && (acceptTask !== undefined || !contract?.tasks?.[request.name])) await tool?.expectOutput(result.structuredContent);
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
@@ -267,7 +271,7 @@ function tools(link: Link, contract: Contract | null) {
       tasksOf(link, toolName),
       toolName,
       id,
-      result => (expectOutput(result.structuredContent), returned(result)),
+      async result => (await expectOutput(result.structuredContent), returned(result)),
     ));
     const start = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => invoke({ name: toolName, arguments: input }, options, Boolean(task));
     const run = async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
@@ -302,7 +306,7 @@ function resources(link: Link, contract: Contract | null): SessionClient<Named<C
       const { contents: [content] } = await link.session(options, (client, opts) => client.readResource({ uri }, patient(opts)));
       if (!content || !("text" in content)) throw new Error(`Invalid contents from ${name} ${uri}: no text content`);
       const value: unknown = JSON.parse(content.text);
-      check(value);
+      await check(value);
       return value;
     };
     const watch = link.hosted ? undefined : watching(link, uri);
