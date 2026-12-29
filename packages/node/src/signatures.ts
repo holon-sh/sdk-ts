@@ -152,7 +152,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const app = exported("App");
   const [fn, task, eventFn] = ["fn", "task", "event"].map(name => app && checker.getTypeOfPropertyOfType(app, name));
   if (!fn || !task || !eventFn) return {};
-  const followers = new Map(checker.getPropertiesOfType(exported("TaskFn")!).map(({ name, declarations }) => [name, declarations[0]]));
+  const taskFn = exported("TaskFn")!.getSymbol();
 
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node) => `${node.getSourceFile().fileName}:${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
@@ -396,8 +396,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const [inputSchema, maxInlineBytes] = objectOf(type, `${name} input`, false);
     Object.assign(signature, { inputSchema, ...(maxInlineBytes && { maxInlineBytes }) });
   };
-  const answerOf = (name: string, answer: string, { $defs = {}, properties = {} }: JsonSchemaType): Signature["answer"] => {
-    const { description, ...takes } = properties[answer] as JsonSchemaType;
+  const answerOf = (name: string, answer: string, { $defs = {}, properties = {}, required = [] }: JsonSchemaType): Signature["answer"] => {
+    const { description, ...takes } = (required.includes(answer) ? properties[answer] : {}) as JsonSchemaType;
     const form = (properties: object, required: readonly string[]) => ({ type: "object", properties, ...(required.length && { required }) }) as NonNullable<Signature["answer"]>["form"];
     if (takes.type === "boolean") return { name: answer, whole: false, form: form({}, []) };
     const [given, ...others] = (takes.anyOf ?? []).filter(part => typeof part === "object" && part.type !== "null") as JsonSchemaType[];
@@ -458,12 +458,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const [answer, ...others] = kind === "update" && params[1] ? checker.getPropertiesOfType(params[1]) : [];
     if (kind === "update" && (!answer || others.length)) return void refuse(name, "takes the job and one named answer, with its type written");
     readInput(signature, name, kind === "fn" ? params[0] : brandOf(type, "input"));
-    if (answer && signature.inputSchema?.required?.length !== 4) return void refuse(name, `the job's id, question_id, question and ${answer.name} need four names, and ${answer.name} can't be optional`);
     if (answer && signature.inputSchema?.properties?.[answer.name]) signature.answer = answerOf(name, answer.name, signature.inputSchema);
-    const get = outer === call ? type : checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(outer.arguments[1] ?? outer), "get");
-    const made = get && brandOf(get, "output");
-    if (!made) return void refuse(name, "app.task needs the get that finds a job by its id");
-    const result = unwrap(outer === call ? made : checker.getNonNullableType(made) ?? made);
+    const result = unwrap(brandOf(type, "output")!);
     const given = present(result);
     if (isPlatformFile(result)) signature.file = true;
     else if (!given.every(isText) && (!ast.isFunctionLike(body) || !body.type)) refuse(`${name} result`, "write an explicit return type so undeclared fields are never exposed");
@@ -481,26 +477,18 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     [fn, ["fn", false]],
     [eventFn, ["event", true]],
   ]);
-  const follower = ({ expression }: Ast.CallExpression, callee: Api.Type): [Kind, boolean] | undefined => {
-    if (!ast.isPropertyAccessExpression(expression)) return undefined;
-    const name = expression.name.text, meant = followers.get(name), declaration = meant && callee.getSymbol()?.declarations[0];
-    return declaration && declaration.path === meant.path && declaration.index === meant.index ? [name as Kind, name === "result"] : undefined;
+  const follower = (callee: Api.Type): [Kind, boolean] | undefined => {
+    const symbol = callee.getSymbol();
+    return symbol && symbol.getParent() === taskFn ? [symbol.name as Kind, symbol.name === "result"] : undefined;
   };
   const found: Record<string, Signature> = {};
-  const wrapping = new Map<Ast.Node, Ast.CallExpression>();
   for (const [call, callee] of callsIn(source)) {
-    if (callee === task) {
-      const [start] = call.arguments;
-      if (start) wrapping.set(start, call);
-      if (!start || !ast.isCallExpression(start) || declarators.get(checker.getTypeAtLocation(start.expression))?.[0] !== "fn") refused.add(`${lineOf(call)}: app.task takes an app.fn(...) that is written in its place, so that the task's const names it`);
-      continue;
-    }
-    const matched = declarators.get(callee) ?? follower(call, callee);
+    const matched = declarators.get(callee) ?? follower(callee);
     if (!matched) continue;
     if (!strictNullChecks) throw new Error(`strict or strictNullChecks is required in ${project.configFileName}`);
     reading = call;
     const [kind, isRead] = matched;
-    const outer = wrapping.get(call) ?? call;
+    const outer = ast.isCallExpression(call.parent) && checker.getTypeAtLocation(call.parent.expression) === task ? call.parent : call;
     const { parent: held } = outer;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
       const effect: Effect = isRead ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");

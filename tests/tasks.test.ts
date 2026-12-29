@@ -114,10 +114,10 @@ const find_export = export_orders.result(({ store, drive }): { url: string } => 
 });
 
 /** Look at an audit. */
-const get_audit = reports.fn.read(({ audit_id }: { audit_id: TaskId }): Audit => {
+const get_audit = reports.fn.read(({ audit_id }: { audit_id: TaskId }): Audit & { stores: number } => {
   const audit = audits.get(audit_id);
   if (!audit) throw new ToolError("No such audit.");
-  return audit;
+  return { ...audit, stores: exported.size };
 });
 
 /** Audit the stores. */
@@ -339,11 +339,12 @@ test("the clients of a person who can be asked put a task's question to them", {
   const asks = inputRequired("Which drive?");
   become(asks);
   const listed = (await person.tools.list()).find(({ name }) => name === "pick_drive")!;
-  assert.deepEqual(listed.inputSchema.required, ["export_id", "question_id", "question"]);
-  const sent = { name: "pick_drive", arguments: { export_id: only().export_id, question_id: asks.id, question: asks.question, drive: "agent" } };
+  assert.deepEqual(listed.inputSchema.required, ["export_id"]);
+  const sent = { name: "pick_drive", arguments: { export_id: only().export_id, drive: "agent" } };
   const waiting = await person.tools.call(sent);
-  assert.deepEqual(waiting.resultType === "input_required" && Object.keys(waiting.inputRequests!), [asks.id]);
-  assert.partialDeepStrictEqual(await person.tools.call({ ...sent, inputResponses: { [asks.id]: { action: "cancel" } } }), { isError: true, content: [{ type: "text", text: "Nobody answered, so it still waits." }] });
+  assert.equal(waiting.resultType, "input_required");
+  const [key] = Object.keys(waiting.inputRequests!);
+  assert.partialDeepStrictEqual(await person.tools.call({ ...sent, inputResponses: { [key!]: { action: "cancel" } } }), { isError: true, content: [{ type: "text", text: "Nobody answered, so it still waits." }] });
   assert.deepEqual(only().state, asks);
   await person.tools.call(sent, { elicit: accept("C") });
   assert.partialDeepStrictEqual(only(), { drive: "C", state: { status: "completed" } });

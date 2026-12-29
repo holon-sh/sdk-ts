@@ -33,22 +33,21 @@
  *
  * @module holon-sh
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired as requireInput, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, ListToolsResult, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ToolErrorResult } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
-import { created, tasksExtension } from "./ext/tasks.server.js";
+import { fitted, tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
 import { after, checkCall, refuse, runAs, type Effect } from "./holder.js";
-import { answered, checkTaskId, finding, inputRequired, Jobs, newTaskId, NoJob, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
+import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, readServerDefaults, TASK_ID, type DerivedBundle } from "./signatures.js";
@@ -638,8 +637,6 @@ function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResu
   return failure(crash.message);
 }
 
-/** The request that polls an event source, which the events extension does not pass on. */
-const polling = new AsyncLocalStorage<ServerContext>();
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
 function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
@@ -666,16 +663,16 @@ interface Made {
   readonly signature: Signature;
   readonly jobs?: Jobs;
   /** Turns the result of a function that returns a job into what its caller gets. */
-  readonly told?: (job: Job, result: CallToolResult, raw: ServerContext) => Promise<CallToolResult>;
-  /** Throws if the job no longer asks the question that a call answers. */
-  readonly asked?: (input: Asked) => Promise<unknown>;
+  readonly told?: (job: Job, result: CallToolResult) => Promise<CallToolResult>;
+  /** Puts the question that the job asks to the person, where the client can show a form. The agent can't answer it then. */
+  readonly answering?: (input: unknown, raw: ServerContext) => Promise<CallToolResult | InputRequiredResult>;
 }
 
-function tool({ name, effect, run, options, signature, jobs, told, asked }: Made, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, changed: () => void): Offered {
+function tool({ name, effect, run, options, signature, jobs, told, answering }: Made, page: Page | undefined, confirmed: ReturnType<typeof confirmations>, changed: () => void): Offered {
   const { title, content, destructive, idempotent, confirm, page: shown, ...unknown } = options;
   const bad = [...Object.keys(unknown), ...(effect === "read" ? (["destructive", "idempotent", "confirm"] as const).filter(k => options[k] !== undefined) : [])];
   if (bad.length) throw new TypeError(`${name}: app.fn.${effect === "read" ? "read" : "write"} has no option ${bad[0]}`);
-  const { description, value, file, answer } = signature;
+  const { description, value, file } = signature;
   const outputSchema = listed(signature.outputSchema);
   if (shown && !page) throw new TypeError(`${name} uses page, but its app has none; give new App a page`);
   const { given, check, schema } = takes(name, signature);
@@ -690,12 +687,12 @@ function tool({ name, effect, run, options, signature, jobs, told, asked }: Made
     if (!isCallToolResult({ content: said })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
     return { structuredContent: wired.value, content: said };
   };
-  const answers = async (input: unknown, raw: ServerContext, ...found: Job[]): Promise<CallToolResult> => {
-    raw.mcpReq.signal.throwIfAborted();
+  const answers = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
+    context().signal.throwIfAborted();
     const args = [...given(input, received), ...found];
-    const returned = await withContext(raw, () => runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed))));
+    const returned = await runAs(name, effect, async () => (effect === "read" ? run(...args) : after(async () => run(...args), changed)));
     const result = await render(returned);
-    return told ? told(returned as Job, result, raw) : result;
+    return told ? told(returned as Job, result) : result;
   };
   const checked = async (input: unknown): Promise<unknown> => {
     const read = await schema["~standard"].validate(input);
@@ -704,31 +701,17 @@ function tool({ name, effect, run, options, signature, jobs, told, asked }: Made
     return read.value;
   };
 
-  /** Calls a function that takes an answer. Where the client can show a form, the person fills it in, and the agent can't. */
-  const answering = async (input: Record<string, unknown>, takes: NonNullable<typeof answer>, raw: ServerContext, server: McpServer) => {
-    if (!shows("form", raw, server)) return answers(await checked(input), raw);
-    const { [takes.name]: _, ...rest } = input;
-    const asks = await checked({ ...rest, ...answered(takes, { kind: "elicit", action: "decline" }) }) as Asked;
-    const said = inputResponse(raw.mcpReq.inputResponses, asks.question_id);
-    if (said.kind !== "elicit") {
-      await asked!(asks);
-      return requireInput({ inputRequests: { [asks.question_id]: requireInput.elicit({ message: asks.question, requestedSchema: takes.form }) } });
-    }
-    const given = answered(takes, said);
-    return given ? answers(await checked({ ...rest, ...given }), raw) : failure("Nobody answered, so it still waits.");
-  };
-
   const config = {
     ...(title && { title }),
     description,
-    inputSchema: answer ? { "~standard": { ...schema["~standard"], validate: (value: unknown) => ({ value }) } } : schema,
+    inputSchema: answering ? { "~standard": { ...schema["~standard"], validate: (value: unknown) => ({ value }) } } : schema,
     ...(output ? { outputSchema: output } : {}),
     annotations: { readOnlyHint: effect === "read", ...(effect !== "read" && { destructiveHint: effect === "destructive" }), ...(idempotent !== undefined && { idempotentHint: idempotent }) },
     ...(shown && page && { _meta: { ui: { ...page.meta.ui, ...(shown !== true && shown) } } }),
   };
   const register = (server: McpServer) => void server.registerTool(name, config, (input: unknown, raw: ServerContext) => withContext(raw, async () => {
     try {
-      if (answer) return await answering(input as Record<string, unknown>, answer, raw, server);
+      if (answering) return shows("form", raw, server) ? await answering(input, raw) : await answers(await checked(input));
       check(input);
       const confirming = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
       if (confirming && confirming.kind === "elicit" && confirming.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
@@ -740,12 +723,12 @@ function tool({ name, effect, run, options, signature, jobs, told, asked }: Made
         const settled = await confirmed(name, input, asked, Boolean(confirming && confirming.kind === "elicit"), raw, server);
         if (settled !== true) return settled;
       }
-      return await answers(input, raw);
+      return await answers(input);
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
   }));
-  return { name, signature, jobs, render, call: (input, raw, job) => withContext(raw, async () => answers(await checked(input), raw, job)), register };
+  return { name, signature, jobs, render, call: async (input, job) => answers(await checked(input), job), register };
 }
 
 function registerEvent(name: string, spec: EventDeclaration, signature: Signature, events: EventsExtension): void {
@@ -761,18 +744,17 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
     payloadSchema: rowSchema,
     delivery: { push: false, webhook: false },
     check: async ({ maxEvents }, args, cursor) => {
-      const raw = polling.getStore()!;
       try {
-        withContext(raw, () => check(args));
+        check(args);
         const input = given(args, received);
         if (cursor === null) {
-          const position = await withContext(raw, () => runAs(`${name}'s now`, "read", async () => now(...input)));
+          const position = await runAs(`${name}'s now`, "read", async () => now(...input));
           if (position == null || position === "") return { events: [], cursor: START, hasMore: false };
           if (!isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; a cursor is text, a whole number, or null`);
           return { events: [], cursor: String(position), hasMore: false };
         }
         const since = cursor === START ? null : cursor;
-        const rows = await withContext(raw, () => runAs(name, "read", async () => poll(...input, since)));
+        const rows = await runAs(name, "read", async () => poll(...input, since));
         if (!Array.isArray(rows)) throw new Error(`${name}'s poll must return an array of rows`);
         const hasMore = maxEvents !== undefined && rows.length > maxEvents;
         const page = rows.slice(0, maxEvents);
@@ -786,7 +768,7 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         const last = String(validated.at(-1)?.id ?? cursor);
         return { events: validated.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore };
       } catch (error) {
-        raw.mcpReq.signal.throwIfAborted();
+        context().signal.throwIfAborted();
         throw error instanceof ToolError || error instanceof ToolCallError ? new EventsError("forbidden", error.message) : crashed(name, error);
       }
     },
@@ -851,13 +833,14 @@ export class App implements McpHttpHandler {
     const tools = new Map<string, Offered>(), declared = new WeakMap<Run, Made>(), kinds = new WeakMap<Run, Jobs>();
     const events = extensions.find(each => each instanceof EventsExtension) ?? new EventsExtension({ maxSubscriptions: Number.MAX_SAFE_INTEGER });
     const asking = new Set<string>(), taking = new Map<string, number>();
-    let subscribable = false, sources = false, tasks = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+    const tasks = tasksExtension(tools);
+    let subscribable = false, sources = false, tasked = false, maxBody = serving.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
     const verify = requestState?.verify;
     const hook = verify && { verify: ((state, ctx) => (confirming in ctx.mcpReq ? undefined : verify(state, ctx))) satisfies typeof verify };
     this.frontend = frontend;
     const serve = (request?: McpRequestContext): McpServer => {
       const capabilities = subscribable ? { ...options.capabilities, resources: { ...options.capabilities?.resources, subscribe: true } } : options.capabilities;
-      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasks ? [tasksExtension(tools)] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
+      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasked ? [tasks] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const { register } of tools.values()) register(server);
@@ -867,7 +850,8 @@ export class App implements McpHttpHandler {
         if (crash.error) throw crash.error;
         return result;
       });
-      server.server.use("events/poll", (poll, ctx, next) => polling.run(ctx, () => next(poll, ctx)));
+      server.server.use("tools/list", async (list, ctx, next) => fitted(tools, await next(list, ctx) as ListToolsResult, ctx, server));
+      for (const method of ["events/poll", "tasks/get", "tasks/update", "tasks/cancel"]) server.server.use(method, (request, ctx, next) => withContext(ctx, () => next(request, ctx)));
       return server;
     };
     const first = serve();
@@ -902,7 +886,7 @@ export class App implements McpHttpHandler {
     };
 
     /** Offers `run` as a tool, or what `as` makes of it, and returns it for the app's own code to call. */
-    const declare = (effect: Effect, run: Run, options: Declaration, as?: (name: string) => Pick<Made, "run" | "asked">) => {
+    const declare = (effect: Effect, run: Run, options: Declaration, as?: (name: string) => Pick<Made, "run" | "answering">) => {
       const [name, signature] = signatureHere();
       const direct = (...args: unknown[]): unknown => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
@@ -921,38 +905,34 @@ export class App implements McpHttpHandler {
     const declareFn = (read: boolean, run: Run, options: Declaration = {}): Run =>
       declare(read ? "read" : options.destructive === false ? "write" : "destructive", run, options).direct;
 
-    const jobsOf = (get: Run, outputSchema: JsonSchemaType | undefined): Jobs => {
-      const reads = declared.get(get);
-      const [[id, takes] = [], ...others] = Object.entries(reads?.signature.inputSchema?.properties ?? {});
-      if (!reads || !id || reads.effect !== "read" || typeof takes !== "object" || !(TASK_ID in takes) || others.length) throw new TypeError("app.task: get is an app.fn.read of this app that takes only a TaskId");
-      const run = async (input: unknown) => {
-        const job = await finding.run(reads.name, async () => reads.run(input));
-        if (job == null) throw new NoJob(`You have no such ${id}.`);
-        return job as Job;
-      };
-      const jobs = new Jobs(reads.name, id, input => runAs(reads.name, "read", () => run(input)));
-      offer(get, { ...reads, run, signature: { ...reads.signature, outputSchema, value: undefined }, told: async (job, result) => jobs.told(job, result) });
+    const jobsOf = (get: Run): Jobs => {
+      const reads = declared.get(get)!;
+      const [id] = Object.keys(reads.signature.inputSchema!.properties!) as [string];
+      const jobs = new Jobs(get, id);
+      const { signature: { outputSchema: { $defs, properties } = {}, value } } = reads;
+      const found = value && { value: false, outputSchema: { type: "object", $defs, anyOf: (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) } satisfies JsonSchemaType };
+      offer(get, { ...reads, run: async input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: async (job, result) => jobs.told(job, result) });
       return jobs;
     };
 
     const declareTask = (start: Run, { get }: { get: Run }) => {
-      const starts = declared.get(start);
-      if (!starts) throw new TypeError("app.task takes an app.fn(...) of this app");
-      const { name, effect, signature } = starts;
-      const jobs = kinds.get(get) ?? jobsOf(get, signature.outputSchema);
+      const starts = declared.get(start)!;
+      const { name, effect } = starts;
+      const jobs = kinds.get(get) ?? jobsOf(get);
       kinds.set(get, jobs);
-      tasks = true;
+      tasked = true;
       offer(start, {
         ...starts,
         jobs,
-        told: async (job, result, raw) => {
-          if (!declaresTasksExtension(raw)) return jobs.told(job, result);
+        told: async (job, result) => {
+          const { mcp } = context();
+          if (!declaresTasksExtension(mcp)) return jobs.told(job, result);
           const id = String(job[jobs.id]);
-          await jobs.find(id).catch((cause: unknown) => { throw new Error(`${jobs.get} does not find the job that ${name} returned`, { cause }); });
-          return created(name, id);
+          await jobs.find(id).catch((cause: unknown) => { throw new Error(`${jobs.get.name} does not find the job that ${name} returned`, { cause }); });
+          return tasks.create(mcp, { ttlMs: null, context: { taskId: `${name}:${id}` } });
         },
       });
-      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find((input as Record<string, string>)[jobs.id]!);
+      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
       const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (job: Job) => Promise<unknown>) => {
         if (jobs[part]) throw new TypeError(`the task has a ${part}, ${jobs[part].name}`);
         const { direct, offered } = declare(effect, run, {}, () => ({ run: async (input, job) => call(await find(input, job)) }));
@@ -962,11 +942,16 @@ export class App implements McpHttpHandler {
       return Object.assign(start, {
         update: (run: Run) => {
           const { name, direct, offered } = declare(effect, run, {}, name => ({
-            asked: async input => jobs.asked(name, input, await find(input)),
+            answering: async (input, raw) => {
+              const job = await find(input), state = jobs.asked(name, job), key = questionKey(state);
+              const said = inputResponse(raw.mcpReq.inputResponses, key);
+              if (said.kind !== "elicit") return requireInput({ inputRequests: { [key]: jobs.asks(state) } });
+              return await jobs.answer(job, state, said) ?? failure("Nobody answered, so it still waits.");
+            },
             run: async (input, given) => {
               const { [jobs.id]: _, question_id, question, ...answer } = input as Asked & Record<string, unknown>;
               const job = await find(input, given);
-              jobs.asked(name, { question_id, question }, job);
+              jobs.asked(name, job, { question_id, question });
               await run(job, answer);
               return jobs.taken;
             },

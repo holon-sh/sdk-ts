@@ -127,7 +127,7 @@ export interface Offered {
   /** What its callers get for what the function returned. */
   render(returned: unknown): Promise<CallToolResult>;
   /** Calls it as a client does, with a job that is already found, but throws what stops it. */
-  call(input: unknown, raw: ServerContext, job: Job): Promise<CallToolResult>;
+  call(input: unknown, job: Job): Promise<CallToolResult>;
   register(server: McpServer): void;
 }
 
@@ -144,17 +144,18 @@ export class Jobs {
   cancel?: Offered;
   result?: Offered;
 
-  readonly get: string;
+  readonly get: (input: Record<string, string>) => unknown;
   readonly id: string;
-  readonly #read: (input: Record<string, string>) => Promise<Job>;
 
-  constructor(get: string, id: string, read: (input: Record<string, string>) => Promise<Job>) {
-    [this.get, this.id, this.#read] = [get, id, read];
+  constructor(get: Jobs["get"], id: string) {
+    [this.get, this.id] = [get, id];
   }
 
   async find(id: string): Promise<Job> {
     checkTaskId(id);
-    return this.checked(await this.#read({ [this.id]: id }));
+    const job = await finding.run(this.get.name, async () => this.get({ [this.id]: id }));
+    if (job == null) throw new NoJob(`You have no such ${this.id}.`);
+    return this.checked(job as Job);
   }
 
   checked(job: Job): Job {
@@ -163,9 +164,17 @@ export class Jobs {
     return job;
   }
 
-  asked(update: string, { question_id, question }: Asked, { state }: Job): void {
+  asked(update: string, { state }: Job, given?: Asked): Waits {
     if (state.status !== "input_required" || state.url !== undefined) throw new ToolError("It waits for no answer.");
-    if (this.updateFor(state).name !== update || state.id !== question_id || state.question !== question) throw new ToolError(`It asks another question now. Look at it with ${this.get}.`);
+    if (this.updateFor(state).name !== update || (given && (state.id !== given.question_id || state.question !== given.question))) throw new ToolError(`It asks another question now. Look at it with ${this.get.name}.`);
+    return state;
+  }
+
+  /** Saves what a person said to the question that a job asks, unless they dismissed it. */
+  async answer(job: Job, state: Waits, said: Extract<InputResponseView, { kind: "elicit" }>): Promise<CallToolResult | undefined> {
+    const update = this.updateFor(state);
+    const given = answered(update.signature.answer!, said);
+    return given && update.call({ [this.id]: job[this.id], question_id: state.id, question: state.question, ...given }, job);
   }
 
   updateFor({ question, update }: Waits): Offered {
@@ -192,12 +201,12 @@ export class Jobs {
   }
 
   get taken(): string {
-    return `Taken. Look at how it goes on with ${this.get}.`;
+    return `Taken. Look at how it goes on with ${this.get.name}.`;
   }
 }
 
 /** The argument that a person's answer to a form makes, or nothing if they dismissed it. */
-export function answered({ name, form, whole }: NonNullable<Signature["answer"]>, { action, content = {} }: Extract<InputResponseView, { kind: "elicit" }>): Record<string, unknown> | undefined {
+function answered({ name, form, whole }: NonNullable<Signature["answer"]>, { action, content = {} }: Extract<InputResponseView, { kind: "elicit" }>): Record<string, unknown> | undefined {
   if (action === "cancel") return undefined;
   if (!Object.keys(form.properties).length) return { [name]: action === "accept" };
   if (action === "decline") return { [name]: null };
@@ -206,8 +215,8 @@ export function answered({ name, form, whole }: NonNullable<Signature["answer"]>
 }
 
 /** Whether a client can show its person a form, or open a url for them. */
-export function shows(mode: "form" | "url", { mcpReq }: ServerContext, { server }: McpServer): boolean {
+export function shows(mode: "form" | "url", { mcpReq }: ServerContext, { server }: Partial<McpServer> = {}): boolean {
   const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined = mcpReq.envelope;
-  const { elicitation } = ((server.getNegotiatedProtocolVersion() ?? "") < "2026-07-28" ? server.getClientCapabilities() : envelope?.[CLIENT_CAPABILITIES_META_KEY]) ?? {};
+  const { elicitation } = (server && (server.getNegotiatedProtocolVersion() ?? "") < "2026-07-28" ? server.getClientCapabilities() : envelope?.[CLIENT_CAPABILITIES_META_KEY]) ?? {};
   return Boolean(elicitation && (mode === "url" ? elicitation.url : elicitation.form || !elicitation.url));
 }
