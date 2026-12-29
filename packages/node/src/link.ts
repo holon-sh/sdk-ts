@@ -94,7 +94,7 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
   };
   const connected: EndpointLink["connected"] = async (given, run, extension) => {
     given?.signal?.throwIfAborted();
-    const resolved = endpoint(extension?.id === EVENTS_EXTENSION_ID);
+    const resolved = endpoint();
     throwIfScopeEnded(resolved.scopeSignal);
     const options = resolved.callSignal ? { ...given, signal: scopedSignal(given?.signal, resolved.callSignal) } : given ?? {};
     options.signal?.throwIfAborted();
