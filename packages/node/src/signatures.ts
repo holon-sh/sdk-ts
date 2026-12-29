@@ -522,10 +522,8 @@ const readDisk = (path: string, fallback: string | undefined): [text: string, ma
     return [fallback ?? "", false];
   }
 };
-const rootOf = (baseDir: string, spec: string) => {
-  const base = resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
-  return /[*?]|\.[cm]?[jt]sx?$/i.test(spec) ? base : resolve(baseDir, spec || ".");
-};
+const baseOf = (baseDir: string, spec: string) => resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, "") || ".");
+const rootOf = (baseDir: string, spec: string) => (/[*?]|\.[cm]?[jt]sx?$/i.test(spec) ? baseOf(baseDir, spec) : resolve(baseDir, spec || "."));
 const topRoots = (dirs: Iterable<string>) => {
   const kept: string[] = [];
   for (const dir of [...new Set(dirs)].sort((a, b) => a.length - b.length)) {
@@ -535,7 +533,11 @@ const topRoots = (dirs: Iterable<string>) => {
 };
 const configRoots = (cfg: string, parsed: Api.ParsedCommandLine, inNodeModules: (path: string) => boolean) => {
   const dir = dirname(cfg), raw = isRecord(parsed.raw) ? parsed.raw : undefined;
-  const dirs = [...parsed.options.rootDirs ?? [], ...parsed.options.typeRoots ?? []].map(each => resolve(dir, each)).filter(each => !inNodeModules(each));
+  const pathsBase = resolve(dir, ["baseUrl", "pathsBasePath"].map(key => Reflect.get(parsed.options, key)).find((value): value is string => typeof value === "string") ?? dir);
+  const dirs = [
+    ...[...parsed.options.rootDirs ?? [], ...parsed.options.typeRoots ?? []].map(each => resolve(dir, each)),
+    ...Object.values(parsed.options.paths ?? {}).flat().map(spec => baseOf(pathsBase, spec)),
+  ].filter(each => !inNodeModules(each));
   const includes = Array.isArray(raw?.include) ? raw.include.filter((spec): spec is string => typeof spec === "string").map(spec => rootOf(dir, spec)) : [];
   return [dir, ...dirs, ...includes];
 };
@@ -640,15 +642,18 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const inputs: Record<string, string> = {};
   const roots = new Set<string>(), depDirs = new Set<string>(), nmDirs = new Set<string>(), seenPkg = new Set<string>();
   const preTrees = new Map<string, string>();
-  let cacheable = true, visited = 0, allowJs = false, skipped = false;
+  let cacheable = true, recentPkg = false, visited = 0, allowJs = false, skipped = false;
   const record = (fn: () => void) => { if (!cacheable) return; try { fn(); } catch { cacheable = false; } };
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
-  const hashPkgs = (from: string) => {
+  const hashPkgs = (from: string, since?: number) => {
     for (let dir = from; !seenPkg.has(dir); dir = dirname(dir)) {
       seenPkg.add(dir);
       const nm = join(dir, "node_modules"), pkg = join(dir, "package.json");
       if (basename(dir) !== "node_modules" && (!inNodeModules(dir) || existsSync(nm))) nmDirs.add(nm);
-      if (existsSync(pkg)) record(() => { inputs[pkg] ??= DIGESTS.h(pkg)[0]; });
+      if (existsSync(pkg)) record(() => {
+        if (since !== undefined) { const info = statSync(pkg); if (Math.max(info.mtimeMs, info.ctimeMs) >= since) recentPkg = true; }
+        inputs[pkg] ??= DIGESTS.h(pkg)[0];
+      });
       if (dirname(dir) === dir) break;
     }
   };
@@ -665,6 +670,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     const configs = new Set([config]);
     for (const each of configs) {
       visited++;
+      recentPkg = false;
       const configDir = dirname(each);
       hashPkgs(configDir);
       let parsedBefore: Api.ParsedCommandLine | undefined;
@@ -689,10 +695,11 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         if (!sameConfig(parsedBefore, project.parsedCommandLine) || !sameConfig(client.parseConfigFile(each), project.parsedCommandLine)) cacheable = false;
       });
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
-      const sources = program.getSourceFileNames().flatMap(name => {
+      const fileNames = program.getSourceFileNames();
+      const sources = fileNames.flatMap(name => {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
-        hashPkgs(dirname(path));
+        hashPkgs(dirname(path), started);
         record(() => {
           const info = statSync(path), cur = inputs[path], stat = `s:${statOf(info)}`, entry = cur?.startsWith("h:") ? DIGESTS.h(path)[0] : stat;
           const stale = Math.max(info.mtimeMs, info.ctimeMs) >= started && (!readDisk(path, program.getSourceFile(name)?.text)[1] || DIGESTS.s(path)[0] !== stat);
@@ -714,7 +721,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         const dir = dirname(path);
         roots.add(dir);
         if (/^\.\.[/\\]/.test(relative(configDir, path))) trackDepDirs(dir, false);
-        hashPkgs(dir);
+        hashPkgs(dir, started);
         inputs[path] ??= `h:${hashOf(text)}`;
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));
@@ -724,6 +731,9 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
           skipped = true;
         }
       }
+      if (recentPkg) record(() => {
+        if (!isDeepStrictEqual(client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each)?.program.getSourceFileNames(), fileNames)) cacheable = false;
+      });
       if (wanted && files.has(wanted)) break;
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
