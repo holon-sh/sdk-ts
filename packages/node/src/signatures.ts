@@ -99,7 +99,7 @@ function isTextOrNumber(schema: JsonSchemaType | boolean | undefined): boolean {
   if (typeof schema !== "object") return false;
   if (schema.anyOf) return schema.anyOf.every(isTextOrNumber);
   if (schema.type) return ["string", "number", "integer"].includes(String(schema.type));
-  return (schema.enum ?? [schema.const]).every(value => typeof value === "string" || typeof value === "number");
+  return (schema.enum ?? [schema.const]).every(value => ["string", "number"].includes(typeof value));
 }
 
 function hasRowId(schema: JsonSchemaType | boolean | undefined, defs: JsonSchemaType["$defs"], seen = new Set<JsonSchemaType>()): boolean {
@@ -156,7 +156,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   const app = exported("App");
   const [fn, task, eventFn] = ["fn", "task", "event"].map(name => app && checker.getTypeOfPropertyOfType(app, name));
   if (!fn || !task || !eventFn) return {};
-  const taskFn = exported("TaskFn")!.getSymbol();
+  const taskFn = exported("TaskFn")!.getSymbol()!;
 
   const refused = new Set<string>();
   const lineOf = (node: Ast.Node) => `${node.getSourceFile().fileName}:${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
@@ -240,8 +240,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
       if (isIn(type, isPlatformFile)) {
         if (sending) return refuse(where, "a function that returns a file returns exactly a File");
-        const others = type.isIntersectionType() ? type.getTypes().filter(part => !isPlatformFile(part)) : [];
-        if (others.flatMap(part => checker.getPropertiesOfType(part)).some(({ name }) => name !== "~holon.constraints")) return refuse(where, "only Accept and MaxSize narrow a File; check the rest in the function");
+        if (type.isIntersectionType() && type.getTypes().filter(part => !isPlatformFile(part)).flatMap(part => checker.getPropertiesOfType(part)).some(({ name }) => name !== "~holon.constraints"))
+          return refuse(where, "only Accept and MaxSize narrow a File; check the rest in the function");
         return { type: "object", ...{ "x-mcp-file": constrained({}, type, where, "file") }, ...FILE_INPUT };
       }
 
@@ -270,12 +270,14 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const known = defs.get(type);
       if (known) return { $ref: `#/$defs/${(known.name ??= claim(type, true)!)}` };
       const properties = checker.getPropertiesOfType(type);
-      if (!sending && identityFile && properties.some(({ declarations: [declaration] }) => declaration?.path === identityFile))
-        return refuse(where, "a caller cannot say who it is in an argument; call context() inside the function");
-      if (!sending && properties.some(property => {
-        const node = declarationOf(property);
-        return Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
-      })) return refuse(where, "comes from a schema, whose rules its type does not carry; write the type out, with constraints such as Minimum<1>, and check the rest in the function");
+      if (!sending) {
+        if (identityFile && properties.some(({ declarations: [declaration] }) => declaration?.path === identityFile))
+          return refuse(where, "a caller cannot say who it is in an argument; call context() inside the function");
+        if (properties.some(property => {
+          const node = declarationOf(property);
+          return Boolean(node && ast.isPropertyAssignment(node) && checker.getPropertyOfType(checker.getTypeAtLocation(node.initializer), "~standard"));
+        })) return refuse(where, "comes from a schema, whose rules its type does not carry; write the type out, with constraints such as Minimum<1>, and check the rest in the function");
+      }
       if (properties.some(property => property.flags & SymbolFlags.Method)) {
         if (sending && type.getSymbol()?.name === "Date") return { type: "string", format: "date-time" };
         return refuse(where, `${checker.typeToString(type)} has methods, so it is not JSON`);
@@ -393,8 +395,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     if (!given || others.length) return void refuse(`${name} input.${answer}`, "an answer is a boolean, or a type or null, which it is when the person declines");
     const held = given.$ref ? $defs[refName(given.$ref)] as JsonSchemaType : given;
     const whole = held.type === "object";
-    const fields = whole ? held.properties ?? {} : { [answer]: { ...(description && { description }), ...held } };
-    const keys = Object.keys(fields), req = whole ? held.required ?? [] : [answer];
+    const [fields, req] = whole ? [held.properties ?? {}, held.required ?? []] : [{ [answer]: { ...(description && { description }), ...held } }, [answer]];
+    const keys = Object.keys(fields);
     for (const at of keys.length ? keys.filter(field => !fitsForm(fields[field]!)).map(field => (whole ? `${answer}.${field}` : answer)) : [answer])
       refuse(`${name} input.${at}`, "a form can't ask for it: MCP's forms hold text, numbers, and yes or no");
     return { name: answer, whole, form: { type: "object", properties: fields, ...(req.length && { required: req }) } as NonNullable<Signature["answer"]>["form"] };
@@ -423,7 +425,8 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const declaredInput = brandOf(checker.getTypeAtLocation(call), "input", "~holon.event");
       readInput(signature, name, declaredInput && present(declaredInput).length ? declaredInput : nowParams[0] ?? (pollParams.length === 2 ? pollParams[0] : undefined));
       if (!ast.isFunctionLike(poll.body) || !poll.body.type) return refuse(`${name} event`, "write an explicit return type on poll so undeclared fields are never exposed"), signature;
-      const pollRet = unwrap(checker.getAwaitedType(poll.sig.getReturnType()) ?? poll.sig.getReturnType());
+      const ret = poll.sig.getReturnType();
+      const pollRet = unwrap(checker.getAwaitedType(ret) ?? ret);
       if (!pollRet.isTypeReference() || !checker.isArrayType(pollRet)) return refuse(`${name} event`, "poll must return a list of row objects, each with an id"), signature;
       const before = refused.size;
       const [rowSchema, , isValue] = objectOf(checker.getTypeArguments(pollRet)[0]!, `${name} event`, true);
@@ -471,7 +474,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
   ]);
   const follower = (callee: Api.Type): [Kind, boolean] | undefined => {
     const symbol = callee.getSymbol();
-    return symbol && symbol.getParent() === taskFn ? [symbol.name as Kind, symbol.name === "result"] : undefined;
+    return symbol?.getParent() === taskFn ? [symbol.name as Kind, symbol.name === "result"] : undefined;
   };
   const found: Record<string, Signature> = {};
   for (const [call, callee] of callsIn(source)) {
@@ -505,27 +508,26 @@ interface CachedProjects extends Pick<DerivedBundle, "files"> {
   digest: string;
 }
 
-type FileCheck = string | Buffer | (() => string | undefined);
-
 const SKIP_DIRS = new Set(["node_modules", ".git", ".holon"]);
 const PKG_ROOT = /^(.*[/\\]node_modules[/\\](?:@[^/\\]+[/\\][^/\\]+|[^@/\\][^/\\]*))(?:[/\\]|$)/;
+const uid = process.getuid?.();
 let selfStamp: string | undefined;
 const cachePath = (config: string, tsSync: string) =>
-  join(tmpdir(), `holon-signatures-${process.getuid?.() ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
+  join(tmpdir(), `holon-signatures-${uid ?? 0}`, `${hashOf(`${selfStamp ??= hashOf(readFileSync(fileURLToPath(import.meta.url), "utf8"))}\0${tsSync}\0${config}`)}.json`);
 const owned = (dir: string) => {
   const info = lstatSync(dir);
-  return info.isDirectory() && (!process.getuid || info.uid === process.getuid());
+  return info.isDirectory() && (uid === undefined || info.uid === uid);
 };
 const linkOf = (path: string) => {
   try { return realpathSync(path); }
   catch { return readlinkSync(path); }
 };
 const stripBom = (text: string) => text.replace(/^\uFEFF/, "");
-const pkgRootOf = (path: string) => dirname(path).match(PKG_ROOT)?.[1];
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every(each => typeof each === "string");
 const isCache = (value: unknown): value is CachedProjects =>
   isRecord(value) && typeof value.complete === "boolean" && typeof value.flags === "number" && typeof value.digest === "string"
-  && isRecord(value.files) && [value.hashes, value.dirs, value.trees].every(isStrings);
+  && [value.hashes, value.dirs, value.trees].every(isStrings)
+  && isRecord(value.files) && Object.values(value.files).every(sigs => isRecord(sigs) && Object.values(sigs).every(isRecord));
 const dirOf = (baseDir: string, spec: string) => resolve(baseDir, spec.replace(/[*?][\s\S]*$/, "").replace(/[^/\\]*$/, ""));
 const configRoots = (configDir: string, dir: string, raw: unknown): string[] => {
   if (!isRecord(raw)) return [];
@@ -544,33 +546,32 @@ const configRoots = (configDir: string, dir: string, raw: unknown): string[] => 
 function fingerprint(
   { hashes, dirs, trees, flags }: Pick<CachedProjects, "hashes" | "dirs" | "trees" | "flags">,
   texts?: Map<string, string | undefined>,
-  verify?: { started: number; files: Map<string, FileCheck>; mode: number },
+  verify?: { started: number; files: Map<string, string>; recheck: boolean },
 ): string | undefined {
   const hash = createHash("sha256").update(`${flags}`);
   const match = new RegExp(`\\.[cm]?${flags & 1 ? "[jt]" : "t"}sx?$|${flags & 2 ? "\\.json$" : "^package\\.json$"}`);
-  const recentDirs = new Set<string>();
   const scan = (roots: string[], recursive: boolean) => {
     const seen = new Set<string>(), found: string[] = [];
     const enter = (dir: string, scoped: boolean) => {
       if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) walk(dir, realpathSync(dir), scoped);
     };
     const walk = (dir: string, real: string, scoped: boolean) => {
-      if (verify && statSync(dir).ctimeMs >= verify.started) { verify.mode = 1; recentDirs.add(dir).add(real); }
+      if (verify && statSync(dir).ctimeMs >= verify.started) verify.recheck = true;
       if (!recursive || real !== dir) found.push(`${dir}\t${real}`);
       if (seen.has(real)) return;
       seen.add(real);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const { name } = entry;
         if (recursive ? SKIP_DIRS.has(name) : scoped && name.startsWith(".")) continue;
-        const path = join(dir, name);
-        const item = entry.isSymbolicLink() ? `${path}\t${linkOf(path)}` : path;
+        const path = join(dir, name), link = entry.isSymbolicLink();
+        const item = link ? `${path}\t${linkOf(path)}` : path;
         if (!recursive) {
           found.push(item);
           if (scoped && name.startsWith("@")) enter(path, false);
         } else if (entry.isDirectory()) {
           walk(path, join(real, name), false);
         } else {
-          if (entry.isSymbolicLink()) enter(path, false);
+          if (link) enter(path, false);
           if (match.test(name)) found.push(item);
         }
       }
@@ -580,26 +581,14 @@ function fingerprint(
   };
   scan(dirs, false);
   scan(trees, true);
-  const hasRecentAncestor = (path: string) => {
-    for (let dir = dirname(path); recentDirs.size; dir = dirname(dir)) {
-      if (recentDirs.has(dir)) return true;
-      if (basename(dir) === "node_modules" || dirname(dir) === dir) return recentDirs.has(dirname(dir));
-    }
-    return false;
-  };
-  const matches = (path: string, buf: Buffer): boolean => {
-    if (!verify) return true;
-    const check = verify.files.get(path);
-    if (typeof check === "string") return stripBom(buf.toString("utf8")) === check;
-    if (Buffer.isBuffer(check)) return buf.equals(check);
-    if (statSync(path).ctimeMs < verify.started && !hasRecentAncestor(path)) return true;
-    return check ? stripBom(buf.toString("utf8")) === check() : Boolean(verify.mode = 2);
-  };
   for (const path of hashes) {
     const buf = readFileSync(path);
     hash.update(`\0${path}\0${buf.length}\0`).update(buf);
     if (texts?.has(path)) texts.set(path, buf.toString("utf8"));
-    if (!matches(path, buf)) return undefined;
+    if (!verify) continue;
+    const check = verify.files.get(path);
+    if (check !== undefined) { if (stripBom(buf.toString("utf8")) !== check) return undefined; }
+    else if (statSync(path).ctimeMs >= verify.started) verify.recheck = true;
   }
   return hash.digest("hex");
 }
@@ -610,14 +599,8 @@ function readCache(target: string, wanted?: string): ProjectFiles | undefined {
     const cached: unknown = JSON.parse(readFileSync(target, "utf8"));
     if (!isCache(cached) || (wanted ? !Object.hasOwn(cached.files, wanted) : !cached.complete)) return undefined;
     const texts = new Map<string, string | undefined>(Object.keys(cached.files).map(path => [path, undefined]));
-    if (fingerprint(cached, texts) !== cached.digest) return undefined;
-    const files: ProjectFiles = new Map();
-    for (const [path, signatures] of Object.entries(cached.files)) {
-      const text = texts.get(path);
-      if (text === undefined || !isRecord(signatures) || !Object.values(signatures).every(isRecord)) return undefined;
-      files.set(path, { text, signatures: signatures as Signatures });
-    }
-    return files;
+    if (fingerprint(cached, texts) !== cached.digest || [...texts.values()].includes(undefined)) return undefined;
+    return new Map(Object.entries(cached.files).map(([path, signatures]) => [path, { text: texts.get(path)!, signatures }]));
   } catch {
     return undefined;
   }
@@ -650,26 +633,29 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const target = cachePath(config, tsSync);
   const cached = readCache(target, wanted);
   if (cached) return cached;
+  const started = Date.now() - 2000;
+  const verifiers = new Map<string, string>([[tsSync, stripBom(readFileSync(tsSync, "utf8"))]]);
   const typescript: TypeScript = { api: require(tsSync), ast: require(tsAst) };
   const failing = (path: string) => (wanted ? path === wanted : !/^\.\.[/\\]/.test(relative(root, path)));
   const { ast } = typescript;
   const files: ProjectFiles = new Map();
-  const hashPaths = new Set([tsSync]), verifiers = new Map<string, FileCheck>();
+  const hashPaths = new Set([tsSync]);
   const roots = new Set<string>(), watchedDirs = new Set<string>(), seen = new Set<string>();
-  const visited: [string, Api.Program, Set<string>][] = [];
+  const visited: [string, string[], string[], Set<string>][] = [];
   let flags = 0, skipped = false, stale = false;
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
   const addRoot = (dir: string) => (basename(dir) === "node_modules" ? watchedDirs : roots).add(dir);
-  const readSources = (project: Api.Project, sources: readonly Ast.SourceFile[]) => {
+  const readProject = (project: Api.Project, names = project.program.getSourceFileNames()) => {
+    const sources = names.filter(name => !inNodeModules(resolve(name))).map(name => project.program.getSourceFile(name)!);
     const homes = new Set(sources.flatMap(file => file.statements)
       .filter((stmt): stmt is Ast.ImportDeclaration => ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === HOME)
       .map(stmt => project.checker.getSymbolAtLocation(stmt.moduleSpecifier)!)
       .filter(Boolean));
-    return (source: Ast.SourceFile): Signatures => Object.assign({}, ...[...homes].map(home => read(typescript, project, home, source)));
+    return [sources, (source: Ast.SourceFile): Signatures => Object.assign({}, ...[...homes].map(home => read(typescript, project, home, source)))] as const;
   };
   const expectText = (path: string, text: string | undefined) => {
     const prev = verifiers.get(path);
-    if (text === undefined || (typeof prev === "string" && prev !== text)) stale = true;
+    if (text === undefined || (prev !== undefined && prev !== text)) stale = true;
     else verifiers.set(path, text);
   };
   const trackAncestors = (from: string, watch = false) => {
@@ -691,14 +677,11 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   };
   const trackFile = (path: string, watch = false) => {
     hashPaths.add(path);
-    const inNm = inNodeModules(path), pkgRoot = inNm ? pkgRootOf(path) : undefined;
+    const inNm = inNodeModules(path), pkgRoot = inNm ? dirname(path).match(PKG_ROOT)?.[1] : undefined;
     if (pkgRoot) roots.add(pkgRoot);
     trackAncestors(dirname(path), inNm ? !pkgRoot : watch);
   };
-  const started = Date.now() - 2000;
   trackAncestors(dirname(tsSync));
-  trackAncestors(directory);
-  for (const path of hashPaths) try { verifiers.set(path, readFileSync(path)); } catch { stale = true; }
   const client = new typescript.api.API({ cwd: directory });
   try {
     const configs = new Set([config]);
@@ -708,15 +691,16 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
       const project = client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each);
       if (!project) throw new Error(`${each} is not a TypeScript project`);
       const { program } = project;
+      const names = program.getSourceFileNames(), configFiles = program.getConfigFileNames();
       const ownedFiles = new Set<string>();
-      visited.push([each, program, ownedFiles]);
+      visited.push([each, names.toSorted(), configFiles.toSorted(), ownedFiles]);
       const options = program.getCompilerOptions();
       if (options.allowJs || options.checkJs) flags |= 1;
       if (options.resolveJsonModule) flags |= 2;
       addRoot(configDir);
       for (const [dir, raw] of [
         [configDir, { compilerOptions: project.parsedCommandLine.options }],
-        ...program.getConfigFileNames().map(file => {
+        ...configFiles.map(file => {
           const cfg = resolve(configDir, file);
           expectText(cfg, program.getConfigSourceFile(file)?.text);
           trackFile(cfg);
@@ -724,14 +708,8 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         }),
       ] as const) for (const rootDir of configRoots(configDir, dir, raw)) addRoot(rootDir);
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
-      const sources = program.getSourceFileNames().flatMap(name => {
-        const path = resolve(name);
-        if (!inNodeModules(path)) return [program.getSourceFile(name)!];
-        trackFile(path);
-        if (!verifiers.has(path)) verifiers.set(path, () => program.getSourceFile(name)?.text);
-        return [];
-      });
-      const deriveSource = readSources(project, sources);
+      names.map(name => resolve(name)).filter(inNodeModules).forEach(path => trackFile(path));
+      const [sources, deriveSource] = readProject(project, names);
       for (const source of sources) {
         const path = resolve(source.fileName);
         expectText(path, source.text);
@@ -760,17 +738,17 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         trees: [...roots].sort((a, b) => a.length - b.length),
         files: Object.fromEntries([...files].map(([path, { signatures }]) => [path, signatures])),
       };
-      const verify = { started, files: verifiers, mode: 0 };
+      const verify = { started, files: verifiers, recheck: false };
       const digest = fingerprint(entry, undefined, verify);
-      const unchanged = (cfg: string, prev: Api.Program, ownedFiles: Set<string>) => {
+      const unchanged = (cfg: string, prevNames: string[], prevConfigs: string[], ownedFiles: Set<string>) => {
         const nextProject = client.createSnapshot({ openProjects: [cfg] }).getConfiguredProject(cfg);
-        if (!nextProject || !isDeepStrictEqual([nextProject.program.getSourceFileNames().toSorted(), nextProject.program.getConfigFileNames().toSorted()], [prev.getSourceFileNames().toSorted(), prev.getConfigFileNames().toSorted()])) return false;
-        if (verify.mode < 2) return true;
-        const nextSources = nextProject.program.getSourceFileNames().filter(name => !inNodeModules(resolve(name))).map(name => nextProject.program.getSourceFile(name)!);
-        const deriveNext = readSources(nextProject, nextSources);
+        if (!nextProject) return false;
+        const nextNames = nextProject.program.getSourceFileNames();
+        if (!isDeepStrictEqual([nextNames.toSorted(), nextProject.program.getConfigFileNames().toSorted()], [prevNames, prevConfigs])) return false;
+        const [nextSources, deriveNext] = readProject(nextProject, nextNames);
         return nextSources.filter(source => ownedFiles.has(resolve(source.fileName))).every(source => isDeepStrictEqual(deriveNext(source), files.get(resolve(source.fileName))!.signatures));
       };
-      if (digest && (!verify.mode || (visited.every(([cfg, prev, ownedFiles]) => unchanged(cfg, prev, ownedFiles)) && fingerprint(entry) === digest)))
+      if (digest && (!verify.recheck || (visited.every(([cfg, prevNames, prevConfigs, ownedFiles]) => unchanged(cfg, prevNames, prevConfigs, ownedFiles)) && fingerprint(entry) === digest)))
         writeCache(target, { ...entry, digest });
     } catch {}
     return files;
