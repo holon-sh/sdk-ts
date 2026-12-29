@@ -631,10 +631,10 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
   const statEntries = new Map<string, string>();
   const roots = new Set<string>(), watchedDirs = new Set<string>(), seen = new Set<string>();
   const preChecks: [string[], RegExp, string][] = [];
-  let cacheable = true, visited = 0, flags = 0, skipped = false;
+  let cacheable = true, recentPkg = false, visited = 0, flags = 0, skipped = false;
   const record = (fn: () => void) => { if (!cacheable) return; try { fn(); } catch { cacheable = false; } };
   const inNodeModules = (path: string) => /(?:^|[/\\])node_modules[/\\]/.test(relative(directory, path));
-  const trackAncestors = (from: string, watch = false) => {
+  const trackAncestors = (from: string, watch = false, since?: number) => {
     for (let dir = from; ; dir = dirname(dir)) {
       const pkg = join(dir, "package.json"), hasPkg = existsSync(pkg), isNm = basename(dir) === "node_modules";
       if (isNm) watch = false;
@@ -643,7 +643,10 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         seen.add(dir);
         const nm = join(dir, "node_modules");
         if (!isNm && (!inNodeModules(dir) || existsSync(nm))) watchedDirs.add(nm);
-        if (hasPkg) record(() => { hashes[pkg] ??= hashOf(readFileSync(pkg, "utf8")); });
+        if (hasPkg) record(() => {
+          if (since !== undefined) { const info = statSync(pkg); if (Math.max(info.mtimeMs, info.ctimeMs) >= since) recentPkg = true; }
+          hashes[pkg] ??= hashOf(readFileSync(pkg, "utf8"));
+        });
       } else if (!watch) break;
       if (dirname(dir) === dir) break;
     }
@@ -655,6 +658,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
     const configs = new Set([config]);
     for (const each of configs) {
       visited++;
+      recentPkg = false;
       const configDir = dirname(each);
       trackAncestors(configDir);
       const started = Date.now() - 2000;
@@ -674,16 +678,18 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         if (!isDeepStrictEqual([parsedBefore?.options, parsedBefore?.raw], [project.parsedCommandLine.options, project.parsedCommandLine.raw])) cacheable = false;
         for (const file of program.getConfigFileNames()) {
           const cfg = resolve(configDir, file);
+          trackAncestors(dirname(cfg), inNodeModules(cfg), started);
           const [text, matched] = matchDisk(cfg, program.getConfigSourceFile(file)?.text);
           if (!matched) cacheable = false;
           hashes[cfg] ??= hashOf(text);
         }
       });
       for (const { path } of program.getProjectReferences() ?? []) configs.add(path.endsWith(".json") ? path : join(path, "tsconfig.json"));
-      const sources = program.getSourceFileNames().flatMap(name => {
+      const fileNames = program.getSourceFileNames();
+      const sources = fileNames.flatMap(name => {
         const path = resolve(name);
         if (!inNodeModules(path)) return [program.getSourceFile(name)!];
-        trackAncestors(dirname(path), true);
+        trackAncestors(dirname(path), true, started);
         if (!Object.hasOwn(hashes, path)) record(() => {
           const info = statSync(path), stat = statOf(info);
           if (Math.max(info.mtimeMs, info.ctimeMs) >= started && (!matchDisk(path, program.getSourceFile(name)?.text)[1] || statOf(statSync(path)) !== stat)) cacheable = false;
@@ -703,7 +709,7 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
         if (!matched) cacheable = false;
         const dir = dirname(path);
         roots.add(dir);
-        trackAncestors(dir, /^\.\.[/\\]/.test(relative(configDir, path)));
+        trackAncestors(dir, /^\.\.[/\\]/.test(relative(configDir, path)), started);
         hashes[path] ??= hashOf(text);
         try {
           const found = [...homes].map(home => read(typescript, project, home, source));
@@ -713,6 +719,9 @@ function readProjects(root: string, wanted?: string): ProjectFiles {
           skipped = true;
         }
       }
+      if (recentPkg) record(() => {
+        if (!isDeepStrictEqual(client.createSnapshot({ openProjects: [each] }).getConfiguredProject(each)?.program.getSourceFileNames(), fileNames)) cacheable = false;
+      });
       if (wanted && files.has(wanted)) break;
     }
     if (wanted && !files.has(wanted)) throw new Error(`${wanted} is not among the TypeScript files of ${config}, and functions are read from the types of a .ts file`);
