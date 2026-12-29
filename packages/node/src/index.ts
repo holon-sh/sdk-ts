@@ -663,7 +663,7 @@ interface Made {
   readonly signature: Signature;
   readonly jobs?: Jobs;
   /** Turns the result of a function that returns a job into what its caller gets. */
-  readonly told?: (job: Job, result: CallToolResult) => Promise<CallToolResult>;
+  readonly told?: (job: Job, result: CallToolResult) => Awaitable<CallToolResult>;
   /** Puts the question that the job asks to the person, where the client can show a form. The agent can't answer it then. */
   readonly answering?: (input: unknown, raw: ServerContext) => Promise<CallToolResult | InputRequiredResult>;
 }
@@ -912,7 +912,7 @@ export class App implements McpHttpHandler {
       const held = value ? (properties!.result as JsonSchemaType).anyOf!.filter(part => !isDeepStrictEqual(part, { type: "null" })) as JsonSchemaType[] : [];
       const [only = {}, ...others] = held;
       const found = value && { value: false, outputSchema: { $defs, ...(others.length ? { type: "object", anyOf: held } : only.$ref ? deref(only, $defs) as JsonSchemaType : only) } };
-      offer(get, { ...reads, run: async input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: async (job, result) => jobs.told(job, result) });
+      offer(get, { ...reads, run: input => jobs.find((input as Record<string, string>)[id]!), signature: { ...reads.signature, ...found }, told: (job, result) => jobs.told(job, result) });
       return jobs;
     };
 
@@ -933,7 +933,7 @@ export class App implements McpHttpHandler {
           return tasks.create(mcp, { ttlMs: null, context: { taskId: `${name}:${id}` } });
         },
       });
-      const find = async (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
+      const find = (input: unknown, job?: unknown) => job as Job | undefined ?? jobs.find(String((input as Record<string, unknown>)[jobs.id]));
       const only = (part: "cancel" | "result", effect: Effect, run: Run, call: (job: Job) => Promise<unknown>) => {
         if (jobs[part]) throw new TypeError(`the task has a ${part}, ${jobs[part].name}`);
         const { direct, offered } = declare(effect, run, {}, () => ({ run: async (input, job) => call(await find(input, job)) }));
