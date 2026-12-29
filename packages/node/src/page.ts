@@ -7,11 +7,15 @@
  * @module holon-sh/page
  */
 import { readFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { text as readText } from "node:stream/consumers";
 import { EXTENSION_ID, type McpUiAppResourceConfig, RESOURCE_MIME_TYPE, registerAppResource } from "@modelcontextprotocol/ext-apps/server";
-import type { ServerExtension, ServerExtensionContext } from "@modelcontextprotocol/server";
+import { ProtocolError, ProtocolErrorCode, ResourceNotFoundError } from "@modelcontextprotocol/server";
+import type { ReadResourceResult, ServerExtension, ServerExtensionContext } from "@modelcontextprotocol/server";
 
 // An app has one page, so its ui:// URI names no app and survives renaming one.
 const uri = "ui://page";
+const viewPrefix = `${uri}?`;
 
 type ViewMeta = NonNullable<NonNullable<McpUiAppResourceConfig["_meta"]>["ui"]>;
 
@@ -38,11 +42,54 @@ export function createPage(file: URL, ui: ViewMeta = {}): Page {
   return {
     id: EXTENSION_ID,
     meta: { ui: { resourceUri: uri } },
-    setup: ({ mcp }) =>
-      void registerAppResource(mcp, "Page", uri, {}, async () => ({
+    setup(ctx) {
+      registerAppResource(ctx.mcp, "Page", uri, {}, async () => ({
         contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readPage(file), _meta: { ui } }],
-      })),
+      }));
+      ctx.use("resources/read", async (request, serverCtx, next) => {
+        const requestedUri = request.params?.uri;
+        const socketPath = devPageSocket();
+        if (typeof requestedUri !== "string" || !requestedUri.startsWith(viewPrefix) || !socketPath) return next(request, serverCtx);
+        try {
+          return await next(request, serverCtx);
+        } catch (error) {
+          if (!(error instanceof ResourceNotFoundError)) throw error;
+          return readDevPageView(requestedUri, socketPath, serverCtx.mcpReq.signal);
+        }
+      });
+    },
   };
+}
+
+function devPageSocket(): string | undefined {
+  const { HOLON_PAGE_DEV_URL, HOLON_PAGE_SOCKET } = process.env;
+  return HOLON_PAGE_DEV_URL && HOLON_PAGE_SOCKET ? HOLON_PAGE_SOCKET : undefined;
+}
+
+function devPageViewPath(requestedUri: string): string {
+  const encoded = new URLSearchParams(requestedUri.slice(viewPrefix.length)).toString();
+  return encoded ? `/view?${encoded}` : "/view";
+}
+
+async function readDevPageView(requestedUri: string, socketPath: string, signal: AbortSignal): Promise<ReadResourceResult> {
+  const path = devPageViewPath(requestedUri);
+  const text = await new Promise<string>((resolve, reject) => {
+    const req = httpRequest({ socketPath, path, method: "GET", headers: { host: "page" }, agent: false, signal }, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        res.destroy();
+        reject(new ProtocolError(ProtocolErrorCode.InternalError, `The development page server returned HTTP ${status}.`));
+        return;
+      }
+      readText(res).then(resolve, reject);
+    });
+    req.on("error", reject);
+    req.end();
+  }).catch((error: unknown) => {
+    if (error instanceof ProtocolError || signal.aborted) throw error;
+    throw new ProtocolError(ProtocolErrorCode.InternalError, "The development page server is unavailable.");
+  });
+  return { contents: [{ uri: requestedUri, mimeType: "application/json", text }] };
 }
 
 async function readPage(file: URL): Promise<string> {

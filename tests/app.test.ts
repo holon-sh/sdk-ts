@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
-import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
+import { Client, InMemoryTransport, type AuthInfo, type ClientCapabilities } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { App, ask, context, getContext, newTaskId, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskId, type TaskState } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
 import { app as wiping, state } from "./fixtures/wipe.ts";
-import { connectClient, openApp, start, temporary } from "./helpers.ts";
+import { connectClient, environment, openApp, start, temporary } from "./helpers.ts";
 
 type Cents = number & Integer & Minimum<0>;
 
@@ -709,6 +710,231 @@ test("an app reads its one HTML file, not the index.html beside it, when the fil
     const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
     assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), { contents: [{ text: "<h1>Page</h1>" }] }, name);
   }
+});
+
+test("ui://page?<query> proxies to HOLON_PAGE_SOCKET behind MCP auth and middleware without affecting resources/list or bare ui://page", async t => {
+  const root = temporary(t);
+  mkdirSync(join(root, "dist", "mcp"), { recursive: true });
+  writeFileSync(join(root, "dist", "mcp", "index.html"), "<h1>Dev Shell</h1>");
+
+  const socketDir = mkdtempSync("/tmp/hp-");
+  const socketPath = join(socketDir, "p.sock");
+  const requests: { url: string | undefined; host: string | undefined }[] = [];
+  let holdStarted = Promise.withResolvers<void>();
+  let holdClosed = Promise.withResolvers<void>();
+  const devServer = createServer((req, res) => {
+    requests.push({ url: req.url, host: req.headers.host });
+    if (req.url === "/view?at=hold") {
+      holdStarted.resolve();
+      req.on("close", () => holdClosed.resolve());
+      return;
+    }
+    if (req.url === "/view?at=slow") {
+      void setTimeout(120).then(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ at: 2, ready: true }));
+        }
+      });
+      return;
+    }
+    if (req.url === "/view?fail=502") {
+      res.writeHead(502, { "content-type": "text/plain" });
+      res.end(`upstream failed on ${socketPath}`);
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ url: req.url, host: req.headers.host }));
+  });
+  devServer.listen(socketPath);
+  await once(devServer, "listening");
+  t.after(async () => {
+    devServer.closeAllConnections();
+    await new Promise<void>(resolve => devServer.close(() => resolve()));
+    rmSync(socketDir, { recursive: true, force: true });
+  });
+
+  const app = new App({
+    ...about,
+    page: new URL("./dist/", pathToFileURL(`${root}/`)),
+  });
+  const origin = await start(t, { default: app });
+  const client = await connectClient(t, `${origin}/mcp`);
+
+  environment(t, { HOLON_PAGE_DEV_URL: "http://unix", HOLON_PAGE_SOCKET: socketPath });
+
+  // resources/list and resources/templates/list stay clean with only ui://page.
+  assert.deepEqual((await client.listResources()).resources, [{ uri: "ui://page", name: "Page", mimeType: "text/html;profile=mcp-app" }]);
+  assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, []);
+
+  // Bare ui://page continues reading dist/mcp/index.html from disk and never hits the socket.
+  assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), {
+    contents: [{ uri: "ui://page", mimeType: "text/html;profile=mcp-app", text: "<h1>Dev Shell</h1>" }],
+  });
+  assert.equal(requests.length, 0);
+
+  // ui://page?at=, ui://page?send=..., empty query, spaces, and CRLF query encoding.
+  for (const [requestedUri, expectedPath] of [
+    ["ui://page?at=", "/view?at="],
+    ["ui://page?", "/view"],
+    ["ui://page?send=hello world", "/view?send=hello+world"],
+    ["ui://page?send=hi\r\nHost: evil.com", "/view?send=hi%0D%0AHost%3A+evil.com"],
+  ] as const) {
+    const result = await client.readResource({ uri: requestedUri });
+    assert.partialDeepStrictEqual(result, {
+      cacheScope: "private",
+      ttlMs: 0,
+      contents: [{ uri: requestedUri, mimeType: "application/json", text: JSON.stringify({ url: expectedPath, host: "page" }) }],
+    }, requestedUri);
+  }
+
+  // Delayed long-poll succeeds without a short timeout, and client abort cancels the Unix-socket request (both modern MCP client and legacy HTTP).
+  assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page?at=slow" }), {
+    contents: [{ uri: "ui://page?at=slow", mimeType: "application/json", text: JSON.stringify({ at: 2, ready: true }) }],
+  });
+  holdStarted = Promise.withResolvers<void>();
+  holdClosed = Promise.withResolvers<void>();
+  const modernCancel = new AbortController();
+  const modernPending = client.readResource({ uri: "ui://page?at=hold" }, { signal: modernCancel.signal });
+  await holdStarted.promise;
+  modernCancel.abort();
+  await assert.rejects(modernPending);
+  await holdClosed.promise;
+
+  holdStarted = Promise.withResolvers<void>();
+  holdClosed = Promise.withResolvers<void>();
+  const legacyCancel = new AbortController();
+  const legacyPending = fetch(`${origin}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    signal: legacyCancel.signal,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "resources/read", params: { uri: "ui://page?at=hold" } }),
+  });
+  await holdStarted.promise;
+  legacyCancel.abort();
+  await assert.rejects(legacyPending, { name: "AbortError" });
+  await holdClosed.promise;
+
+  // Large >64 KiB _meta payload and JSON-RPC batch request work without HTTP body peeking or Mcp-Method header.
+  const parseSseMessages = (body: string) =>
+    body.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice("data: ".length)) as { id: number; result?: { contents?: { uri: string; mimeType?: string; text?: string }[] } });
+
+  const largeMetaRes = await fetch(`${origin}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "resources/read",
+      params: { uri: "ui://page?at=big", _meta: { pad: "x".repeat(70_000) } },
+    }),
+  });
+  assert.equal(largeMetaRes.status, 200);
+  const [largeMetaMsg] = parseSseMessages(await largeMetaRes.text());
+  assert.deepEqual(largeMetaMsg?.result?.contents, [{ uri: "ui://page?at=big", mimeType: "application/json", text: JSON.stringify({ url: "/view?at=big", host: "page" }) }]);
+
+  const batchRes = await fetch(`${origin}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    body: JSON.stringify([
+      { jsonrpc: "2.0", id: 12, method: "resources/read", params: { uri: "ui://page" } },
+      { jsonrpc: "2.0", id: 13, method: "resources/read", params: { uri: "ui://page?at=batch" } },
+    ]),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchById = new Map(parseSseMessages(await batchRes.text()).map(msg => [msg.id, msg.result?.contents]));
+  assert.partialDeepStrictEqual(batchById.get(12), [{ uri: "ui://page", mimeType: "text/html;profile=mcp-app", text: "<h1>Dev Shell</h1>" }]);
+  assert.deepEqual(batchById.get(13), [{ uri: "ui://page?at=batch", mimeType: "application/json", text: JSON.stringify({ url: "/view?at=batch", host: "page" }) }]);
+
+  // Non-2xx status returns clean -32603 without leaking upstream body or socket path.
+  await assert.rejects(
+    client.readResource({ uri: "ui://page?fail=502" }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: number }).code, -32603);
+      assert.equal(error.message, "The development page server returned HTTP 502.");
+      assert.ok(!error.message.includes(socketPath));
+      return true;
+    },
+  );
+
+  // Auth enforcement: both HTTP-level auth and MCP middleware auth run before the Unix socket is contacted.
+  const guarded = new App({
+    ...about,
+    page: new URL("./dist/", pathToFileURL(`${root}/`)),
+    setup(server) {
+      server.server.use("resources/read", (request, ctx, next) => {
+        if (!getContext(ctx.http ?? {}).principal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, "Sign in first.");
+        return next(request, ctx);
+      });
+    },
+  });
+  const httpGuarded = {
+    fetch: async (req: Request, options?: { authInfo?: AuthInfo }) => {
+      if (req.headers.get("x-test-token") !== "allow") return new Response("Unauthorized", { status: 401 });
+      return guarded.fetch(req, options);
+    },
+  };
+  const guardedOrigin = await start(t, { default: httpGuarded });
+  const beforeAuthCount = requests.length;
+  const httpDenied = await fetch(`${guardedOrigin}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "resources/read", params: { uri: "ui://page?at=auth" } }),
+  });
+  assert.equal(httpDenied.status, 401);
+  assert.equal(requests.length, beforeAuthCount);
+
+  const anon = await openApp(t, guarded);
+  const anonClient = await connectClient(t, anon.url);
+  await assert.rejects(anonClient.readResource({ uri: "ui://page?at=auth" }), { code: -32600, message: "Sign in first." });
+  assert.equal(requests.length, beforeAuthCount);
+
+  const signedIn = await openApp(t, guarded, { principal: { subject: "ada" } });
+  const signedInClient = await connectClient(t, signedIn.url);
+  assert.partialDeepStrictEqual(await signedInClient.readResource({ uri: "ui://page?at=auth" }), {
+    contents: [{ uri: "ui://page?at=auth", mimeType: "application/json", text: JSON.stringify({ url: "/view?at=auth", host: "page" }) }],
+  });
+  assert.equal(requests.length, beforeAuthCount + 1);
+
+  // App without a page configured does not expose ui://page?<query> even when env vars are set.
+  const noPage = new App({ ...about, setup(server) { server.registerResource("About", "about://x", {}, () => ({ contents: [{ uri: "about://x", text: "ok" }] })); } });
+  const noPageClient = await connectClient(t, `${await start(t, { default: noPage })}/mcp`);
+  const beforeNoPage = requests.length;
+  await assert.rejects(noPageClient.readResource({ uri: "ui://page?at=0" }), { code: -32602 });
+  assert.equal(requests.length, beforeNoPage);
+
+  // Dead/missing socket returns clean -32603 without leaking socket path.
+  const deadSocket = join(socketDir, "missing.sock");
+  process.env = { ...process.env, HOLON_PAGE_DEV_URL: "http://unix", HOLON_PAGE_SOCKET: deadSocket };
+  await assert.rejects(
+    client.readResource({ uri: "ui://page?at=dead" }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: number }).code, -32603);
+      assert.equal(error.message, "The development page server is unavailable.");
+      assert.ok(!error.message.includes(deadSocket));
+      return true;
+    },
+  );
+
+  // Unset HOLON_PAGE_DEV_URL disables ui://page?<query> while keeping bare ui://page working.
+  const beforeUnset = requests.length;
+  const withoutDevUrl: NodeJS.ProcessEnv = { ...process.env, HOLON_PAGE_SOCKET: socketPath };
+  delete withoutDevUrl.HOLON_PAGE_DEV_URL;
+  process.env = withoutDevUrl;
+  await assert.rejects(client.readResource({ uri: "ui://page?at=off" }), { code: -32602 });
+  assert.equal(requests.length, beforeUnset);
+  assert.partialDeepStrictEqual(await client.readResource({ uri: "ui://page" }), {
+    contents: [{ uri: "ui://page", mimeType: "text/html;profile=mcp-app", text: "<h1>Dev Shell</h1>" }],
+  });
+
+  // Unset HOLON_PAGE_SOCKET also disables ui://page?<query>.
+  const withoutSocket: NodeJS.ProcessEnv = { ...process.env, HOLON_PAGE_DEV_URL: "http://unix" };
+  delete withoutSocket.HOLON_PAGE_SOCKET;
+  process.env = withoutSocket;
+  await assert.rejects(client.readResource({ uri: "ui://page?at=off" }), { code: -32602 });
+  assert.equal(requests.length, beforeUnset);
 });
 
 test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
