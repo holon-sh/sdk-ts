@@ -238,7 +238,7 @@ test("a call whose files are not what the function takes does nothing", async t 
     [[{ ...photo, size: 17 }], '"a.jpg" is 17 bytes, over the limit of 16'],
     [[{ ...photo, mimeType: "text/plain" }], '"a.jpg" is text/plain, not .heic or application/pdf or image/*'],
     [[{ ...photo, data: undefined }], '"a.jpg" came without its data, and files are taken only inline'],
-    [[{ ...photo, data: "YWxwaGE" }], 'the data of "a.jpg" is not base64'],
+    ...["YWxwaGE", "YWxw aGE=", "YWx-aGE=", "YWx_aGE=", "YWxwaGF="].map(data => [[{ ...photo, data }], 'the data of "a.jpg" is not base64'] as const),
     [[{ ...photo, size: 4 }], 'the data of "a.jpg" is 5 bytes, not 4'],
   ] as const) {
     const refused = await client.tools.call({ name: "add", arguments: { photos } });

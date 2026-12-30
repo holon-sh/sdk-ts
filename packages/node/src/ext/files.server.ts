@@ -47,6 +47,9 @@ function accepts(accept: string[], { name = "", mimeType }: FileInput): boolean 
     rule.startsWith(".") ? name.toLowerCase().endsWith(rule) : rule.endsWith("/*") ? type.startsWith(rule.slice(0, -1)) : type === rule);
 }
 
+const encodes = (data: string, bytes: Buffer): boolean =>
+  data.length === Math.ceil(bytes.length / 3) * 4 && !data.includes("-") && !data.includes("_") && data.endsWith(bytes.toString("base64", data.length / 4 * 3 - 3));
+
 export function refusal(files: [FileInput, FileRules][]): string | undefined {
   const ids = new Set<string>();
   for (const [file, { accept, maxSize }] of files) {
@@ -58,7 +61,7 @@ export function refusal(files: [FileInput, FileRules][]): string | undefined {
     if (accept && !accepts(accept, file)) return `${label} is ${mimeType}, not ${accept.join(" or ")}`;
     if (data === undefined && size > 0) return `${label} came without its data, and files are taken only inline`;
     const bytes = Buffer.from(data ?? "", "base64");
-    if (bytes.toString("base64") !== (data ?? "")) return `the data of ${label} is not base64`;
+    if (!encodes(data ?? "", bytes)) return `the data of ${label} is not base64`;
     if (bytes.length !== size) return `the data of ${label} is ${bytes.length} bytes, not ${size}`;
   }
 }
