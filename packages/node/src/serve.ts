@@ -23,7 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { context, propagation, ProxyTracerProvider, trace } from "@opentelemetry/api";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import { callerOf } from "./context.js";
-import { holder, type Answering } from "./holder.js";
+import { enterPlatformServe, holder, type Answering } from "./holder.js";
 import { isRecord } from "./protocol.js";
 
 const TRACE_HEADERS = ["traceparent", "tracestate", "baggage"] as const;
@@ -99,6 +99,7 @@ export async function serve(app: App): Promise<Server> {
     answer(req, res);
   });
   await once(server.listen(Number(PORT), HOST), "listening");
+  const leavePlatform = platform ? enterPlatformServe() : undefined;
   const stop = async () => {
     const closing = new Promise(resolve => server.close(resolve));
     stopping.abort();
@@ -115,7 +116,10 @@ export async function serve(app: App): Promise<Server> {
     process.exit();
   };
   process.once("SIGTERM", stop);
-  server.once("close", () => process.off("SIGTERM", stop));
+  server.once("close", () => {
+    leavePlatform?.();
+    process.off("SIGTERM", stop);
+  });
   const { port } = server.address() as AddressInfo;
   const origin = `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${port}`;
   console.log(`Serving ${origin}/ with the MCP endpoint at ${origin}/mcp`);

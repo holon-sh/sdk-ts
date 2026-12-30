@@ -11,6 +11,7 @@ export interface Answering {
   abandoned?: AbortSignal;
 }
 
+const SERVING_KEY = Symbol.for("holon.servingOnPlatform");
 const globals = globalThis as unknown as Record<symbol, unknown>;
 export const sharedStorage = <T>(name: string): AsyncLocalStorage<T> => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
 
@@ -53,3 +54,12 @@ export function runAs<T>(name: string, effect: Effect, run: () => T, changed?: (
   const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
   return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); if (effect !== "read") changed?.(); });
 }
+
+const serving = (): number => (globals[SERVING_KEY] as number | undefined) ?? 0;
+
+export function enterPlatformServe(): () => void {
+  globals[SERVING_KEY] = serving() + 1;
+  return () => { globals[SERVING_KEY] = serving() - 1; };
+}
+
+export const isServingOnPlatform = (): boolean => serving() > 0;

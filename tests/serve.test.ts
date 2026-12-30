@@ -280,7 +280,7 @@ test("a dependency call acts for the request's caller, withSubject's subject, or
   assert.deepEqual(received(), asAlice);
 });
 
-test("a signed-in caller's identity ends with the request, a disconnect or its expiry, while anonymous and withSubject calls and those outside a request continue", { timeout: 10000 }, async t => {
+test("a signed-in caller's identity ends with the request, a disconnect or its expiry, while anonymous, off-platform and withSubject calls continue", { timeout: 10000 }, async t => {
   const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
   const { late } = await during(t, signedIn("alice"), async () => ({
@@ -298,8 +298,8 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
     controller.abort();
   }), { signal: controller.signal });
   await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /identity has expired/ }));
-  await ping();
-  assert.deepEqual(received(), appAlone);
+  await assert.rejects(ping(), /outside an active request/);
+  assert.deepEqual(received(), []);
 
   for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "txn-token": token({}) }], [{}, {}]] as const) {
     const done = Promise.withResolvers<void>();

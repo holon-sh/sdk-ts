@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type * as undici from "undici";
-import { holder, refuse, type Answering } from "../holder.js";
+import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import type { Endpoint, IdentityOverride } from "../link.js";
 import type { FileInput } from "./files.shared.js";
 import { ToolError } from "../protocol.js";
@@ -17,6 +17,7 @@ let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefi
 function callerHeaders(identity: IdentityOverride | undefined, request: Answering | undefined): Record<string, string> {
   if (identity?.kind === "app") return {};
   if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
+  if (!request && isServingOnPlatform()) throw new Error("Cannot call an environment-bound dependency outside an active request without withSubject(...).");
   if (!request || !request.token) return {};
   if (request.ended) {
     if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without withSubject(...).");
