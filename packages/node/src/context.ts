@@ -42,7 +42,7 @@ export interface Principal {
   scopes: string[];
   /** What the identity provider says of the person. */
   claims: IdentityClaims;
-  /** The `act` claim of RFC 8693: who acts for the person, such as an app that called with `forPerson`. */
+  /** The `act` claim of RFC 8693: who acts for the person, such as an app that called with `onBehalfOf`. */
   actor?: Record<string, unknown>;
 }
 /**
@@ -68,7 +68,7 @@ export interface RequestContext {
   principal: Principal | null;
   /**
    * The app that made the request, or `null` when no app did. It is also `null` when an app whose `server.json` says
-   * `reach: person` acts for the person, with `forPerson`, on an app that it does not require. Then `principal.actor` names it.
+   * `reach: person` acts for the person, with `onBehalfOf`, on an app that it does not require. Then `principal.actor` names it.
    */
   caller: Caller | null;
   /** The address that the request came in at, such as `https://shop.example.com`, or `null` without HTTP. */
