@@ -42,9 +42,9 @@ export async function connectClient(t: TestContext, endpoint: string, { headers,
   return client;
 }
 
-export async function spawnServe(t: TestContext, entry: string, env: Record<string, string> = {}) {
+export async function spawnServe(t: TestContext, entry: string, env: Record<string, string> = {}, args: string[] = []) {
   const { bin } = JSON.parse(readFileSync(join(repository, "packages/node/package.json"), "utf8"));
-  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), entry], {
+  const child = spawn(process.execPath, [join(repository, "packages/node", bin["holon-serve"]), entry, ...args], {
     env: { ...process.env, PORT: "0", ...env },
     stdio: ["ignore", "pipe", "inherit"],
   });
