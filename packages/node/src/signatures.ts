@@ -499,8 +499,9 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
 
 type ProjectFiles = Map<string, { text: string; signatures: Signatures }>;
 
-const SKIPPED_DIRS = new Set(["node_modules", ".git", ".holon"]);
-const SOURCE = /\.[cm]?[jt]sx?$/;
+const UNREAD_DIRS = new Set(["node_modules", ".git"]);
+/** A new package.json can also bring types: a directory with only that file can be a package under a type root. */
+const SOURCE = /\.[cm]?[jt]sx?$|[/\\]package\.json$/;
 const JAVASCRIPT = /\.[cm]?jsx?$/;
 const uid = process.getuid?.();
 let stamp: string | undefined;
@@ -522,9 +523,8 @@ function openDisk() {
     const walked = trees.get(dir);
     if (walked) return walked;
     const sources = attempt(() => readdirSync(dir, { withFileTypes: true }), []).flatMap(entry => {
-      if (SKIPPED_DIRS.has(entry.name)) return [];
       const path = join(dir, entry.name), linked = entry.isSymbolicLink(), target = linked ? statOf(path) : entry;
-      if (target?.isDirectory()) return linked ? [path + sep] : sourcesIn(path);
+      if (target?.isDirectory()) return linked || UNREAD_DIRS.has(entry.name) ? [path + sep] : sourcesIn(path);
       return target && SOURCE.test(path) ? [path] : [];
     });
     trees.set(dir, sources);

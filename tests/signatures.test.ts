@@ -540,7 +540,7 @@ test("derive says when the app has no TypeScript to read types with", t => {
 
 test("derived signatures persist across processes without modifying the project and invalidate on any input change", t => {
   const appOptions = { ...compilerOptions, types: ["node", "extra"], paths: { mapped: ["../vendor/node_modules/mapped.d.ts", "../overrides/mapped.ts", "../types/mapped.ts"] } };
-  const include = ["extinc/*.ts", "${configDir}/../extcfg/*.ts", "${configDir}/*.ts", "${configDir}/*.js", "${configDir}/tools/**/*.ts", "${configDir}/nested/*.ts", "${configDir}/../shared/*.ts", "${configDir}/linked/*.ts"];
+  const include = ["extinc/*.ts", "${configDir}/../extcfg/*.ts", "${configDir}/*.ts", "${configDir}/*.js", "${configDir}/tools/**/*.ts", "${configDir}/nested/*.ts", "${configDir}/../shared/*.ts", "${configDir}/linked/*.ts", "${configDir}/.holon/types/*.ts"];
   const tool = (name: string, fn: string, doc = `/** ${name}. */\n`) => `import { App } from "holon-sh";\n${doc}export const ${name} = ${made}.fn.read(${fn});\n`;
   const aug = (mod: string, body: string) => `export {}; declare module "${mod}" { interface ${body} }\n`;
   const pkg = (name: string) => ({ name, types: "index.d.ts" });
@@ -605,6 +605,7 @@ test("derived signatures persist across processes without modifying the project 
     [() => writeFiles(outer, { "base/extinc/aug.d.ts": aug("../../shared/item.ts", "Item { ext?: boolean }") }), has(/"ext":\{"type":"boolean"\}/)],
     [() => writeFiles(outer, { "extcfg/cfg.d.ts": aug("../shared/item.ts", "Item { cfg?: number }") }), has(/"cfg":\{"type":"number"\}/)],
     [() => writeFiles(outer, { "ext/more.d.ts": aug("./ext.ts", "Ext { count: number }") }), has(/"count"/)],
+    [() => writeFiles(root, { ".holon/types/gen.d.ts": aug("../../../shared/item.ts", "Item { gen?: boolean }") }), has(/"gen":\{"type":"boolean"\}/)],
     [() => writeFiles(root, { "nested/package.json": { type: "module", imports: { "#tag": "./b.ts" } } }), has(/"tag":\{"const":"b"\}/)],
     [() => rewrite("nested/b.ts", '"b"', '"c"'), has(/"tag":\{"const":"c"\}/)],
     [() => writeFiles(root, { "node_modules/dep/package.json": { name: "dep", exports: { ".": "./b.d.ts", "./shape": ["./shape/deep/override.d.ts", "./shape.d.ts", "./shape/index.d.ts"], "./package.json": "./package.json" } } }), has(/"v":\{"const":"b"\}/)],
@@ -619,6 +620,7 @@ test("derived signatures persist across processes without modifying the project 
     [() => writeFiles(outer, { "vendor/node_modules/package.json": { type: "module", imports: { "#m": "./a.d.ts" } }, "vendor/node_modules/a.d.ts": `export type V = "v1";\n`, "vendor/node_modules/b.d.ts": `export type V = "v2";\n`, "vendor/node_modules/mapped.d.ts": `import type { V } from "#m"; export interface Mapped { m: V }\n` }), has(/"m":\{"const":"v1"\}/)],
     [() => writeFiles(outer, { "vendor/node_modules/package.json": { type: "module", imports: { "#m": "./b.d.ts" } } }), has(/"m":\{"const":"v2"\}/)],
     [() => { writeFiles(outer, { "types/settings.json": { id: "a" }, "app/tsconfig.json": extCfg({ resolveJsonModule: true, paths: { ...appOptions.paths, settings: ["../overrides/settings.json", "../types/settings.json"] } }), "app/json.ts": `import type depPkg from "dep/package.json" with { type: "json" };\nimport type settings from "settings" with { type: "json" };\n${tool("lookup", `(): { id: typeof settings.id; pkg: typeof depPkg.name } => ({ id: "a", pkg: "dep" })`)}` }); assert.equal(run("derive", join(root, "json.ts")).ok, true); assert.equal(run("derive", join(root, "json.ts"), false).ok, true); writeFiles(outer, { "overrides/settings.json": { id: 1 } }); }, r => { has(/"id":\{"type":"number"\}/)(r); rmSync(join(root, "json.ts")); }, "derive", join(root, "json.ts")],
+    [() => { writeFiles(outer, { "store/global.d.ts": "interface GlobalExtra { rooted?: string }\n", "app/tsconfig.json": extCfg({ types: ["*"], typeRoots: ["../roots"] }) }); mkdirSync(join(outer, "roots")); assert.equal(run("derive", server).ok, true); writeFiles(outer, { "roots/shared/package.json": { types: "../../store/global.d.ts" } }); }, has(/"rooted":\{"type":"string"\}/)],
     [() => writeFiles(root, { "tsconfig.json": extCfg({ strict: false }) }), r => { assert.equal(r.ok, false); assert.match(String(r.message), /strict or strictNullChecks is required/); }],
     [() => writeFiles(root, { "tsconfig.json": extCfg(), "extra.ts": tool("hi", '(): string => "hi"') }), r => { assert.ok("extra.ts" in r.value!.files!); assert.deepEqual(run("deriveAll", root, false), r); }, "deriveAll", root],
     [() => writeFiles(root, { "tools/text/deep.ts": tool("deep", '(): string => "deep"') }), r => assert.ok("tools/text/deep.ts" in r.value!.files!), "deriveAll", root],
