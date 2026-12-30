@@ -1,6 +1,6 @@
 /**
  * The clients that an app calls other apps with. The CLI generates them: `holon types check` writes a `#holon-sh` module
- * whose `apps` is a {@link HolonApps}, with one typed {@link AppClient} for each app that `server.json` requires.
+ * whose `apps` is a {@link HolonApps}, with one typed {@link AppClient} for each app that `new App(...)` requires.
  *
  * ```ts
  * import { apps } from "#holon-sh";

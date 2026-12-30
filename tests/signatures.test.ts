@@ -475,8 +475,6 @@ export const shout = app.fn.read(({ text }: { text: string }): string => text.to
     "tools/echo.ts": { echo: { description: "Echo text.", inputSchema: text, ...value({ type: "string" }) }, shout: { description: "Shout text.", inputSchema: text, ...value({ type: "string" }) } },
   });
   assert.deepEqual(deriveAll(join(root, "tools")).files, { "echo.ts": bundle.files["tools/echo.ts"], "../server.ts": bundle.files["server.ts"] });
-  writeFileSync(join(root, "server.json"), JSON.stringify({ name: "com.example/orders", $schema: "https://example.com" }));
-  assert.deepEqual(deriveAll(root), { ...bundle, servers: { "app.ts": { name: "com.example/orders" } } });
   mkdirSync(join(root, ".holon"));
   writeFileSync(join(root, ".holon/signatures.json"), JSON.stringify(bundle));
   rmSync(join(root, "tsconfig.json"));

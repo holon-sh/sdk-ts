@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, context, getContext, newTaskId, ToolError, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskId, type TaskState } from "holon-sh";
+import { App, ask, context, getContext, newTaskId, ToolError, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskId, type TaskState } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -711,23 +711,34 @@ test("an app reads its one HTML file, not the index.html beside it, when the fil
   }
 });
 
-test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
-  const root = temporary(t);
-  const manifest = { name: "com.example/from-manifest", version: "1.2.3", description: "Manifest description", title: "Manifest Title", websiteUrl: "https://manifest.example" };
-  const made = async (directory: string, options = "", written: unknown = manifest) => {
-    mkdirSync(join(root, directory), { recursive: true });
-    writeFileSync(join(root, directory.split("/")[0]!, "server.json"), JSON.stringify(written));
-    const module = join(root, directory, "server.mjs");
-    writeFileSync(module, `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh"))}; export default new App({ ${options} setup() {} });`);
-    const { default: app } = (await import(pathToFileURL(module).href)) as { default: App };
-    const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
-    return client.getServerVersion();
-  };
-  assert.deepEqual(await made("beside"), manifest);
-  assert.deepEqual(await made("above/src/tools", 'name: "com.example/override", title: "Custom",'), { ...manifest, name: "com.example/override", title: "Custom" });
-  await assert.rejects(made("blank", 'name: "   ",'), { name: "TypeError", message: /App requires name/ });
-  await assert.rejects(made("broken", "", []), { name: "TypeError", message: /must contain a JSON object/ });
-  assert.throws(() => new App(), { name: "TypeError", message: /App requires name, version, description/ });
+test("an app answers initialize with exactly what it declares", async t => {
+  const identity = { ...about, title: "Orders", websiteUrl: "https://orders.example", icons: [{ src: "https://orders.example/icon.png", mimeType: "image/png", sizes: ["48x48"] }] };
+  const needs = {
+    settings: [
+      { name: "DATABASE_HOST", description: "The database's host.", isRequired: true },
+      { name: "DATABASE_URL", description: "The database's URL.", isRequired: true, isSecret: true },
+      { name: "CONNECTION_LIMIT", default: "30" },
+    ],
+    egress: [{ host: "{DATABASE_HOST}", ports: [5432, 6432] }],
+    reach: "person",
+    requires: { orders: {}, audit: { mayAct: true }, hf: { url: "https://huggingface.co/mcp" }, billing: { name: "io.github.acme/billing", version: "1.2.0" } },
+    bindings: ["postgres"],
+    wellKnown: ["oauth-protected-resource"],
+  } satisfies Partial<AppConfig>;
+  const cases: [serverInfo: typeof about, declared: Partial<AppConfig>, extensions: object | undefined][] = [
+    [identity, needs, { "sh.holon/app": needs }],
+    [about, { egress: [] }, { "sh.holon/app": { egress: [] } }],
+    [about, {}, undefined],
+  ];
+  for (const [serverInfo, declared, extensions] of cases) {
+    const origin = await start(t, { default: new App({ ...serverInfo, ...declared, setup() {} }) });
+    for (const mode of ["auto", "legacy"] as const) {
+      const client = await connectClient(t, `${origin}/mcp`, { versionNegotiation: { mode } });
+      assert.deepEqual(client.getServerVersion(), serverInfo);
+      assert.deepEqual(client.getServerCapabilities()?.extensions, extensions);
+    }
+  }
+  assert.throws(() => new App({ ...about, name: "  " }), { name: "TypeError", message: /App requires name/ });
 });
 
 test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
@@ -749,8 +760,7 @@ const signatures = {
   runJob: { description: "Run job.", outputSchema },
   rang: { description: "Rang.", event: true, outputSchema: rowSchema },
 };
-const about = { name: "a", version: "1", description: "a" };
-globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
+globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } } };
 delete globalThis.crypto;
 delete globalThis.structuredClone;
 for (const name in fs) if (typeof fs[name] === "function") Object.defineProperty(fs, name, { value: () => { throw new Error("no files"); } });
@@ -758,7 +768,7 @@ syncBuiltinESMExports();
 async function evaluate(file) {
   const server = new SourceTextModule(\`
     import { App } from "holon-sh";
-    const app = new App();
+    const app = new App({ name: "a", version: "1", description: "a", settings: [{ name: "KEY" }] });
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
     export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });

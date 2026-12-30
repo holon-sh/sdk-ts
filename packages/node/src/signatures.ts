@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { specTypeSchemas, type JsonSchemaType } from "@modelcontextprotocol/server";
 import type * as Ast from "typescript/ast";
@@ -9,11 +9,7 @@ import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./index.js";
 import type { FileRules } from "./ext/files.shared.js";
 import { EFFECTS, refusal, type Effect } from "./holder.js";
-import { TAKEN, isRecord } from "./protocol.js";
-
-const SERVER_FIELDS = ["name", "version", "description", "title", "websiteUrl"] as const;
-/** App metadata read from `server.json` when omitted from `new App(...)`. */
-export type ServerDefaults = { [Field in (typeof SERVER_FIELDS)[number]]?: string };
+import { TAKEN } from "./protocol.js";
 
 /** The app's functions cannot be read from their types, because the app has no TypeScript 7.1 or later. */
 export class MissingTypeScript extends Error { override name: string = "MissingTypeScript"; }
@@ -24,7 +20,6 @@ export interface DerivedBundle {
   files: Record<string, Signatures>;
   /** The SHA-256 of each of those files, which are read again once they change. */
   hashes?: Record<string, string>;
-  servers?: Record<string, ServerDefaults>;
 }
 
 export const keyOf = (root: string, file: string): string => relative(root, file).split(sep).join("/");
@@ -35,15 +30,6 @@ export function findUp(from: string, ...target: string[]): string | undefined {
     if (existsSync(join(dir, ...target))) return dir;
     if (dirname(dir) === dir) return undefined;
   }
-}
-
-export function readServerDefaults(file: string): ServerDefaults | undefined {
-  const dir = isAbsolute(file) ? findUp(dirname(file), "server.json") : undefined;
-  if (!dir) return undefined;
-  const path = join(dir, "server.json");
-  const written: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (!isRecord(written)) throw new TypeError(`${path} must contain a JSON object`);
-  return Object.fromEntries(SERVER_FIELDS.filter(field => typeof written[field] === "string").map(field => [field, written[field]]));
 }
 
 type Kind = "fn" | "event" | "update" | "cancel" | "result";
@@ -561,14 +547,12 @@ export function derive(file: string): Signatures {
   return files.get(path)!.signatures;
 }
 
-/** Reads every file in `root` that declares an app or functions, as `.holon/signatures.json` holds them. */
+/** Reads every file in `root` that declares functions, as `.holon/signatures.json` holds them. */
 export function deriveAll(root: string): DerivedBundle {
-  const files: Record<string, Signatures> = {}, hashes: Record<string, string> = {}, servers: Record<string, ServerDefaults> = {};
+  const files: Record<string, Signatures> = {}, hashes: Record<string, string> = {};
   for (const [path, { text, signatures }] of readProjects(resolve(root))) {
     const key = keyOf(root, path);
-    const server = /\bnew App\b/.test(text) ? readServerDefaults(path) : undefined;
     if (Object.keys(signatures).length) [files[key], hashes[key]] = [signatures, hashOf(text)];
-    if (server) servers[key] = server;
   }
-  return { version: 1, files, hashes, ...(Object.keys(servers).length && { servers }) };
+  return { version: 1, files, hashes };
 }
