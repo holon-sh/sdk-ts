@@ -20,7 +20,7 @@ import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import type { Effect } from "./holder.js";
-import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
+import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type CalledFor, type EndpointLink, type Link } from "./link.js";
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
@@ -100,20 +100,20 @@ export interface ToolSession {
  * @category Connecting
  */
 export function createApps<const R extends Contracts, O extends string = never>(identity: Identity, requires: R, own?: O): HolonApps<{ readonly [A in keyof R]: AppClient<Named<R[A]>> } & { readonly [A in O]: OwnApp<Untyped> }> {
-  const clients = (override?: IdentityOverride) => {
+  const clients = (whom?: CalledFor) => {
     const apps: Record<string, object> = Object.create(null);
-    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, events => environment(name, override, events)), contract);
+    for (const [name, contract] of Object.entries(requires)) apps[name] = client(endpointLink(identity, name, events => environment(name, whom, events)), contract);
     if (own !== undefined) apps[own] = ownApp(own);
     return apps;
   };
   return Object.freeze(Object.assign(clients(), {
-    actAs: (subject: string, options?: { actor?: string }) => {
+    forPerson: (subject: string, options?: { actor?: string }) => {
       const trimmed = typeof subject === "string" ? subject.trim() : "";
-      if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
+      if (!trimmed) throw new TypeError("forPerson requires a non-empty subject");
       const rawActor = options?.actor?.trim();
-      return Object.freeze(clients({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
+      return Object.freeze(clients({ kind: "person", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
     },
-    asApp: () => Object.freeze(clients({ kind: "app" })),
+    forNobody: () => Object.freeze(clients({ kind: "nobody" })),
   })) as ReturnType<typeof createApps<R, O>>;
 }
 

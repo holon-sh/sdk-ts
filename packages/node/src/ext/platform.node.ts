@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type * as undici from "undici";
-import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
-import type { Endpoint, IdentityOverride } from "../link.js";
+import { holder, refuse, type Answering } from "../holder.js";
+import type { CalledFor, Endpoint } from "../link.js";
 import type { FileInput } from "./files.shared.js";
 import { ToolError } from "../protocol.js";
 
@@ -14,17 +14,16 @@ export async function encodeFile(file: Blob): Promise<Pick<FileInput, "digest" |
 
 let plain: Promise<{ fetch: typeof undici.fetch; agent: undici.Agent }> | undefined;
 
-function callerHeaders(identity: IdentityOverride | undefined, request: Answering | undefined): Record<string, string> {
-  if (identity?.kind === "app") return {};
-  if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
-  if (!request && isServingOnPlatform()) throw new Error("Cannot call an environment-bound dependency outside an active request without actAs(...) or asApp().");
+function callerHeaders(whom: CalledFor | undefined, request: Answering | undefined): Record<string, string> {
+  if (whom?.kind === "nobody") return {};
+  if (whom) return { "x-holon-subject": whom.subject, ...(whom.actor && { "x-holon-actor": whom.actor }) };
   if (!request || !request.token) return {};
   if (request.ended) {
-    if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+    if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without forPerson(...) or forNobody().");
     return {};
   }
   if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
-    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with actAs(...) or asApp().", ToolError);
+    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with forPerson(...) or forNobody().", ToolError);
   }
   return { "txn-token": request.token };
 }
@@ -37,13 +36,13 @@ export async function fetchEndpoint(input: string | URL | Request, init: Request
   return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
-/** How to call another app as the request's caller, whose calls stop when that caller hangs up, or as `actAs` or `asApp` says, whose calls go on. */
-export function peerAccess(identity?: IdentityOverride): Pick<Endpoint, "fetch" | "scopeSignal" | "callSignal"> {
-  const request = identity ? undefined : holder.getStore();
+/** How to call another app for the request's caller, whose calls stop when that caller hangs up, or for whom `forPerson` or `forNobody` says, whose calls go on. */
+export function peerAccess(whom?: CalledFor): Pick<Endpoint, "fetch" | "scopeSignal" | "callSignal"> {
+  const request = whom ? undefined : holder.getStore();
   return {
     fetch: async (input, init = {}) => {
       const headers = new Headers(init.headers);
-      if (init.credentials !== "omit") for (const [name, value] of Object.entries(callerHeaders(identity, request))) headers.set(name, value);
+      if (init.credentials !== "omit") for (const [name, value] of Object.entries(callerHeaders(whom, request))) headers.set(name, value);
       return fetchEndpoint(input, { ...init, headers });
     },
     scopeSignal: request?.authenticated ? request.signal : undefined,

@@ -11,7 +11,8 @@ export interface Connection {
   close(): Promise<void>;
 }
 
-export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
+/** Whom calls are for, in place of the caller of the request being answered. */
+export type CalledFor = { kind: "person"; subject: string; actor?: string } | { kind: "nobody" };
 export type Endpoint = EndpointBinding & { ask?: boolean; scopeSignal?: AbortSignal; callSignal?: AbortSignal; headers?: CallOptions["headers"] };
 type Session = <T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension) => Promise<T>;
 
@@ -61,7 +62,7 @@ export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
   Boolean(loadedClient?.ProtocolError.isInstance(error) && codes.includes(error.code));
 
 /** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
-export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
+export function environment(name: string, whom?: CalledFor, events = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const direct = process.env[`${prefix}URL`];
   const apps = process.env.HOLON_APPS_URL;
@@ -69,7 +70,7 @@ export function environment(name: string, identity?: IdentityOverride, events = 
   const endpoint = holon ?? direct;
   if (!endpoint) throw unavailable(name, prefix);
   const token = holon ? undefined : process.env[`${prefix}TOKEN`];
-  return { endpoint, ask: !direct && !events, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
+  return { endpoint, ask: !direct && !events, ...peerAccess(whom), ...(token && { authProvider: { token: async () => token } }) };
 }
 
 const unavailable = (name: string, prefix: string) => new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
@@ -181,7 +182,7 @@ export function scopedSignal(...signals: (AbortSignal | undefined)[]): AbortSign
 
 export function throwIfScopeEnded(scopeSignal: AbortSignal | undefined, signal?: AbortSignal): void {
   if (scopeSignal?.aborted && !signal?.aborted) {
-    throw new Error("Cannot call an environment-bound dependency after its request has ended without actAs(...) or asApp().");
+    throw new Error("Cannot call an environment-bound dependency after its request has ended without forPerson(...) or forNobody().");
   }
 }
 

@@ -47,7 +47,7 @@ test("an explicit and an environment-bound call each send a server one request, 
   }))).origin;
   process.env.PAYMENTS_MCP_URL = "";
   authorization.clear();
-  await apps.actAs("alice").payments.tools.call({ name: "get_order", arguments: { id: "f" } });
+  await apps.forPerson("alice").payments.tools.call({ name: "get_order", arguments: { id: "f" } });
   assert.deepEqual([...authorization], [undefined]);
   for (const [name, refusal] of [["missing", /missing is unavailable/], ["away", { status: 503 }], ["stuck", /timed out/]] as const) {
     await assert.rejects(createApps(identity, { [name]: null })[name]!.tools.call({ name: "get_order", arguments: { id: "g" } }, { timeout: name === "stuck" ? 50 : 5000 }), refusal);

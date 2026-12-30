@@ -406,7 +406,7 @@ test("an app starts another app's task at that app, as the caller it acts for, a
     Object.assign(req, { auth: { clientId: "test", scopes: [], extra: { iss: "https://issuer.test", sub } } });
   });
   environment(t, { REPORTS_MCP_URL: endpoint, REPORTS_MCP_TOKEN: "direct-only", HOLON_APPS_URL: `${new URL(endpoint).origin}/` });
-  const apps = createApps(shop, { reports: contract }).actAs("ada");
+  const apps = createApps(shop, { reports: contract }).forPerson("ada");
   assert.deepEqual(await apps.reports.export_orders({ store: "quick" }), { url: "quick" });
   await assert.rejects(apps.reports.done.now({}), /Method not found/);
   assert.deepEqual(asked, [
