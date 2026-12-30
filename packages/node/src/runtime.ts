@@ -24,6 +24,7 @@ import { endpointLink, environment, expect, hostedLink, isProtocolError, patient
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
+export { downloads } from "./ext/files.shared.js";
 export { ToolCallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, Event, EventSource, EventSubscribeOptions, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, Task, TaskProgress, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
