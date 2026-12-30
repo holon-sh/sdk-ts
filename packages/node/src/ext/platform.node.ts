@@ -19,11 +19,11 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
   if (identity) return { "x-holon-subject": identity.subject, ...(identity.actor && { "x-holon-actor": identity.actor }) };
   if (!request || !request.token) return {};
   if (request.ended) {
-    if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without onBehalfOf(...) or onOwnBehalf().");
+    if (request.authenticated) throw new Error("Cannot call an environment-bound dependency after its request has ended without withSubject(...).");
     return {};
   }
   if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
-    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with onBehalfOf(...) or onOwnBehalf().", ToolError);
+    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them through withSubject(...).", ToolError);
   }
   return { "txn-token": request.token };
 }
@@ -36,7 +36,7 @@ export async function fetchEndpoint(input: string | URL | Request, init: Request
   return new Response(body, { status, headers, ...(REASON_PHRASE.test(statusText) && { statusText }) });
 }
 
-/** How to call another app as the request's caller, whose calls stop when that caller hangs up, or as `onBehalfOf` or `onOwnBehalf` says, whose calls go on. */
+/** How to call another app as the request's caller, whose calls stop when that caller hangs up, or as `withSubject` says, whose calls go on. */
 export function peerAccess(identity?: IdentityOverride): Pick<Endpoint, "fetch" | "scopeSignal" | "callSignal"> {
   const request = identity ? undefined : holder.getStore();
   return {

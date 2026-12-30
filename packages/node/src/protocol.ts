@@ -474,31 +474,27 @@ export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<
 /**
  * The `apps` of a generated `#holon-sh` module: one client for each app that `server.json` requires.
  *
- * A call made while the app answers a request is made on behalf of that request's caller: the called app sees the same
- * person, and this app as its `caller`. That lasts until the request ends, and no longer than its identity, which Holon
- * issues for five minutes. After that, a call from the same work throws unless it says on whose behalf it is made, with
- * `onBehalfOf` or `onOwnBehalf`.
+ * A call made while the app answers a request carries that request's caller: the called app sees the same person, and this
+ * app as its `caller`. That lasts until the request ends, and no longer than its identity, which Holon issues for five
+ * minutes. After that, a call from the same work throws unless it says whom it is for, with `withSubject`.
  *
- * A call made outside any request, such as at startup or on a timer set there, is made on the app's own behalf.
+ * A call made outside any request, such as at startup or on a timer set there, is the app's own, for nobody.
  *
  * @category Calling other apps
  */
 export type HolonApps<Apps> = Apps & {
   /**
-   * The same clients, calling on behalf of a person who need not be there, once they have allowed it. `subject` is the
-   * `principal.subject` that the app read from an earlier request of theirs, and the subject of
-   * [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1). Never take it from an argument.
+   * The same clients, calling for a person who need not be there, once they have allowed it. `subject` is the
+   * `principal.subject` that the app read from an earlier request of theirs. Never take it from an argument.
    *
    * ```ts
-   * for (const subject of subscribers) await apps.onBehalfOf(subject).crm.list_accounts();
+   * for (const subject of subscribers) await apps.withSubject(subject).crm.list_accounts();
    * ```
    *
-   * `actor` names another app as the RFC's actor, one that lets this app act for it with `mayAct` in its `server.json`.
+   * `actor` names another app to make the call for, one that lets this app act for it with `mayAct` in its `server.json`.
+   *
+   * With no argument, they call as this app itself, for nobody, as calls outside a request already do. Inside a request,
+   * use that for an answer that is the same for everyone, and for work that goes on after the request.
    */
-  readonly onBehalfOf: (subject: string, options?: { actor?: string }) => Apps;
-  /**
-   * The same clients, calling on this app's own behalf, for no person, as calls outside a request already do. Inside a
-   * request, use them for an answer that is the same for everyone, and for work that goes on after the request.
-   */
-  readonly onOwnBehalf: () => Apps;
+  readonly withSubject: { (): Apps; (subject: string, options?: { actor?: string }): Apps };
 };

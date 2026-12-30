@@ -192,13 +192,13 @@ const peerContract = { tools: [{ name: "peerWho", inputSchema: { type: "object" 
 
 const shopProxy = new App({ name: "com.example/shop-proxy", version: "1.0.0", description: "Shop proxy" });
 const shopApps = createApps({ name: "com.example/shop-proxy", version: "1.0.0" }, { peer: peerContract }, "shop");
-/** Call peer under inherited, onBehalfOf, or onOwnBehalf identity. */
-const callPeer = shopProxy.fn.read(async ({ mode }: { mode: "inherit" | "onBehalfOf" | "onOwnBehalf" }): Promise<{ owner: string; caller: string | null; actor: string | null }> => {
-  const target = mode === "inherit" ? shopApps.peer : mode === "onBehalfOf" ? shopApps.onBehalfOf("bob", { actor: "scheduler" }).peer : shopApps.onOwnBehalf().peer;
+/** Call peer under the inherited identity, a subject's, or the app's own. */
+const callPeer = shopProxy.fn.read(async ({ mode }: { mode: "inherit" | "subject" | "app" }): Promise<{ owner: string; caller: string | null; actor: string | null }> => {
+  const target = mode === "inherit" ? shopApps.peer : mode === "subject" ? shopApps.withSubject("bob", { actor: "scheduler" }).peer : shopApps.withSubject().peer;
   return await target.peerWho() as { owner: string; caller: string | null; actor: string | null };
 });
 
-test("multi-app testApp propagates inherited, onBehalfOf, and onOwnBehalf identities, and what a called app refused with", { timeout: 10000 }, async t => {
+test("multi-app testApp propagates the inherited identity, a subject's, and the app's own, and what a called app refused with", { timeout: 10000 }, async t => {
   void peerWho;
   environment(t, { PEER_MCP_URL: `${await start(t, { default: localPeer })}/mcp` });
   const peer = await openApp(t, localPeer, { caller: { app: "shop", session: "production" } });
@@ -206,8 +206,8 @@ test("multi-app testApp propagates inherited, onBehalfOf, and onOwnBehalf identi
   await assert.rejects(shop.call(callPeer, { mode: "inherit" }), { name: "ToolCallError", text: "Sign in first." });
   environment(t, { PEER_MCP_URL: peer.url });
   assert.deepEqual(await shop.call(callPeer, { mode: "inherit" }), { owner: "user:https://issuer.test:ada", caller: "app_shop", actor: null });
-  assert.deepEqual(await shop.call(callPeer, { mode: "onBehalfOf" }), { owner: "user:https://issuer.test:bob", caller: "app_shop", actor: "scheduler" });
-  assert.deepEqual(await shop.call(callPeer, { mode: "onOwnBehalf" }), { owner: "app_shop", caller: "app_shop", actor: null });
+  assert.deepEqual(await shop.call(callPeer, { mode: "subject" }), { owner: "user:https://issuer.test:bob", caller: "app_shop", actor: "scheduler" });
+  assert.deepEqual(await shop.call(callPeer, { mode: "app" }), { owner: "app_shop", caller: "app_shop", actor: null });
 });
 
 test("a malformed Holon context is a bad request", { timeout: 10000 }, async t => {
@@ -250,23 +250,23 @@ async function dependency(t: TestContext) {
   return { endpoint, apps, ping, received };
 }
 
-const onOwnBehalf = ["- - - Bearer peer-secret"];
+const appAlone = ["- - - Bearer peer-secret"];
 
-test("a dependency call acts for the request's caller, onBehalfOf's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
+test("a dependency call acts for the request's caller, withSubject's subject, or the app, and an explicit binding for none of them", { timeout: 10000 }, async t => {
   const { endpoint, apps, ping, received } = await dependency(t);
-  assert.throws(() => apps.onBehalfOf("  "), TypeError);
-  for (const view of [apps.onBehalfOf("bob"), apps.onOwnBehalf()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
-  await ping(apps.onBehalfOf("bob"));
+  for (const missing of ["  ", undefined]) assert.throws(() => apps.withSubject(missing as string), TypeError);
+  for (const view of [apps.withSubject("bob"), apps.withSubject()]) assert.deepEqual(Object.keys(view).sort(), ["app", "peer"]);
+  await ping(apps.withSubject("bob"));
   assert.deepEqual(received(), ["bob - - Bearer peer-secret"]);
   const alice = signedIn("alice");
   const asAlice = [`- - ${alice["txn-token"]} Bearer peer-secret`];
   await during(t, alice, async () => {
     for (const [clients, headers] of [
       [apps, asAlice],
-      [apps.onBehalfOf("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
-      [apps.onBehalfOf("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
-      [apps.onBehalfOf("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
-      [apps.onOwnBehalf(), onOwnBehalf],
+      [apps.withSubject("bob", { actor: "onboarding" }), ["bob onboarding - Bearer peer-secret"]],
+      [apps.withSubject("bob", { actor: "app" }), ["bob - - Bearer peer-secret"]],
+      [apps.withSubject("bob", { actor: "  " }), ["bob - - Bearer peer-secret"]],
+      [apps.withSubject(), appAlone],
       [bindApps(identity, { peer: null }, { peer: { endpoint } }), ["- - - -"]],
     ] as const) {
       await ping(clients);
@@ -280,17 +280,17 @@ test("a dependency call acts for the request's caller, onBehalfOf's subject, or 
   assert.deepEqual(received(), asAlice);
 });
 
-test("a signed-in caller's identity ends with the request, a disconnect or its expiry, while anonymous, onBehalfOf and onOwnBehalf calls and those outside a request continue", { timeout: 10000 }, async t => {
+test("a signed-in caller's identity ends with the request, a disconnect or its expiry, while anonymous and withSubject calls and those outside a request continue", { timeout: 10000 }, async t => {
   const { apps, ping, received } = await dependency(t);
   const ended = Promise.withResolvers<void>();
   const { late } = await during(t, signedIn("alice"), async () => ({
-    late: [apps, apps.onBehalfOf("bob"), apps.onOwnBehalf()].map(clients => ended.promise.then(() => ping(clients))),
+    late: [apps, apps.withSubject("bob"), apps.withSubject()].map(clients => ended.promise.then(() => ping(clients))),
   }));
   received();
   ended.resolve();
   await assert.rejects(late[0]!, /after its request has ended/);
   await Promise.all(late.slice(1));
-  assert.deepEqual(received().sort(), [...onOwnBehalf, "bob - - Bearer peer-secret"]);
+  assert.deepEqual(received().sort(), [...appAlone, "bob - - Bearer peer-secret"]);
 
   const controller = new AbortController();
   await during(t, signedIn("alice"), request => new Promise<void>(resolve => {
@@ -299,18 +299,18 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
   }), { signal: controller.signal });
   await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /identity has expired/ }));
   await ping();
-  assert.deepEqual(received(), onOwnBehalf);
+  assert.deepEqual(received(), appAlone);
 
   for (const [variables, headers] of [[{ HOLON_PLATFORM: "1" }, { "txn-token": token({}) }], [{}, {}]] as const) {
     const done = Promise.withResolvers<void>();
     const { background } = await during(t, headers, async () => ({ background: done.promise.then(() => ping()) }), { variables });
     done.resolve();
     await background;
-    assert.deepEqual(received(), onOwnBehalf);
+    assert.deepEqual(received(), appAlone);
   }
 });
 
-test("a call to another app stops when the caller of the request that made it hangs up, unless onBehalfOf or onOwnBehalf made it", { timeout: 10000 }, async t => {
+test("a call to another app stops when the caller of the request that made it hangs up, unless withSubject made it", { timeout: 10000 }, async t => {
   const peer = new Map<string, { reached: PromiseWithResolvers<void>; left: PromiseWithResolvers<void>; answer: PromiseWithResolvers<void> }>();
   const { endpoint } = await serveMcp(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
@@ -333,7 +333,7 @@ test("a call to another app stops when the caller of the request that made it ha
     const caller = new AbortController();
     const { kept } = await during(t, headers, async () => {
       const inherited = assert.rejects(wait("the caller"));
-      const kept = [wait("bob", apps.onBehalfOf("bob")), wait("the app", apps.onOwnBehalf())];
+      const kept = [wait("bob", apps.withSubject("bob")), wait("the app", apps.withSubject())];
       await Promise.all([...peer.values()].map(({ reached }) => reached.promise));
       caller.abort();
       await inherited;
@@ -380,7 +380,7 @@ test("a wait for a task and a watch of a read stop between two requests too, whe
   assert.deepEqual(asked.filter(method => method === "tasks/get" || method === "tools/call").toSorted(), ["tasks/get", "tools/call"]);
 });
 
-test("an environment-bound subscription or watch ends with its signed-in request, unless onBehalfOf is used", { timeout: 10000 }, async t => {
+test("an environment-bound subscription or watch ends with its signed-in request, unless withSubject is used", { timeout: 10000 }, async t => {
   const events = new EventsExtension();
   const said = events.registerEvent("roomSaid", { emitOnly: true, inputSchema: z.object({}), payloadSchema: z.object({}) });
   const uri = "orders://summary";
@@ -410,7 +410,7 @@ test("an environment-bound subscription or watch ends with its signed-in request
     await pause(50);
     await said.emit({ eventId: "during", data: {} });
     assert.equal((await first).value.id, "during");
-    const explicit = apps.onBehalfOf("alice").peer.roomSaid.subscribe({}, { since, signal: stop.signal })[Symbol.asyncIterator]();
+    const explicit = apps.withSubject("alice").peer.roomSaid.subscribe({}, { since, signal: stop.signal })[Symbol.asyncIterator]();
     assert.equal((await explicit.next()).value.id, "during");
     return { implicit, explicit, watching: { settled: watching } };
   });
@@ -453,17 +453,18 @@ test("a subscription ends with an error once its caller's identity has expired",
   });
 });
 
-test("holon-serve runs an app's module until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
+test("holon-serve runs an app's module with its arguments until SIGTERM and exits cleanly, and load takes only a module serve can run", { timeout: 10000 }, async t => {
   const root = temporary(t);
   writeFileSync(join(root, "plain.mjs"), "export default {};");
   writeFileSync(join(root, "named.mjs"), "export default { fetch() {} }; export const frontend = 'web';");
   await assert.rejects(load(join(root, "plain.mjs")));
   await assert.rejects(load(join(root, "named.mjs")));
 
-  const { child, origin } = await spawnServe(t, join(import.meta.dirname, "fixtures/app.ts"));
+  const { child, origin } = await spawnServe(t, join(import.meta.dirname, "fixtures/app.ts"), {}, ["--name=legal"]);
   const exited = once(child, "exit");
   assert.equal((await get(origin, "/")).body, "<p>fixture</p>");
   const client = await connectClient(t, `${origin}/mcp`);
+  assert.equal(client.getServerVersion()?.name, "legal");
   const active = new Promise<void>(resolve => client.setNotificationHandler("notifications/events/active", { params: z.any() }, () => resolve()));
   client.request({ method: "events/stream", params: { name: "ticked", arguments: {} } }, z.any()).catch(() => {});
   await active;

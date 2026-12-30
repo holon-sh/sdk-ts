@@ -181,7 +181,7 @@ export function scopedSignal(...signals: (AbortSignal | undefined)[]): AbortSign
 
 export function throwIfScopeEnded(scopeSignal: AbortSignal | undefined, signal?: AbortSignal): void {
   if (scopeSignal?.aborted && !signal?.aborted) {
-    throw new Error("Cannot call an environment-bound dependency after its request has ended without onBehalfOf(...) or onOwnBehalf().");
+    throw new Error("Cannot call an environment-bound dependency after its request has ended without withSubject(...).");
   }
 }
 

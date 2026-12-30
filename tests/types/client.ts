@@ -34,7 +34,7 @@ export const { threads }: { threads: string[] } = await apps.mail.search({ query
 export const refreshed: void = await apps.mail.refresh();
 export const archived: CompleteResult<unknown> = await apps.mail.archive({ id: "1" });
 export const search: ToolCall = apps.mail.search.prepare({ query: "invoices" });
-export const reminder: ToolCall = apps.onOwnBehalf().notes.remind.prepare({ at: "09:00" });
+export const reminder: ToolCall = apps.withSubject().notes.remind.prepare({ at: "09:00" });
 export const listing: ToolCall = apps.mail.tools.prepare({ name: "tasks", arguments: { list: "inbox" } });
 export const recap: ToolCall = apps.notes.tools.prepare({ name: "tasks", arguments: { since: "monday" } });
 export const open: ToolResult<{ open: number }> = await apps.mail.tools.call({ name: "tasks", arguments: { list: "inbox" } });
@@ -55,7 +55,7 @@ void unread;
 const statusSince: string = await apps.mail.status.now({ folder: "inbox" });
 for await (const { data } of apps.mail.status.subscribe({ folder: "inbox" }, { since: statusSince })) data.unread satisfies number;
 
-await apps.onBehalfOf("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });
+await apps.withSubject("ada", { actor: "scheduler" }).mail.search({ query: "invoices" });
 await apps.files.tools.call({ name: "save", arguments: { path: "a.txt" } });
 export const same: typeof apps.mail = await apps.mail;
 export const hosted: SessionClient<Mail> = apps.mail;
@@ -63,7 +63,7 @@ const tools: Tools<Mail> = apps.mail;
 export const found: { threads: string[] } = await tools.search({ query: "invoices" });
 export const names: Record<keyof Tools<Mail>, true> = { search: true, refresh: true, archive: true, status: true };
 export const exporting: Task<{ url: string }> = await apps.reports.exportOrders.start({ store: "sf" }, { elicit: () => ({ action: "accept" }) });
-export const { url }: { url: string } = await apps.onOwnBehalf().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
+export const { url }: { url: string } = await apps.withSubject().reports.exportOrders.task(exporting.id).result({ signal: AbortSignal.timeout(1000) });
 const state: TaskProgress<{ url: string }> = await exporting.status();
 export const progress: string | undefined = state.status === "completed" ? state.value.url : state.status === "cancelled" ? undefined : state.message;
 export const tidied: Task<void> = await apps.reports.tidy.start();
@@ -108,7 +108,9 @@ await apps.mail.tools.call({ name: "send", arguments: {} });
 // @ts-expect-error
 open.resultType === "task";
 // @ts-expect-error
-apps.onOwnBehalf().onOwnBehalf();
+apps.withSubject().withSubject();
+// @ts-expect-error
+apps.withSubject(undefined);
 // @ts-expect-error
 apps.mail.search.prepare(draft);
 // @ts-expect-error
