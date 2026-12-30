@@ -74,12 +74,13 @@ export function environment(name: string, identity?: IdentityOverride, events = 
 
 const unavailable = (name: string, prefix: string) => new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
 
-async function locate(name: string, endpoint: string, signal?: AbortSignal): Promise<string> {
-  const { status, headers, body } = await fetchEndpoint(endpoint, { redirect: "manual", signal });
-  await body?.cancel();
-  const at = headers.get("location");
-  if (status === 307 && at) return at;
-  throw status < 500 ? unavailable(name, `${name.toUpperCase().replaceAll("-", "_")}_MCP_`) : new Error(`Asking where ${name} is: ${status}`);
+async function locate(name: string, endpoint: string | URL, signal?: AbortSignal | null): Promise<string | Response> {
+  const answer = await fetchEndpoint(endpoint, { redirect: "manual", signal });
+  if (answer.status >= 500) return answer;
+  await answer.body?.cancel();
+  const at = answer.headers.get("location");
+  if (answer.status === 307 && at) return at;
+  throw unavailable(name, `${name.toUpperCase().replaceAll("-", "_")}_MCP_`);
 }
 
 export function hostedLink(name: string, session: ToolSession): Extract<Link, { hosted: true }> {
@@ -94,13 +95,14 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
-    const at = resolved.ask ? await locate(name, String(resolved.endpoint), signal) : resolved.endpoint;
-    const transport = new Transport(new URL(at), {
+    const transport = new Transport(new URL(resolved.endpoint), {
       authProvider: resolved.authProvider,
-      fetch: (input, init) => {
+      fetch: async (input, init) => {
+        const at = resolved.ask ? await locate(name, input, init?.signal) : input;
+        if (at instanceof Response) return at;
         const headers = new Headers(init?.headers);
         propagation.inject(context.active(), headers, { set: (carrier, key, value) => carrier.set(key, value) });
-        return (resolved.fetch ?? fetchEndpoint)(input, { ...init, headers });
+        return (resolved.fetch ?? fetchEndpoint)(at, { ...init, headers });
       },
       requestInit: { credentials: "include", redirect: "error", headers: resolved.headers },
     });
