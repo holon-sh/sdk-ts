@@ -1,4 +1,4 @@
-import { App, ask, context, inputRequired, newTaskId, type Accept, type Binding, type Format, type Integer, type Json, type Maximum, type MaxSize, type Minimum, type Sent, type TaskId, type TaskState } from "holon-sh";
+import { App, ask, context, inputRequired, newTaskId, type Accept, type Format, type Integer, type Json, type Maximum, type MaxSize, type Minimum, type Sent, type TaskId, type TaskState } from "holon-sh";
 import { testApp } from "holon-sh/testing";
 
 interface Order {
@@ -59,7 +59,6 @@ export const ticked = app.event({
   now: async (): Promise<number | null> => null,
   poll: async (since): Promise<{ id: number }[]> => [{ id: Number(since ?? 0) }],
 });
-export const binding = app.fn.write((): Binding => ({ env: { DATABASE_URL: "postgres://db" }, egress: [{ host: "db", ports: [5432] }] }));
 interface Run { run_id: TaskId; workflow: string; state: TaskState; region?: string | null }
 declare const save: (run: Run) => Promise<void>;
 declare const find: (id: TaskId) => Promise<Run | null>;

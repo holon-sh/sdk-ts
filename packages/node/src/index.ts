@@ -92,17 +92,11 @@ export type Accept<T extends string> = Constraint<"accept", T>;
 export type MaxSize<N extends number> = Constraint<"maxSize", N>;
 
 /**
- * An outbound TCP destination a bound app may reach.
+ * An outbound TCP destination a bound app may reach, which a `bind` function returns under `egress`.
  *
  * @category Bindings
  */
 export interface EgressDestination { host: string; ports: number[] }
-/**
- * Environment variables and outbound network access returned by a binding provider's bind tool.
- *
- * @category Bindings
- */
-export interface Binding { env?: Record<string, string>; egress?: EgressDestination[] }
 
 /**
  * Constrains a `number` to whole numbers (`"type": "integer"`).
