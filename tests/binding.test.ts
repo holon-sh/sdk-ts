@@ -39,6 +39,20 @@ test("an explicit and an environment-bound call each send a server one request, 
     assert.deepEqual([...authorization], [header]);
   }
   assert.deepEqual(requests, Array(4).fill("tools/call"));
+  const asked: unknown[] = [];
+  process.env.HOLON_APPS_URL = new URL(await listen(t, createServer((req, res) => {
+    asked.push([req.method, req.url, req.headers.authorization, req.headers["x-holon-subject"]]);
+    const status = { "/payments/mcp": 307, "/missing/mcp": 403, "/away/mcp": 503 }[req.url!];
+    if (status) res.writeHead(status, { location: endpoint }).end();
+  }))).origin;
+  process.env.PAYMENTS_MCP_URL = "";
+  authorization.clear();
+  await apps.actAs("alice").payments.tools.call({ name: "get_order", arguments: { id: "f" } });
+  assert.deepEqual([...authorization], [undefined]);
+  for (const [name, refusal] of [["missing", /missing is unavailable/], ["away", { status: 503 }], ["stuck", /timed out/]] as const) {
+    await assert.rejects(createApps(identity, { [name]: null })[name]!.tools.call({ name: "get_order", arguments: { id: "g" } }, { timeout: name === "stuck" ? 50 : 5000 }), refusal);
+  }
+  assert.deepEqual(asked, ["payments", "missing", "away", "stuck"].map(name => ["GET", `/${name}/mcp`, undefined, undefined]));
 });
 
 test("an endpoint binding's OAuth provider discards the credentials its authorization server refuses", { timeout: 10000 }, async t => {
