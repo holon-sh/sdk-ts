@@ -39,6 +39,17 @@ test("an explicit and an environment-bound call each send a server one request, 
     assert.deepEqual([...authorization], [header]);
   }
   assert.deepEqual(requests, Array(4).fill("tools/call"));
+  const asked: unknown[] = [];
+  process.env.HOLON_APPS_URL = new URL(await listen(t, createServer((req, res) => {
+    asked.push([req.method, req.url, req.headers.authorization, req.headers["x-holon-subject"]]);
+    res.writeHead(req.url === "/payments/mcp" ? 307 : 403, { location: endpoint }).end();
+  }))).origin;
+  process.env.PAYMENTS_MCP_URL = "";
+  authorization.clear();
+  await apps.actAs("alice").payments.tools.call({ name: "get_order", arguments: { id: "f" } });
+  assert.deepEqual([...authorization], [undefined]);
+  await assert.rejects(createApps(identity, { missing: null }).missing.tools.call({ name: "get_order", arguments: { id: "g" } }), /missing is unavailable/);
+  assert.deepEqual(asked, [["GET", "/payments/mcp", undefined, undefined], ["GET", "/missing/mcp", undefined, undefined]]);
 });
 
 test("an endpoint binding's OAuth provider discards the credentials its authorization server refuses", { timeout: 10000 }, async t => {

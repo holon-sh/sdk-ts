@@ -94,7 +94,7 @@ export interface ToolSession {
 /**
  * Makes the `apps` that a generated `#holon-sh` module exports. Each app's address comes from the environment, as
  * `<NAME>_MCP_URL` with an optional bearer token in `<NAME>_MCP_TOKEN`, where `NAME` is its name in capitals with `_` for
- * `-`. Holon sets them.
+ * `-`. Holon sets them for the apps that the project requires, and `requires` can name any other app of the session too.
  *
  * @category Connecting
  */

@@ -12,7 +12,7 @@ export interface Connection {
 }
 
 export type IdentityOverride = { kind: "user"; subject: string; actor?: string } | { kind: "app" };
-export type Endpoint = EndpointBinding & { scopeSignal?: AbortSignal; callSignal?: AbortSignal; headers?: CallOptions["headers"] };
+export type Endpoint = EndpointBinding & { ask?: boolean; scopeSignal?: AbortSignal; callSignal?: AbortSignal; headers?: CallOptions["headers"] };
 type Session = <T>(options: CallOptions | undefined, run: (client: ToolSession, options: CallOptions, connection?: Connection) => Promise<T>, tasks?: ClientExtension) => Promise<T>;
 
 export interface EndpointLink {
@@ -64,11 +64,22 @@ export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
   const prefix = `${name.toUpperCase().replaceAll("-", "_")}_MCP_`;
   const direct = process.env[`${prefix}URL`];
-  if (!direct) throw new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
-  const holon = events ? process.env.HOLON_APPS_URL : undefined;
-  const endpoint = holon ? `${holon.replace(/\/$/, "")}/${name}/mcp` : direct;
+  const apps = process.env.HOLON_APPS_URL;
+  const holon = apps && (events || !direct) ? `${apps.replace(/\/$/, "")}/${encodeURIComponent(name)}/mcp` : undefined;
+  const endpoint = holon ?? direct;
+  if (!endpoint) throw unavailable(name, prefix);
   const token = holon ? undefined : process.env[`${prefix}TOKEN`];
-  return { endpoint, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
+  return { endpoint, ask: !direct && !events, ...peerAccess(identity), ...(token && { authProvider: { token: async () => token } }) };
+}
+
+const unavailable = (name: string, prefix: string) => new Error(`Dependency ${name} is unavailable (${prefix}URL). Provide a binding or set the environment variable.`);
+
+async function locate(name: string, endpoint: string, signal?: AbortSignal): Promise<string> {
+  const { status, headers, body } = await fetchEndpoint(endpoint, { redirect: "manual", signal });
+  await body?.cancel();
+  const at = headers.get("location");
+  if (status === 307 && at) return at;
+  throw status < 500 ? unavailable(name, `${name.toUpperCase().replaceAll("-", "_")}_MCP_`) : new Error(`Asking where ${name} is: ${status}`);
 }
 
 export function hostedLink(name: string, session: ToolSession): Extract<Link, { hosted: true }> {
@@ -83,7 +94,8 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
       { name: identity.name, version: identity.version },
       { capabilities: { elicitation: { form: {}, url: {} } }, extensions: extension ? [filesExtension, extension] : [filesExtension], jsonSchemaValidator: schemas, openTelemetry: true },
     );
-    const transport = new Transport(new URL(resolved.endpoint), {
+    const at = resolved.ask ? await locate(name, String(resolved.endpoint), signal) : resolved.endpoint;
+    const transport = new Transport(new URL(at), {
       authProvider: resolved.authProvider,
       fetch: (input, init) => {
         const headers = new Headers(init?.headers);
