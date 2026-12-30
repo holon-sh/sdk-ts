@@ -206,15 +206,21 @@ test("a returned file is embedded in the result, and its caller takes it out as 
 
 test("a returned raster image is sent as image content, and downloads reads images and audio", async t => {
   const client = await openApp(t, album);
-  for (const type of ["image/png", "image/jpeg", "image/gif", "image/webp"]) {
-    const named = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "shot.png", { type }) } });
+  for (const [sent, expected] of [
+    ["image/png", "image/png"],
+    ["image/png; charset=binary", "image/png"],
+    ["image/jpeg", "image/jpeg"],
+    ["image/gif", "image/gif"],
+    ["image/webp", "image/webp"],
+  ] as const) {
+    const named = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "shot.png", { type: sent }) } });
     assert.deepEqual(named.content, [
-      { type: "text", text: `shot.png (${type}, 3 bytes)` },
-      { type: "image", mimeType: type, data: btoa("raw"), _meta: { "sh.holon/name": "shot.png" } },
+      { type: "text", text: `shot.png (${expected}, 3 bytes)` },
+      { type: "image", mimeType: expected, data: btoa("raw"), _meta: { "sh.holon/name": "shot.png" } },
     ]);
-    const got = await client.call(copy, { file: new File(["raw"], "shot.png", { type }) });
+    const got = await client.call(copy, { file: new File(["raw"], "shot.png", { type: sent }) });
     assert.ok(got instanceof File);
-    assert.deepEqual([got.name, got.type, await got.text()], ["shot.png", type, "raw"]);
+    assert.deepEqual([got.name, got.type, await got.text()], ["shot.png", expected, "raw"]);
   }
   const unnamed = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "", { type: "image/png" }) } });
   assert.deepEqual(unnamed.content, [

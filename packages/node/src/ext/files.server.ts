@@ -97,7 +97,7 @@ export async function embedded(file: File): Promise<CallToolResult> {
   const name = baseName(file.name);
   const label = name || "file";
   const mimeType = file.type || "application/octet-stream";
-  const media = mimeType.trim().toLowerCase();
+  const media = mimeType.split(";")[0]!.trim().toLowerCase();
   const data = bytes.toString("base64");
   const isImage = IMAGES.has(media);
   const shown = isImage ? media : mimeType;
