@@ -4,8 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { McpServer, CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { downloads } from "holon-sh";
-import { createApps, bindApps, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
+import { createApps, bindApps, downloads, type CompleteResult, type OwnApp, type SessionClient, type ToolSession } from "holon-sh/runtime";
 import { environment, serve } from "./helpers.ts";
 
 const answering = (answer: (params: { name: string; cursor?: string }) => object): typeof fetch => async (_input, init) => {

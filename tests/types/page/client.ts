@@ -1,5 +1,5 @@
 import type { File } from "holon-sh";
-import { bindApps, type ToolSession } from "holon-sh/runtime";
+import { bindApps, downloads, type ToolSession } from "holon-sh/runtime";
 
 declare const session: ToolSession;
 const mail = {
@@ -18,7 +18,8 @@ export const uploaded: File = new globalThis.File(["ok"], "ok.txt");
 await hosted.search({ query: "invoices" });
 await remote.search({ query: "invoices" });
 await remote.tools.list();
-await bare.tools.call({ name: "search", arguments: {} });
+const called = await bare.tools.call({ name: "search", arguments: {} });
+export const downloaded: File[] = called.resultType === "complete" ? downloads(called) : [];
 hosted.tools.prepare({ name: "search", arguments: { query: "invoices" } });
 
 for await (const found of remote.search.watch({ query: "invoices" }, { signal: AbortSignal.timeout(1000) })) console.log(found);
