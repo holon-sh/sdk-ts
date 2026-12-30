@@ -2,7 +2,7 @@
 // https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md
 import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/server";
 import type { CallToolResult, ClientCapabilities, JsonSchemaType, ListToolsResult, ServerContext, ServerExtension, Tool } from "@modelcontextprotocol/server";
-import { baseName, EXTENSION, type FileInput, type FileRules } from "./files.shared.js";
+import { baseName, EXTENSION, NAME_META, type FileInput, type FileRules } from "./files.shared.js";
 
 function declares({ mcpReq }: ServerContext): boolean {
   const envelope: { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } = mcpReq.envelope ?? {};
@@ -89,13 +89,22 @@ export function unread({ name, mimeType, size }: FileInput): File {
 export const received = ({ name, mimeType, data }: FileInput): File =>
   new globalThis.File([Buffer.from(data ?? "", "base64")], baseName(name) ?? "", { type: mimeType });
 
+const IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
 export async function embedded(file: File): Promise<CallToolResult> {
   const bytes = Buffer.from(await file.arrayBuffer());
   if (bytes.length !== file.size) throw new Error(`the file holds ${bytes.length} bytes, not its size of ${file.size}`);
-  const label = file.name || "file";
+  const name = baseName(file.name);
+  const label = name || "file";
   const mimeType = file.type || "application/octet-stream";
+  const media = mimeType.trim().toLowerCase();
+  const data = bytes.toString("base64");
+  const isImage = IMAGES.has(media);
+  const shown = isImage ? media : mimeType;
   return { content: [
-    { type: "text", text: `${label} (${mimeType}, ${bytes.length} bytes)` },
-    { type: "resource", resource: { uri: `file:///${encodeURIComponent(label)}`, mimeType, blob: bytes.toString("base64") } },
+    { type: "text", text: `${label} (${shown}, ${bytes.length} bytes)` },
+    isImage
+      ? { type: "image", mimeType: media, data, ...(name && { _meta: { [NAME_META]: name } }) }
+      : { type: "resource", resource: { uri: `file:///${encodeURIComponent(label)}`, mimeType, blob: data } },
   ] };
 }

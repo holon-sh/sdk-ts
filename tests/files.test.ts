@@ -204,6 +204,46 @@ test("a returned file is embedded in the result, and its caller takes it out as 
   await assert.rejects(client.call(print, { bytes: 0 }), /print failed\. The app's logs have the cause/);
 });
 
+test("a returned raster image is sent as image content, and downloads reads images and audio", async t => {
+  const client = await openApp(t, album);
+  for (const type of ["image/png", "image/jpeg", "image/gif", "image/webp"]) {
+    const named = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "shot.png", { type }) } });
+    assert.deepEqual(named.content, [
+      { type: "text", text: `shot.png (${type}, 3 bytes)` },
+      { type: "image", mimeType: type, data: btoa("raw"), _meta: { "sh.holon/name": "shot.png" } },
+    ]);
+    const got = await client.call(copy, { file: new File(["raw"], "shot.png", { type }) });
+    assert.ok(got instanceof File);
+    assert.deepEqual([got.name, got.type, await got.text()], ["shot.png", type, "raw"]);
+  }
+  const unnamed = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "", { type: "image/png" }) } });
+  assert.deepEqual(unnamed.content, [
+    { type: "text", text: "file (image/png, 3 bytes)" },
+    { type: "image", mimeType: "image/png", data: btoa("raw") },
+  ]);
+  const [unnamedFile] = downloads(unnamed as CallToolResult);
+  assert.deepEqual([unnamedFile!.name, unnamedFile!.type, await unnamedFile!.text()], ["", "image/png", "raw"]);
+
+  const svg = await client.tools.call({ name: "copy", arguments: { file: new File(["<svg/>"], "diagram.svg", { type: "image/svg+xml" }) } });
+  assert.deepEqual(svg.content, [
+    { type: "text", text: "diagram.svg (image/svg+xml, 6 bytes)" },
+    { type: "resource", resource: { uri: "file:///diagram.svg", mimeType: "image/svg+xml", blob: btoa("<svg/>") } },
+  ]);
+
+  const found = downloads({
+    content: [
+      { type: "image", mimeType: "image/png", data: btoa("png") },
+      { type: "image", mimeType: "image/webp", data: btoa("webp"), _meta: { "sh.holon/name": "../../shot.webp" } },
+      { type: "image", mimeType: "image/gif", data: "", _meta: { "sh.holon/name": 123 } },
+      { type: "audio", mimeType: "audio/mpeg", data: btoa("ID3"), _meta: { "sh.holon/name": "clip.mp3" } },
+    ],
+  });
+  assert.deepEqual(
+    await Promise.all(found.map(async file => [file.name, file.type, await file.text()])),
+    [["", "image/png", "png"], ["shot.webp", "image/webp", "webp"], ["", "image/gif", ""], ["clip.mp3", "audio/mpeg", "ID3"]],
+  );
+});
+
 test("an app takes the most bytes of files that one of its functions declares, beside the other arguments, and no more", async t => {
   const connected = await connectClient(t, `${await start(t, { default: album })}/mcp`);
   assert.deepEqual(connected.getServerCapabilities()?.extensions?.[EXTENSION], { maxInlineBytes: 6_000_000 });
