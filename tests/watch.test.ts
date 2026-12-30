@@ -220,15 +220,15 @@ test("a watch reads again after each reconnect and once a minute, and goes on wh
 });
 
 const board = new App({ name: "com.example/board", version: "1.0.0", description: "A board" });
-const { shop: dependency, asApp } = createApps({ name: "board", version: "1" }, { shop: contract });
+const { shop: dependency, withSubject } = createApps({ name: "board", version: "1" }, { shop: contract });
 const shown: string[] = [];
 let opened: Promise<void>[] = [];
 
 /** Open the board. */
 const open = board.fn.read(async (): Promise<void> => {
   opened = [
-    assert.rejects(keep(dependency.total.watch(), shown, count => `caller ${count}`), /after its request has ended without actAs/),
-    keep(asApp().shop.total.watch({}, { signal: AbortSignal.timeout(2000) }), shown, count => `app ${count}`),
+    assert.rejects(keep(dependency.total.watch(), shown, count => `caller ${count}`), /after its request has ended without withSubject/),
+    keep(withSubject().shop.total.watch({}, { signal: AbortSignal.timeout(2000) }), shown, count => `app ${count}`),
   ];
   await until(() => shown.length === 2, "the first answers");
 });

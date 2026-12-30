@@ -246,7 +246,7 @@ type Input<P> = {} extends P ? [input?: P] : [input: P];
  * An event that another app declared with `app.event`, as `apps.<app>.<event>`.
  *
  * ```ts
- * const { order_placed } = apps.asApp().shop;
+ * const { order_placed } = apps.withSubject().shop;
  * const since = loadCursor() ?? (await order_placed.now({ store: "main" }));
  * for await (const event of order_placed.subscribe({ store: "main" }, { since })) {
  *   console.log(event.data.item);
@@ -371,7 +371,7 @@ export interface Startable<I, O> {
  * What a function declared with `app.fn.read` has beside its call.
  *
  * ```ts
- * for await (const { cents } of apps.asApp().shop.price_of.watch({ item: "tea" }, { signal })) console.log(cents);
+ * for await (const { cents } of apps.withSubject().shop.price_of.watch({ item: "tea" }, { signal })) console.log(cents);
  * ```
  *
  * @category Watching and events
@@ -476,8 +476,8 @@ export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<
  *
  * A call made while the app answers a request carries that request's caller: the called app sees the same person, and this
  * app as its `caller`. That lasts until the request ends, and no longer than its identity, which Holon issues for five
- * minutes. After that, and outside a request, such as on a timer, a call throws unless it says whom it is for, with `actAs`
- * or `asApp`.
+ * minutes. After that, and outside a request, such as on a timer, a call throws unless it says whom it is for, with
+ * `withSubject`.
  *
  * @category Calling other apps
  */
@@ -487,14 +487,13 @@ export type HolonApps<Apps> = Apps & {
    * `principal.subject` that the app read from an earlier request of theirs. Never take it from an argument.
    *
    * ```ts
-   * for (const subject of subscribers) await apps.actAs(subject).crm.list_accounts();
+   * for (const subject of subscribers) await apps.withSubject(subject).crm.list_accounts();
    * ```
    *
    * `actor` names another app to make the call for, one that lets this app act for it with `mayAct` in its `server.json`.
+   *
+   * With no argument, they call as this app itself, for nobody: outside a request, such as to watch or subscribe in the
+   * background, and inside one, for an answer that is the same for everyone or work that goes on after the request.
    */
-  readonly actAs: (subject: string, options?: { actor?: string }) => Apps;
-  /**
-   * The same clients, calling as this app itself, for nobody. Watch and subscribe in the background with these.
-   */
-  readonly asApp: () => Apps;
+  readonly withSubject: { (): Apps; (subject: string, options?: { actor?: string }): Apps };
 };

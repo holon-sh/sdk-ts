@@ -107,13 +107,14 @@ export function createApps<const R extends Contracts, O extends string = never>(
     return apps;
   };
   return Object.freeze(Object.assign(clients(), {
-    actAs: (subject: string, options?: { actor?: string }) => {
+    withSubject: (...args: [subject?: string, options?: { actor?: string }]) => {
+      if (!args.length) return Object.freeze(clients({ kind: "app" }));
+      const [subject, options] = args;
       const trimmed = typeof subject === "string" ? subject.trim() : "";
-      if (!trimmed) throw new TypeError("actAs requires a non-empty subject");
+      if (!trimmed) throw new TypeError("withSubject requires a non-empty subject, or no argument at all");
       const rawActor = options?.actor?.trim();
       return Object.freeze(clients({ kind: "user", subject: trimmed, actor: rawActor && rawActor !== own ? rawActor : undefined }));
     },
-    asApp: () => Object.freeze(clients({ kind: "app" })),
   })) as ReturnType<typeof createApps<R, O>>;
 }
 
