@@ -67,8 +67,8 @@ export interface RequestContext {
   /** The person the request acts for, or `null` when nobody is signed in. */
   principal: Principal | null;
   /**
-   * The app that made the request, or `null` when no app did. It is also `null` when an app that declares
-   * `reach: "person"` acts for the person, with `withSubject`, on an app that it does not require. Then `principal.actor` names it.
+   * The app that made the request, or `null` when no app did. It is also `null` when an app acts for a person,
+   * with `withSubject`, on an app that it does not require. Then `principal.actor` names it.
    */
   caller: Caller | null;
   /** The address that the request came in at, such as `https://shop.example.com`, or `null` without HTTP. */
