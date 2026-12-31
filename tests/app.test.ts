@@ -720,7 +720,6 @@ test("an app answers initialize with exactly what it declares", async t => {
       { name: "CONNECTION_LIMIT", default: "30" },
     ],
     egress: [{ host: "{DATABASE_HOST}", ports: [5432, 6432] }],
-    reach: "person",
     requires: { orders: {}, audit: { mayAct: true }, hf: { url: "https://huggingface.co/mcp" }, billing: { name: "io.github.acme/billing", version: "1.2.0" } },
     bindings: ["postgres"],
     wellKnown: ["oauth-protected-resource"],

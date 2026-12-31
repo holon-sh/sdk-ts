@@ -471,8 +471,6 @@ export interface AppConfig extends Implementation, McpServerOptions {
    * the app may reach any public host, and with `[]` none.
    */
   egress?: EgressDestination[];
-  /** `"person"` to ask each person to let the app act as them on any app they can use, not only on those it requires. */
-  reach?: "person";
   /**
    * The apps that this one calls, by the name that `#holon-sh` gives their clients: `{}` for an app of the project or the
    * installation, a `name` and `version` of the MCP Registry, or the `url` of an MCP server. One with `mayAct` may make
@@ -837,11 +835,11 @@ export class App implements McpHttpHandler {
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
   /** @param config - What the app is and needs. */
-  constructor({ name, version, description, title, websiteUrl, icons, settings, egress, reach, requires, bindings, wellKnown, page: shown, extensions = [], setup, handler: serving = {}, requestState, ...options }: AppConfig) {
+  constructor({ name, version, description, title, websiteUrl, icons, settings, egress, requires, bindings, wellKnown, page: shown, extensions = [], setup, handler: serving = {}, requestState, ...options }: AppConfig) {
     const identity = { name, version, description, title, websiteUrl, icons };
     const missing = (["name", "version", "description"] as const).filter(key => !identity[key]?.trim());
     if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...)`);
-    const needs = wire({ settings, egress, reach, requires, bindings, wellKnown }) as JSONObject;
+    const needs = wire({ settings, egress, requires, bindings, wellKnown }) as JSONObject;
     const needing: ServerExtension[] = Object.keys(needs).length ? [{ id: "sh.holon/app", setup: ctx => ctx.capability(needs) }] : [];
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
