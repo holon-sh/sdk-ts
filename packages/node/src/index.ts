@@ -46,7 +46,7 @@ import { embedded, filesExtension, received, refusal, unread } from "./ext/files
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
-import { checkCall, refuse, runAs, type Effect } from "./holder.js";
+import { reading, refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
@@ -264,8 +264,8 @@ interface Options<Out> {
 /** @inline */
 interface WriteOptions<Out, D extends boolean = true> extends Options<Out> {
   /**
-   * Whether the function may delete or overwrite something. Clients may ask the person first, and a function that is not
-   * itself destructive cannot call it.
+   * Whether the function may delete or overwrite something. Clients may ask the person first, and `holon check` refuses a
+   * function that is not itself destructive and calls it.
    *
    * @defaultValue `true`
    */
@@ -320,7 +320,7 @@ interface WriteFn {
 export interface FnDeclarator extends WriteFn {
   /**
    * Declares a function that changes nothing. Callers can also watch it, which gives them its answer again whenever that
-   * changes. A read that calls a write of the app, or of another app, fails.
+   * changes. `holon check` refuses a read that calls a write of the app, or of another app.
    *
    * @param run Takes the function's input, one object, and returns its result.
    * @returns The function, which the app's own code can call like any other.
@@ -648,6 +648,18 @@ function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
   return { given, check, schema: fromJsonSchema<Record<string, unknown>>(listed(inputSchema) ?? { type: "object", properties: {}, additionalProperties: false }, explaining) };
 }
 
+/** Calls `run`, and `changed` once it has ended, however it ends, unless it is a read or runs for one. */
+function telling<T>(effect: Effect, run: () => T, changed: () => void): T {
+  if (effect === "read" || reading.getStore()) return run();
+  let returned: T | undefined;
+  try {
+    returned = run();
+    return (returned instanceof Promise ? returned.finally(changed) : returned) as T;
+  } finally {
+    if (!(returned instanceof Promise)) changed();
+  }
+}
+
 /** What makes a tool. */
 interface Made {
   readonly name: string;
@@ -677,17 +689,18 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
     const wired = await output!["~standard"].validate(wire(declaredOnly(value ? { result: returned } : returned, outputSchema) ?? null));
     if (wired.issues) throw new Error(`${name} returned a value its signature does not describe: ${wired.issues[0]?.message}`);
     const sent = value ? wired.value.result : wired.value;
-    const said = blocks(content ? await runAs(`${name}'s content`, "read", () => content(structuredClone(sent))) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
+    const said = blocks(content ? await content(structuredClone(sent)) : typeof sent === "string" ? sent : (JSON.stringify(sent) ?? []));
     if (!isCallToolResult({ content: said })) throw new Error(`${name}'s content returned what is not text or MCP content blocks`);
     return { structuredContent: wired.value, content: said };
   };
-  const answers = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
+  const answer = async (input: unknown, ...found: Job[]): Promise<CallToolResult> => {
     context().signal.throwIfAborted();
     const args = [...given(input, received), ...found];
-    const returned = await runAs(name, effect, async () => run(...args), changed);
+    const returned = await telling(effect, async () => run(...args), changed);
     const result = await render(returned);
     return told ? told(returned as Job, result) : result;
   };
+  const answers: typeof answer = (...given) => reading.run(effect === "read", () => answer(...given));
   const checked = async (input: unknown): Promise<unknown> => {
     const read = await schema["~standard"].validate(input);
     if (read.issues) throw new ToolError(`Input validation error: Invalid arguments for tool ${name}: ${read.issues[0]?.message}`);
@@ -709,7 +722,7 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
       check(input);
       const confirming = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
       if (confirming && confirming.kind === "elicit" && confirming.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
-      const askedFor = confirm ? await withContext(raw, () => runAs(`${name}'s confirm`, "read", () => confirm(...given(structuredClone(input), unread)))) : null;
+      const askedFor = confirm ? await withContext(raw, () => confirm(...given(structuredClone(input), unread))) : null;
       if (askedFor === undefined) throw new Error(`${name}'s confirm returned nothing; return the question, or null to ask nothing`);
       if (askedFor !== null) {
         const asked = typeof askedFor === "string" ? ask(askedFor) : askedFor;
@@ -742,13 +755,13 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         check(args);
         const input = given(args, received);
         if (cursor === null) {
-          const position = await runAs(`${name}'s now`, "read", async () => now(...input));
+          const position = await now(...input);
           if (position == null || position === "") return { events: [], cursor: START, hasMore: false };
           if (!isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; a cursor is text, a whole number, or null`);
           return { events: [], cursor: String(position), hasMore: false };
         }
         const since = cursor === START ? null : cursor;
-        const rows = await runAs(name, "read", async () => poll(...input, since));
+        const rows = await reading.run(true, async () => poll(...input, since));
         if (!Array.isArray(rows)) throw new Error(`${name}'s poll must return an array of rows`);
         const hasMore = maxEvents !== undefined && rows.length > maxEvents;
         const page = rows.slice(0, maxEvents);
@@ -883,8 +896,7 @@ export class App implements McpHttpHandler {
       const [name, signature] = signatureHere();
       const direct = (...args: unknown[]): unknown => {
         if (options.confirm) refuse(`${name} asks its caller first, so it runs only as a tool call`);
-        checkCall(name, effect);
-        return runAs(name, effect, () => run(...args), this.changed);
+        return telling(effect, () => run(...args), this.changed);
       };
       Object.defineProperty(direct, "name", { value: name });
       const offered = offer(direct, { name, effect, options, signature, run, ...as?.(name) });

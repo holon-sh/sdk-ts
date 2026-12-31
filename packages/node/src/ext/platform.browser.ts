@@ -15,8 +15,6 @@ export async function encodeFile(file: Blob): Promise<Pick<FileInput, "digest" |
   return { digest: value ? { algorithm: "sha-256", value } : undefined, data: toBase64(bytes) || undefined };
 }
 
-export function checkCall(): void {}
-
 export const peerAccess = (): {} => ({});
 
 export function fetchEndpoint(input: string | URL | Request, init?: RequestInit): Promise<Response> {
