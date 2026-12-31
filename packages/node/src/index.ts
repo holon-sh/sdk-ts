@@ -46,7 +46,7 @@ import { embedded, filesExtension, received, refusal, unread } from "./ext/files
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { tasksExtension } from "./ext/tasks.server.js";
 import { crashed, failure, indented, wire } from "./failures.js";
-import { reading, refuse, type Effect } from "./holder.js";
+import { refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
@@ -648,9 +648,9 @@ function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
   return { given, check, schema: fromJsonSchema<Record<string, unknown>>(listed(inputSchema) ?? { type: "object", properties: {}, additionalProperties: false }, explaining) };
 }
 
-/** Calls `run`, and `changed` once it has ended, however it ends, unless it is a read or runs for one. */
+/** Calls `run`, and `changed` once it has ended, however it ends, unless it is a read. */
 function telling<T>(effect: Effect, run: () => T, changed: () => void): T {
-  if (effect === "read" || reading.getStore()) return run();
+  if (effect === "read") return run();
   let returned: T | undefined;
   try {
     returned = run();
@@ -700,7 +700,6 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
     const result = await render(returned);
     return told ? told(returned as Job, result) : result;
   };
-  const answers: typeof answer = (...given) => reading.run(effect === "read", () => answer(...given));
   const checked = async (input: unknown): Promise<unknown> => {
     const read = await schema["~standard"].validate(input);
     if (read.issues) throw new ToolError(`Input validation error: Invalid arguments for tool ${name}: ${read.issues[0]?.message}`);
@@ -718,7 +717,7 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
   };
   const register = (server: McpServer) => void server.registerTool(name, config, (input: unknown, raw: ServerContext) => withContext(raw, async () => {
     try {
-      if (answering) return shows("form", raw, server) ? await answering(input, raw) : await answers(await checked(input));
+      if (answering) return shows("form", raw, server) ? await answering(input, raw) : await answer(await checked(input));
       check(input);
       const confirming = confirm && inputResponse(raw.mcpReq.inputResponses, "confirm");
       if (confirming && confirming.kind === "elicit" && confirming.action !== "accept") return failure(`${name} was not confirmed, so it did nothing.`);
@@ -730,12 +729,12 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
         const settled = await confirmed(name, input, asked, Boolean(confirming && confirming.kind === "elicit"), raw, server);
         if (settled !== true) return settled;
       }
-      return await answers(input);
+      return await answer(input);
     } catch (error) {
       return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
     }
   }));
-  return { name, signature, jobs, render, call: async (input, job) => answers(await checked(input), job), register };
+  return { name, signature, jobs, render, call: async (input, job) => answer(await checked(input), job), register };
 }
 
 function registerEvent(name: string, spec: EventDeclaration, signature: Signature, events: EventsExtension): void {
@@ -755,13 +754,13 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         check(args);
         const input = given(args, received);
         if (cursor === null) {
-          const position = await reading.run(true, async () => now(...input));
+          const position = await now(...input);
           if (position == null || position === "") return { events: [], cursor: START, hasMore: false };
           if (!isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; a cursor is text, a whole number, or null`);
           return { events: [], cursor: String(position), hasMore: false };
         }
         const since = cursor === START ? null : cursor;
-        const rows = await reading.run(true, async () => poll(...input, since));
+        const rows = await poll(...input, since);
         if (!Array.isArray(rows)) throw new Error(`${name}'s poll must return an array of rows`);
         const hasMore = maxEvents !== undefined && rows.length > maxEvents;
         const page = rows.slice(0, maxEvents);

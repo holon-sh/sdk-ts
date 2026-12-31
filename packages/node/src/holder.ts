@@ -18,9 +18,6 @@ export const sharedStorage = <T>(name: string): AsyncLocalStorage<T> => (globals
 export const holder: AsyncLocalStorage<Answering> = sharedStorage("holon.request");
 export type Effect = "read" | "write" | "destructive";
 
-/** Whether the app answers a read. What it calls tells nobody, or a watch of it would never rest. */
-export const reading: AsyncLocalStorage<boolean> = sharedStorage("holon.reading");
-
 export function refuse(why: string, Thrown: new (why: string) => Error = Error): never {
   console.error(why);
   throw new Thrown(why);
