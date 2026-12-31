@@ -19,7 +19,7 @@ import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CallError, CHANGES, FN_ERROR_PROBLEM, readHolonProblem, TAKEN, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CallError, CHANGES, FN_ERROR_PROBLEM, readHolonProblem, TAKEN, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Task, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { downloads } from "./ext/files.shared.js";
@@ -227,7 +227,7 @@ function tools(link: Link, contract: Contract | null) {
     if (isProtocolError(error, -32602)) {
       const problem = readHolonProblem(error.data);
       if (problem?.type === FN_ERROR_PROBLEM) {
-        const tool = /^([^:]+):/.exec(taskId)?.[1] ?? toolName ?? `tasks/${method}`;
+        const tool = toolName ?? /^([^:]+):/.exec(taskId)?.[1] ?? `tasks/${method}`;
         throw new CallError(name, tool, {
           resultType: "complete",
           isError: true,
@@ -258,13 +258,11 @@ function tools(link: Link, contract: Contract | null) {
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
-    const task = !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
-      link,
-      tasksOf(link, toolName),
-      toolName,
-      id,
-      result => (expectOutput(result.structuredContent), returned(result)),
-    ));
+    let task: ((id: string) => Task<unknown>) | undefined;
+    if (!link.hosted && contract?.tasks?.[toolName]) {
+      const bound = tasksOf(link, toolName);
+      task = id => taskHandle(link, bound, toolName, id, result => (expectOutput(result.structuredContent), returned(result)));
+    }
     const start = (input: Record<string, unknown> = {}, options?: ToolCallOptions) => invoke({ name: toolName, arguments: input }, options, Boolean(task));
     const run = async (input?: Record<string, unknown>, options?: ToolCallOptions) => {
       const result = await start(input, options);

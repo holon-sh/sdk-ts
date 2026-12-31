@@ -45,7 +45,7 @@ import { context, getContext, withContext, type AddressClaims, type Caller, type
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { tasksExtension } from "./ext/tasks.server.js";
-import { classify, failure, fnErrorData, indented, wire } from "./failures.js";
+import { classify, failure, fnErrorData, safeInspect, wire } from "./failures.js";
 import { refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
@@ -982,7 +982,7 @@ export class App implements McpHttpHandler {
     this.fn = Object.freeze(Object.assign(declareFn.bind(undefined, false), { read: declareFn.bind(undefined, true), write: declareFn.bind(undefined, false) })) as FnDeclarator;
     this.task = declareTask as unknown as TaskDeclarator;
     this.event = declareEvent as EventDeclarator;
-    const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
+    const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${safeInspect(error)}`), ...serving, ...raised });
     const handlers: [McpHttpHandler, ...McpHttpHandler[]] = [served()];
     ({ notify: this.notify, bus: this.bus } = handlers[0]);
     this.close = async () => void await Promise.all(handlers.map(handler => handler.close()));

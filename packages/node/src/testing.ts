@@ -110,9 +110,9 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       asked = message;
       return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
     };
-    const mismatch = () => asked !== confirm
-      ? `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`
-      : undefined;
+    const checkMismatch = (cause?: unknown) => {
+      if (asked !== confirm) throw new Error(`${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`, cause === undefined ? undefined : { cause });
+    };
     let result: CompleteResult<unknown>;
     try {
       const started = await client.tasks.start({ name, arguments: input }, options);
@@ -124,14 +124,10 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
         result = started;
       }
     } catch (error) {
-      if (error instanceof CallError) {
-        const unexpected = mismatch();
-        if (unexpected && (asked !== undefined || error.result.resultType === "input_required")) throw new Error(unexpected, { cause: error });
-      }
+      if (error instanceof CallError && (asked !== undefined || error.result.resultType === "input_required")) checkMismatch(error);
       throw error;
     }
-    const unexpected = mismatch();
-    if (unexpected) throw new Error(unexpected);
+    checkMismatch();
     if (signature?.file) return downloads(result)[0];
     return signature?.value ? (result.structuredContent as { result?: unknown }).result : signature?.outputSchema && result.structuredContent;
   };

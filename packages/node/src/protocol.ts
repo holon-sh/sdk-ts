@@ -107,7 +107,7 @@ export type DetailedTask = TaskFields & (
  */
 export type CreateTaskResult = TaskFields & { resultType: "task"; status: DetailedTask["status"] };
 
-export const HOLON_PROBLEM_PREFIX = "https://holonlabs.ai/problems/";
+const HOLON_PROBLEM_PREFIX = "https://holonlabs.ai/problems/";
 export const FN_ERROR_PROBLEM: string = `${HOLON_PROBLEM_PREFIX}fn-error`;
 
 export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);

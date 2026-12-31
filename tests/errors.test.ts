@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { ProtocolError } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -154,9 +154,29 @@ test("FnError and CallError exports are identical across entrypoints and disjoin
   assert.deepEqual([callError.app, callError.tool, callError.cancelled, callError.data], ["shop", "price_of", false, undefined]);
 });
 
-test("FnError logs cause server-side without leaking it on the wire, and non-object data is reclassified as -32603", async t => {
+function spyLogs(t: TestContext) {
   const warned = t.mock.method(console, "warn", () => {});
   const errored = t.mock.method(console, "error", () => {});
+  return {
+    warned,
+    errored,
+    reset() {
+      warned.mock.resetCalls();
+      errored.mock.resetCalls();
+    },
+  };
+}
+
+function isRedactedCrash(error: unknown, name: string): boolean {
+  return ProtocolError.isInstance(error)
+    && !(error instanceof CallError)
+    && error.code === -32603
+    && error.data === undefined
+    && new RegExp(`^${name} failed\\. The app's logs have the cause, under [0-9a-f-]{36}\\.$`).test(error.message);
+}
+
+test("FnError logs cause server-side without leaking it on the wire, and non-object data is reclassified as -32603", async t => {
+  const { warned, errored, reset } = spyLogs(t);
   const client = await openApp(t, app);
 
   await assert.rejects(client.call(refuseWithCause), error => {
@@ -184,8 +204,7 @@ test("FnError logs cause server-side without leaking it on the wire, and non-obj
     [{ nested: new CustomData() }, { nested: { code: "custom", count: 2 } }],
   ] as const) {
     badData = data;
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
+    reset();
     await assert.rejects(client.call(refuseWithData), error => {
       assert.ok(error instanceof CallError);
       assert.equal(error.message, "Should not leak.");
@@ -196,6 +215,10 @@ test("FnError logs cause server-side without leaking it on the wire, and non-obj
     assert.equal(errored.mock.callCount(), 0);
   }
 
+  const deepError = (depth: number): never => {
+    if (depth > 0) return deepError(depth - 1);
+    throw new Error("deep-tojson-failure");
+  };
   const invalidDataCases: unknown[] = [
     [1, 2],
     "text",
@@ -213,20 +236,16 @@ test("FnError logs cause server-side without leaking it on the wire, and non-obj
     { nested: new Map([["k", "v"]]) },
     { fn: () => {} },
     { sym: Symbol("s") },
-    { arr: [() => {}] },
-    { arr: [Symbol("s")] },
+    { arr: [undefined] },
     { toJSON() { throw Object.create(null); } },
     { toJSON() { throw { get toString() { throw new Error("secret-tostring"); } }; } },
+    { toJSON() { throw Object.defineProperty(new Error("x"), "message", { get() { throw new Error("secret-getter"); } }); } },
+    { toJSON() { return deepError(15); } },
   ];
   for (const invalid of invalidDataCases) {
     badData = invalid;
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
-    await assert.rejects(client.call(refuseWithData), error =>
-      ProtocolError.isInstance(error)
-      && error.code === -32603
-      && !/secret-tostring|secret-error-data|Cannot convert/.test(error.message)
-      && /^refuseWithData failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
+    reset();
+    await assert.rejects(client.call(refuseWithData), error => isRedactedCrash(error, "refuseWithData"));
     assert.equal(warned.mock.callCount(), 0);
     assert.equal(errored.mock.callCount(), 1);
     const logged = String(errored.mock.calls[0]!.arguments[0]);
@@ -236,8 +255,7 @@ test("FnError logs cause server-side without leaking it on the wire, and non-obj
 });
 
 test("boundary classification redacts throwing getters/non-string messages and drops invalid CallError data", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored, reset } = spyLogs(t);
   const client = await openApp(t, app);
 
   const withGetter = <T extends object>(obj: T, prop: PropertyKey, get: () => unknown): T =>
@@ -246,8 +264,7 @@ test("boundary classification redacts throwing getters/non-string messages and d
 
   for (const badCallData of [{ bad: "\uD800" }, { "\uD800": 1 }, new Map([["k", "v"]]), new Set([1]), { arr: [Symbol("s")] }]) {
     customThrow = new CallError("peer", "op", { ...baseResult, structuredContent: badCallData });
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
+    reset();
     await assert.rejects(client.call(throwCustom), error =>
       error instanceof CallError && error.message === "Peer refused." && error.data === undefined);
     assert.equal(warned.mock.callCount(), 1);
@@ -269,22 +286,15 @@ test("boundary classification redacts throwing getters/non-string messages and d
 
   for (const broken of brokenErrors) {
     customThrow = broken;
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
-    await assert.rejects(client.call(throwCustom), error =>
-      ProtocolError.isInstance(error)
-      && error.code === -32603
-      && !error.message.includes(secret)
-      && !error.message.includes("slice")
-      && /^throwCustom failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
+    reset();
+    await assert.rejects(client.call(throwCustom), error => isRedactedCrash(error, "throwCustom"));
     assert.equal(warned.mock.callCount(), 0);
     assert.equal(errored.mock.callCount(), 1);
   }
 });
 
 test("active traceparent correlates crash references and refusal logs", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored } = spyLogs(t);
   const origin = await start(t, { default: app });
   const traced = await connectClient(t, `${origin}/mcp`, { headers: { traceparent: TRACEPARENT } });
 
@@ -303,8 +313,7 @@ test("active traceparent correlates crash references and refusal logs", async t 
 });
 
 test("CallError relay preserves structured data, drops non-object peer data, and logs peer tag", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored } = spyLogs(t);
   const { endpoint } = await serve(t, () => {
     const server = new McpServer({ name: "peer", version: "1.0.0" });
     server.registerTool("reserve", {}, () => ({
@@ -324,26 +333,23 @@ test("CallError relay preserves structured data, drops non-object peer data, and
   const origin = await start(t, { default: app });
   const client = bindApps(about, { app: { tools: [{ name: "relayPeer", inputSchema: { type: "object" } }] } }, { app: { endpoint: `${origin}/mcp` } }).app;
 
-  await assert.rejects(client.relayPeer({ mode: "reserve" }), error => {
-    assert.ok(error instanceof CallError);
-    assert.equal(error.message, "Only 2 left.");
-    assert.deepEqual(error.data, { left: 2, item: "lamp" });
-    return true;
-  });
-  assert.match(String(warned.mock.calls.at(-1)!.arguments[0]), /^relayPeer refused \(peer=peer\.reserve\): Only 2 left\.$/);
-
-  await assert.rejects(client.relayPeer({ mode: "nonObject" }), error => {
-    assert.ok(error instanceof CallError);
-    assert.equal(error.message, "Plain failure.");
-    assert.equal(error.data, undefined);
-    return true;
-  });
+  for (const [mode, expectedMessage, expectedData] of [
+    ["reserve", "Only 2 left.", { left: 2, item: "lamp" }],
+    ["nonObject", "Plain failure.", undefined],
+  ] as const) {
+    await assert.rejects(client.relayPeer({ mode }), error => {
+      assert.ok(error instanceof CallError);
+      assert.equal(error.message, expectedMessage);
+      assert.deepEqual(error.data, expectedData);
+      return true;
+    });
+    assert.equal(String(warned.mock.calls.at(-1)!.arguments[0]), `relayPeer refused (peer=peer.${mode}): ${expectedMessage}`);
+  }
   assert.equal(errored.mock.callCount(), 0);
 });
 
 test("Holon gateway RFC 9457 problems convert to Refusal with data, while wire failed tasks and non-problem ProtocolErrors redact as -32603", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored, reset } = spyLogs(t);
   let response: { result: object } | { error: object } = { error: { code: -32603, message: "boom" } };
   peerEndpoint = await scripted(t, ({ method }) => method === "initialize"
     ? { error: { code: -32601, message: "Method not found" } }
@@ -352,41 +358,35 @@ test("Holon gateway RFC 9457 problems convert to Refusal with data, while wire f
   const client = await openApp(t, app);
 
   const problem1001 = { type: "https://holonlabs.ai/problems/connect-required", title: "Connect account", status: 403, provider: "github" };
-  response = { error: { code: 1001, message: "Connect GitHub first.", data: problem1001 } };
-  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error =>
-    error instanceof CallError && error.message === "Connect GitHub first." && assert.deepEqual(error.data, problem1001) === undefined);
-  assert.equal(errored.mock.callCount(), 0);
-  assert.match(String(warned.mock.calls.at(-1)!.arguments[0]), /relayPeer refused: Connect GitHub first\.\n  cause: /);
-
   const problem1002 = { type: "https://holonlabs.ai/problems/delegation-required", title: "Allow app", status: 403 };
-  response = { error: { code: 1002, message: "Allow access to peer.", data: problem1002 } };
-  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error =>
-    error instanceof CallError && error.message === "Allow access to peer." && assert.deepEqual(error.data, problem1002) === undefined);
+  const problemCases = [
+    { code: 1001, message: "Connect GitHub first.", data: problem1001, expectedData: problem1001 },
+    { code: 1002, message: "Allow access to peer.", data: problem1002, expectedData: problem1002 },
+    { code: -32602, message: "Quota reached.", data: { type: "https://holonlabs.ai/problems/fn-error", structuredContent: { limit: 10 } }, expectedData: { limit: 10 } },
+    { code: -32602, message: "Quota reached.", data: { type: "https://holonlabs.ai/problems/fn-error" }, expectedData: undefined },
+  ] as const;
 
-  response = { error: { code: -32602, message: "Quota reached.", data: { type: "https://holonlabs.ai/problems/fn-error", structuredContent: { limit: 10 } } } };
-  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error =>
-    error instanceof CallError && error.message === "Quota reached." && assert.deepEqual(error.data, { limit: 10 }) === undefined);
-
-  response = { error: { code: -32602, message: "Quota reached.", data: { type: "https://holonlabs.ai/problems/fn-error" } } };
-  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error =>
-    error instanceof CallError && error.message === "Quota reached." && error.data === undefined);
+  for (const { code, message, data, expectedData } of problemCases) {
+    response = { error: { code, message, data } };
+    await assert.rejects(client.call(relayPeer, { mode: "problem" }), error => {
+      assert.ok(error instanceof CallError);
+      assert.equal(error.message, message);
+      assert.deepEqual(error.data, expectedData);
+      return true;
+    });
+  }
+  assert.equal(errored.mock.callCount(), 0);
+  assert.match(String(warned.mock.calls[0]!.arguments[0]), /relayPeer refused: Connect GitHub first\.\n  cause: /);
 
   // Non-problem ProtocolError stays a redacted crash.
-  warned.mock.resetCalls();
-  errored.mock.resetCalls();
+  reset();
   response = { error: { code: 1001, message: "SELECT password FROM users", data: { type: "https://other.example/problem" } } };
-  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error =>
-    ProtocolError.isInstance(error)
-    && !(error instanceof CallError)
-    && error.code === -32603
-    && error.data === undefined
-    && /^relayPeer failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
+  await assert.rejects(client.call(relayPeer, { mode: "problem" }), error => isRedactedCrash(error, "relayPeer"));
   assert.equal(warned.mock.callCount(), 0);
   assert.equal(errored.mock.callCount(), 1);
 
   // Wire task status: "failed" throws ProtocolError and is redacted to -32603 on relay instead of leaking as isError: true.
-  warned.mock.resetCalls();
-  errored.mock.resetCalls();
+  reset();
   response = {
     result: {
       resultType: "complete",
@@ -398,20 +398,14 @@ test("Holon gateway RFC 9457 problems convert to Refusal with data, while wire f
       error: { code: -32001, message: "SELECT secret FROM credentials", data: { sql: "secret" } },
     },
   };
-  await assert.rejects(client.call(relayPeer, { mode: "failedTask" }), error =>
-    ProtocolError.isInstance(error)
-    && !(error instanceof CallError)
-    && error.code === -32603
-    && error.data === undefined
-    && /^relayPeer failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
+  await assert.rejects(client.call(relayPeer, { mode: "failedTask" }), error => isRedactedCrash(error, "relayPeer"));
   assert.equal(warned.mock.callCount(), 0);
   assert.equal(errored.mock.callCount(), 1);
   assert.match(String(errored.mock.calls.at(-1)!.arguments[0]), /SELECT secret FROM credentials/);
 });
 
 test("causal abort does not swallow non-abort crashes or unaborted AbortErrors in tools/call or events/poll", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored, reset } = spyLogs(t);
   void [onAbort, stream];
   const origin = await start(t, { default: app });
   t.after(() => { settled = undefined; });
@@ -419,6 +413,7 @@ test("causal abort does not swallow non-abort crashes or unaborted AbortErrors i
   const surfaces = [
     {
       label: "tools/call",
+      fnName: "onAbort",
       crashPattern: /post-abort cleanup bug/,
       send: (client: Awaited<ReturnType<typeof connectClient>>, signal: AbortSignal) =>
         client.callTool({ name: "onAbort", arguments: {} }, { signal }),
@@ -426,6 +421,7 @@ test("causal abort does not swallow non-abort crashes or unaborted AbortErrors i
     },
     {
       label: "events/poll",
+      fnName: "stream",
       crashPattern: /poll post-abort crash/,
       send: (client: Awaited<ReturnType<typeof connectClient>>, signal: AbortSignal) =>
         client.request({ method: "events/poll", params: { name: "stream", arguments: {}, cursor: "start" } }, z.looseObject({}), { signal }),
@@ -446,8 +442,7 @@ test("causal abort does not swallow non-abort crashes or unaborted AbortErrors i
       waiting = Promise.withResolvers<void>();
       settled = Promise.withResolvers<void>();
       serverError = undefined;
-      warned.mock.resetCalls();
-      errored.mock.resetCalls();
+      reset();
 
       const client = await connectClient(t, `${origin}/mcp`);
       const controller = new AbortController();
@@ -457,10 +452,7 @@ test("causal abort does not swallow non-abort crashes or unaborted AbortErrors i
         controller.abort();
         await assert.rejects(pending);
       } else {
-        await assert.rejects(pending, error =>
-          ProtocolError.isInstance(error)
-          && error.code === -32603
-          && /failed\. The app's logs have the cause/.test(error.message));
+        await assert.rejects(pending, error => isRedactedCrash(error, surface.fnName));
       }
       await settled.promise;
       assert.equal(warned.mock.callCount(), 0, `${surface.label} ${action} warn`);
@@ -476,15 +468,13 @@ test("causal abort does not swallow non-abort crashes or unaborted AbortErrors i
 });
 
 test("tasks/update and tasks/cancel decode fn-error refusals to CallError with data, while crashes stay -32603", async t => {
-  const warned = t.mock.method(console, "warn", () => {});
-  const errored = t.mock.method(console, "error", () => {});
+  const { warned, errored, reset } = spyLogs(t);
   void [answerJob, cancelJob];
   t.after(() => jobs.clear());
 
   const person = await openApp(t, app, { principal: { subject: "ada" } });
   const contract = {
     tools: [{ name: "startJob", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
-    annotations: { startJob: { destructiveHint: false } },
     tasks: { startJob: true },
   } as const;
   const client = bindApps(about, { app: contract }, { app: { endpoint: person.url } }).app;
@@ -521,8 +511,7 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
 
   for (const mutation of mutations) {
     taskFailMode = "fn-error";
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
+    reset();
     await assert.rejects(mutation.run(), error => {
       assert.ok(error instanceof CallError);
       assert.deepEqual([error.app, error.tool, error.cancelled, error.message, error.text], ["app", "startJob", false, mutation.message, mutation.message]);
@@ -536,15 +525,8 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
 
     for (const mode of ["bad-data", "crash"] as const) {
       taskFailMode = mode;
-      warned.mock.resetCalls();
-      errored.mock.resetCalls();
-      await assert.rejects(mutation.run(), error =>
-        ProtocolError.isInstance(error)
-        && !(error instanceof CallError)
-        && error.code === -32603
-        && error.data === undefined
-        && new RegExp(`^${mutation.fnName} failed\\. The app's logs have the cause, under [0-9a-f-]{36}\\.$`).test(error.message),
-        `${mutation.label} ${mode}`);
+      reset();
+      await assert.rejects(mutation.run(), error => isRedactedCrash(error, mutation.fnName), `${mutation.label} ${mode}`);
       assert.equal(warned.mock.callCount(), 0);
       assert.equal(errored.mock.callCount(), 1);
     }
@@ -559,14 +541,8 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
     ["tasks/get unknown update", () => client.tasks.get(asking.id)],
     ["tasks/update unknown update", () => client.tasks.update(asking.id, { [missingKey]: { action: "accept", content: {} } })],
   ] as const) {
-    warned.mock.resetCalls();
-    errored.mock.resetCalls();
-    await assert.rejects(run(), error =>
-      ProtocolError.isInstance(error)
-      && error.code === -32603
-      && !/removed_update/.test(error.message)
-      && /^startJob's task failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message),
-      label);
+    reset();
+    await assert.rejects(run(), error => isRedactedCrash(error, "startJob's task"), label);
     assert.equal(warned.mock.callCount(), 0);
     assert.equal(errored.mock.callCount(), 1);
   }
@@ -575,28 +551,54 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
   jobs.set(broken.job_id, { ...broken, state: { status: "input_required", id: "q-missing", question: "Ghost?", update: "removed_update" } as TaskState });
   await person.call(cancelJob, { job_id: broken.job_id });
 
-  // Named task handles preserve their tool name when a peer uses opaque (unprefixed) task IDs.
+  // Named task handles preserve their explicit tool name even when opaque task IDs contain colons,
+  // while untyped tasks.{get,update,cancel} extract a Holon prefix or fall back to tasks/<method>.
+  const taskLocked = () => {
+    throw new ProtocolError(-32602, "Task locked.", {
+      type: "https://holonlabs.ai/problems/fn-error",
+      structuredContent: { reason: "locked" },
+    });
+  };
   const { endpoint: opaqueEndpoint } = await serve(t, () => {
     const server = new McpServer({ name: "opaque", version: "1.0.0" });
-    for (const method of ["tasks/get", "tasks/cancel"] as const) {
-      server.server.setRequestHandler(method, { params: z.object({ taskId: z.string() }) }, () => {
-        throw new ProtocolError(-32602, "Task locked.", {
-          type: "https://holonlabs.ai/problems/fn-error",
-          structuredContent: { reason: "locked" },
-        });
-      });
-    }
+    server.server.setRequestHandler("tasks/get", { params: z.object({ taskId: z.string() }) }, ({ taskId }) => {
+      if (taskId === "urn:update:123") {
+        return {
+          taskId,
+          createdAt: "2026-11-26T15:04:05Z",
+          lastUpdatedAt: "2026-11-26T15:04:05Z",
+          ttlMs: null,
+          status: "input_required",
+          inputRequests: { q: { method: "elicitation/create", params: { mode: "form", message: "Proceed?", requestedSchema: { type: "object", properties: {} } } } },
+        };
+      }
+      return taskLocked();
+    });
+    server.server.setRequestHandler("tasks/update", { params: z.object({ taskId: z.string() }) }, taskLocked);
+    server.server.setRequestHandler("tasks/cancel", { params: z.object({ taskId: z.string() }) }, taskLocked);
     return server;
   });
   const opaquePeer = bindApps(about, { peer: peerContract }, { peer: { endpoint: opaqueEndpoint } }).peer;
-  const opaqueTask = opaquePeer.job.task("opaque-1");
-  for (const [label, run] of [
-    ["opaque status", () => opaqueTask.status()],
-    ["opaque result", () => opaqueTask.result()],
-    ["opaque cancel", () => opaqueTask.cancel()],
-  ] as const) {
+  const opaqueChecks: Array<[string, () => Promise<unknown>, string]> = [
+    ["opaque status", () => opaquePeer.job.task("opaque-1").status(), "job"],
+    ["opaque result", () => opaquePeer.job.task("opaque-1").result(), "job"],
+    ["opaque cancel", () => opaquePeer.job.task("opaque-1").cancel(), "job"],
+    ["colon opaque status", () => opaquePeer.job.task("urn:task:123").status(), "job"],
+    ["colon opaque result", () => opaquePeer.job.task("urn:task:123").result(), "job"],
+    ["colon opaque update", () => opaquePeer.job.task("urn:update:123").result({ elicit: () => ({ action: "accept", content: {} }) }), "job"],
+    ["colon opaque cancel", () => opaquePeer.job.task("urn:task:123").cancel(), "job"],
+    ["untyped opaque get", () => opaquePeer.tasks.get("opaque-1"), "tasks/get"],
+    ["untyped opaque update", () => opaquePeer.tasks.update("opaque-1", {}), "tasks/update"],
+    ["untyped opaque cancel", () => opaquePeer.tasks.cancel("opaque-1"), "tasks/cancel"],
+    ["untyped prefixed get", () => opaquePeer.tasks.get("startJob:42"), "startJob"],
+  ];
+  for (const [label, run, expectedTool] of opaqueChecks) {
     await assert.rejects(run(), error =>
-      error instanceof CallError && error.app === "peer" && error.tool === "job" && error.message === "Task locked." && error.data && (error.data as { reason?: string }).reason === "locked",
+      error instanceof CallError
+      && error.app === "peer"
+      && error.tool === expectedTool
+      && error.message === "Task locked."
+      && (error.data as { reason?: string } | undefined)?.reason === "locked",
       label);
   }
 });

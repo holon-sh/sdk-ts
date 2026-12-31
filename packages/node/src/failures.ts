@@ -9,12 +9,6 @@ export type Outcome =
   | { readonly kind: "aborted"; readonly error: ProtocolError }
   | { readonly kind: "crash"; readonly error: ProtocolError };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 export const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value, function (this: Record<string, unknown>, key, member) {
   if (!key.isWellFormed()) throw new Error("object key contains a lone UTF-16 surrogate, which is not JSON");
   if (typeof member === "string" && !member.isWellFormed()) throw new Error(`${key} contains a lone UTF-16 surrogate, which is not JSON`);
@@ -22,8 +16,9 @@ export const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value
   if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
   if (typeof member === "function" || typeof member === "symbol") throw new Error(`${key} is a ${typeof member}, which is not JSON`);
   if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
-  if (typeof member === "object" && member !== null && !Array.isArray(member) && !isPlainObject(member)) {
-    throw new TypeError(`${key} is not a plain JSON object`);
+  if (isRecord(member)) {
+    const proto: unknown = Object.getPrototypeOf(member);
+    if (proto !== Object.prototype && proto !== null) throw new TypeError(`${key} is not a plain JSON object`);
   }
   return member;
 }));
@@ -37,7 +32,7 @@ export const fnErrorData = (data?: Record<string, unknown>): Record<string, unkn
 export const problemError = (outcome: Outcome): ProtocolError =>
   outcome.kind === "refusal" ? new ProtocolError(ProtocolErrorCode.InvalidParams, outcome.message, fnErrorData(outcome.data)) : outcome.error;
 
-export const indented = (text: string): string =>
+const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");
 
 function activeTraceId(): string | undefined {
@@ -46,22 +41,22 @@ function activeTraceId(): string | undefined {
 }
 
 function wireObject(value: unknown, label: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new TypeError(`${label} must be a JSON object`);
-  const wired = wire(value);
-  if (!isPlainObject(wired)) throw new TypeError(`${label} must be a JSON object`);
+  const wired = isRecord(value) ? wire(value) : undefined;
+  if (!isRecord(wired)) throw new TypeError(`${label} must be a JSON object`);
   return wired;
 }
 
 function optionalWireObject(value: unknown): Record<string, unknown> | undefined {
-  if (value === undefined) return undefined;
+  if (!isRecord(value)) return undefined;
   try {
-    return wireObject(value, "");
+    const wired = wire(value);
+    return isRecord(wired) ? wired : undefined;
   } catch {
     return undefined;
   }
 }
 
-function safeInspect(value: unknown): string {
+export function safeInspect(value: unknown): string {
   try {
     return indented(inspect(value));
   } catch {
@@ -69,14 +64,25 @@ function safeInspect(value: unknown): string {
   }
 }
 
+function errorSummary(value: unknown): string {
+  try {
+    if (value instanceof Error) {
+      const name = typeof value.name === "string" && value.name ? value.name : "Error";
+      const message = typeof value.message === "string" ? value.message : "";
+      return indented(message ? `${name}: ${message}` : name);
+    }
+  } catch {}
+  return safeInspect(value);
+}
+
 function requireString(value: unknown, label: string): string {
   if (typeof value !== "string") throw new TypeError(`${label} must be a string`);
   return value;
 }
 
-function crashed(name: string, error: unknown): ProtocolError {
+function crashed(name: string, error: unknown, detail?: string): ProtocolError {
   const reference = activeTraceId() ?? crypto.randomUUID();
-  console.error(`${name} failed (${reference})\n  ${safeInspect(error)}`);
+  console.error(`${name} failed (${reference})\n  ${detail !== undefined ? `${detail}\n  cause: ${safeInspect(error)}` : safeInspect(error)}`);
   return new ProtocolError(ProtocolErrorCode.InternalError, `${name} failed. The app's logs have the cause, under ${reference}.`);
 }
 
@@ -101,15 +107,15 @@ export function classify(name: string, error: unknown, signal?: AbortSignal): Ou
       const peer = `${requireString(error.app, `${name}'s CallError app`)}.${requireString(error.tool, `${name}'s CallError tool`)}`;
       return refuse(message, optionalWireObject(error.data), { peer });
     }
-    const problem = ProtocolError.isInstance(error) ? readHolonProblem(error.data) : undefined;
-    if (problem) {
-      return refuse(requireString((error as ProtocolError).message, `${name}'s ProtocolError message`), optionalWireObject(problem.data), { cause: error });
+    if (ProtocolError.isInstance(error)) {
+      const problem = readHolonProblem(error.data);
+      if (problem) return refuse(requireString(error.message, `${name}'s ProtocolError message`), optionalWireObject(problem.data), { cause: error });
     }
     if (signal?.aborted && (error === signal.reason || (error instanceof Error && error.name === "AbortError"))) {
       return { kind: "aborted", error: new ProtocolError(ProtocolErrorCode.InternalError, `${name} was cancelled.`) };
     }
   } catch (broken) {
-    return { kind: "crash", error: crashed(name, broken === error ? broken : new Error(safeInspect(broken), { cause: error })) };
+    return { kind: "crash", error: crashed(name, error, broken === error ? undefined : errorSummary(broken)) };
   }
   return { kind: "crash", error: crashed(name, error) };
 }
