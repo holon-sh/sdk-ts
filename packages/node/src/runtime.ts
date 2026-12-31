@@ -227,7 +227,7 @@ function tools(link: Link, contract: Contract | null) {
     if (isProtocolError(error, -32602)) {
       const problem = readHolonProblem(error.data);
       if (problem?.type === FN_ERROR_PROBLEM) {
-        const tool = toolName ?? /^([^:]+):/.exec(taskId)?.[1] ?? `tasks/${method}`;
+        const tool = /^([^:]+):/.exec(taskId)?.[1] ?? toolName ?? `tasks/${method}`;
         throw new CallError(name, tool, {
           resultType: "complete",
           isError: true,
@@ -258,9 +258,9 @@ function tools(link: Link, contract: Contract | null) {
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
-    const task = tasks && !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
+    const task = !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
       link,
-      tasks,
+      tasksOf(link, toolName),
       toolName,
       id,
       result => (expectOutput(result.structuredContent), returned(result)),

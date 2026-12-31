@@ -83,10 +83,10 @@ const explode = app.fn.read((): void => {
 const relayPeer = app.fn.read(async ({ mode }: { mode: "reserve" | "nonObject" | "problem" | "failedTask" }): Promise<void> => {
   const peer = peerClient();
   if (mode === "failedTask") {
-    await peer.job.task("job:1").result();
+    await peer.job.task("job:1").result({ signal: context().signal });
     return;
   }
-  await peer[mode]({});
+  await peer[mode]({}, { signal: context().signal });
 });
 
 /** Wait for abort, then throw either an abort or a non-abort crash. */
@@ -454,7 +454,8 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
     }
   }
 
-  // A stored question naming an unknown update function must be redacted inside the boundary on both get and update.
+  // A stored question naming an unknown update function must be redacted inside the boundary on get and update,
+  // while both tasks/cancel and the cancel tool can still cancel the waiting task.
   const broken = jobs.get(asking.id.split(":").slice(1).join(":"))!;
   broken.state = { status: "input_required", id: "q-missing", question: "Ghost?", update: "removed_update" } as TaskState;
   const missingKey = createHash("sha256").update(JSON.stringify(["q-missing", "Ghost?", null])).digest("hex").slice(0, 16);
@@ -473,9 +474,38 @@ test("tasks/update and tasks/cancel decode fn-error refusals to CallError with d
     assert.equal(warned.mock.callCount(), 0);
     assert.equal(errored.mock.callCount(), 1);
   }
+  taskFailMode = "ok";
+  await client.tasks.cancel(asking.id);
+  jobs.set(broken.job_id, { ...broken, state: { status: "input_required", id: "q-missing", question: "Ghost?", update: "removed_update" } as TaskState });
+  await person.call(cancelJob, { job_id: broken.job_id });
+
+  // Named task handles preserve their tool name when a peer uses opaque (unprefixed) task IDs.
+  const { endpoint: opaqueEndpoint } = await serve(t, () => {
+    const server = new McpServer({ name: "opaque", version: "1.0.0" });
+    for (const method of ["tasks/get", "tasks/cancel"] as const) {
+      server.server.setRequestHandler(method, { params: z.object({ taskId: z.string() }) }, () => {
+        throw new ProtocolError(-32602, "Task locked.", {
+          type: "https://holonlabs.ai/problems/fn-error",
+          structuredContent: { reason: "locked" },
+        });
+      });
+    }
+    return server;
+  });
+  const opaquePeer = bindApps(about, { peer: peerContract }, { peer: { endpoint: opaqueEndpoint } }).peer;
+  const opaqueTask = opaquePeer.job.task("opaque-1");
+  for (const [label, run] of [
+    ["opaque status", () => opaqueTask.status()],
+    ["opaque result", () => opaqueTask.result()],
+    ["opaque cancel", () => opaqueTask.cancel()],
+  ] as const) {
+    await assert.rejects(run(), error =>
+      error instanceof CallError && error.app === "peer" && error.tool === "job" && error.message === "Task locked." && error.data && (error.data as { reason?: string }).reason === "locked",
+      label);
+  }
 });
 
-test("peer call aborted by caller disconnect classifies as aborted, not a crash", async t => {
+test("peer call aborted by caller disconnect classifies as aborted, not a crash", { timeout: 5_000 }, async t => {
   const errored = t.mock.method(console, "error", () => {});
   const entered = Promise.withResolvers<void>();
   let releasePeer = () => {};
@@ -494,10 +524,11 @@ test("peer call aborted by caller disconnect classifies as aborted, not a crash"
   const origin = await start(t, { default: app });
   const caller = await connectClient(t, `${origin}/mcp`);
   const controller = new AbortController();
+  settled = Promise.withResolvers<void>();
   const pending = caller.callTool({ name: "relayPeer", arguments: { mode: "reserve" } }, { signal: controller.signal });
   await entered.promise;
   controller.abort();
   await assert.rejects(pending);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await settled.promise;
   assert.equal(errored.mock.callCount(), 0);
 });

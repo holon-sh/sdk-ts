@@ -3,7 +3,7 @@ import { inputResponse } from "@modelcontextprotocol/server";
 import type { ListToolsResult, ServerExtensionContext, Tool } from "@modelcontextprotocol/server";
 import { declaresTasksExtension, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context } from "../context.js";
-import { classify, failure, fnErrorProblem } from "../failures.js";
+import { classify, failure, problemError } from "../failures.js";
 import { keyOf, NoJob, shows, type Job, type Jobs, type Offered } from "../jobs.js";
 
 const taskOf = (taskId: string) => ({ taskId, createdAt: new Date(Number(taskId.split(":")[1])).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
@@ -11,10 +11,7 @@ const taskOf = (taskId: string) => ({ taskId, createdAt: new Date(Number(taskId.
 type Asked = { name: string; jobs: Jobs; start: Offered; job: Job; ref: Record<string, string> };
 
 export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtension {
-  const taskError = (label: string, error: unknown): Error => {
-    const outcome = classify(label, error, context().signal);
-    return outcome.kind === "refusal" ? fnErrorProblem(outcome) : outcome.error;
-  };
+  const taskError = (label: string, error: unknown): Error => problemError(classify(label, error, context().signal));
   const find = async (taskId: string): Promise<Asked | undefined> => {
     const [, name = "", id = ""] = /^([^:]+):(.+)$/s.exec(taskId) ?? [];
     const start = tools.get(name);
@@ -67,7 +64,7 @@ export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtens
       } catch (error) {
         const outcome = classify(label, error, context().signal);
         if (state.status === "completed" && outcome.kind === "refusal") return { ...taskOf(taskId), status: "completed", result: failure(outcome.message, outcome.data) };
-        throw outcome.kind === "refusal" ? fnErrorProblem(outcome) : outcome.error;
+        throw problemError(outcome);
       }
     },
     cancel: async taskId => {

@@ -45,7 +45,7 @@ import { context, getContext, withContext, type AddressClaims, type Caller, type
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { tasksExtension } from "./ext/tasks.server.js";
-import { classify, failure, indented, wire } from "./failures.js";
+import { classify, failure, fnErrorData, indented, wire } from "./failures.js";
 import { refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
@@ -766,7 +766,7 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         return { events: validated.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore };
       } catch (error) {
         const outcome = classify(name, error, context().signal);
-        if (outcome.kind === "refusal") throw new EventsError("forbidden", outcome.message);
+        if (outcome.kind === "refusal") throw new EventsError("forbidden", outcome.message, fnErrorData(outcome.data));
         throw outcome.error;
       }
     },

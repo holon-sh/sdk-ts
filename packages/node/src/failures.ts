@@ -19,11 +19,11 @@ export const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value
 export const failure = (message: string, data?: Record<string, unknown>): ToolErrorResult =>
   ({ isError: true, content: [{ type: "text", text: message }], ...(data !== undefined && { structuredContent: data }) });
 
-export const fnErrorProblem = ({ message, data }: Extract<Outcome, { kind: "refusal" }>): ProtocolError =>
-  new ProtocolError(ProtocolErrorCode.InvalidParams, message, {
-    type: FN_ERROR_PROBLEM,
-    ...(data !== undefined && { structuredContent: data }),
-  });
+export const fnErrorData = (data?: Record<string, unknown>): Record<string, unknown> =>
+  ({ type: FN_ERROR_PROBLEM, ...(data !== undefined && { structuredContent: data }) });
+
+export const problemError = (outcome: Outcome): ProtocolError =>
+  outcome.kind === "refusal" ? new ProtocolError(ProtocolErrorCode.InvalidParams, outcome.message, fnErrorData(outcome.data)) : outcome.error;
 
 export const indented = (text: string): string =>
   text.slice(0, 4096).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).replaceAll("\n", "\n  ");

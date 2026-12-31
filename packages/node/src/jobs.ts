@@ -157,14 +157,8 @@ export class Jobs {
   }
 
   checked(job: Job): Job {
-    const { state } = job;
-    if (state.status === "input_required") {
-      if (state.url !== undefined) {
-        if (!(this.cancel && URL.canParse(state.url))) throw new Error(`${JSON.stringify(state.question)} has the url ${JSON.stringify(state.url)}, which needs to be a valid one, and a task with a cancel for a person who says no`);
-      } else {
-        this.updateFor(state);
-      }
-    }
+    const { question, url } = job.state as Waits;
+    if (url !== undefined && !(this.cancel && URL.canParse(url))) throw new Error(`${JSON.stringify(question)} has the url ${JSON.stringify(url)}, which needs to be a valid one, and a task with a cancel for a person who says no`);
     return job;
   }
 
