@@ -755,7 +755,7 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         check(args);
         const input = given(args, received);
         if (cursor === null) {
-          const position = await now(...input);
+          const position = await reading.run(true, async () => now(...input));
           if (position == null || position === "") return { events: [], cursor: START, hasMore: false };
           if (!isPosition(position)) throw new Error(`${name}'s now returned ${inspect(position)}; a cursor is text, a whole number, or null`);
           return { events: [], cursor: String(position), hasMore: false };
