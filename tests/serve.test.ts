@@ -203,7 +203,7 @@ test("multi-app testApp propagates the inherited identity, a subject's, and the 
   environment(t, { PEER_MCP_URL: `${await start(t, { default: localPeer })}/mcp` });
   const peer = await openApp(t, localPeer, { caller: { app: "shop", session: "production" } });
   const shop = await openApp(t, shopProxy, { principal: { subject: "ada" } });
-  await assert.rejects(shop.call(callPeer, { mode: "inherit" }), { name: "ToolCallError", text: "Sign in first." });
+  await assert.rejects(shop.call(callPeer, { mode: "inherit" }), { name: "CallError", text: "Sign in first." });
   environment(t, { PEER_MCP_URL: peer.url });
   assert.deepEqual(await shop.call(callPeer, { mode: "inherit" }), { owner: "user:https://issuer.test:ada", caller: "app_shop", actor: null });
   assert.deepEqual(await shop.call(callPeer, { mode: "subject" }), { owner: "user:https://issuer.test:bob", caller: "app_shop", actor: "scheduler" });
@@ -297,7 +297,7 @@ test("a signed-in caller's identity ends with the request, a disconnect or its e
     request.signal.addEventListener("abort", () => resolve(assert.rejects(ping(), /after its request has ended/)));
     controller.abort();
   }), { signal: controller.signal });
-  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "ToolError", message: /identity has expired/ }));
+  await during(t, signedIn("alice", 1), () => assert.rejects(ping(), { name: "FnError", message: /identity has expired/ }));
   await assert.rejects(ping(), /outside an active request/);
   assert.deepEqual(received(), []);
 
@@ -449,7 +449,7 @@ test("a subscription ends with an error once its caller's identity has expired",
   } })) });
   await during(t, signedIn("alice", Date.now() / 1000 + 1), async () => {
     const stream = createApps(identity, { peer: { tools: [], events: [{ name: "said" }] } }).peer.said.subscribe({}, { since: "1" });
-    await assert.rejects(stream[Symbol.asyncIterator]().next(), { name: "ToolError", message: /identity has expired/ });
+    await assert.rejects(stream[Symbol.asyncIterator]().next(), { name: "FnError", message: /identity has expired/ });
   });
 });
 

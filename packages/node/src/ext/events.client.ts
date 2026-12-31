@@ -1,7 +1,7 @@
 import type { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { inlined } from "./files.client.js";
 import { expect, isPassing, patient, retryDelay, scoped, scopedSignal, sleep, throwIfScopeEnded, untilAborted, type Connection, type EndpointLink } from "../link.js";
-import { ToolError, type CallOptions, type Event, type EventSource, type EventSubscribeOptions } from "../protocol.js";
+import { FnError, type CallOptions, type Event, type EventSource, type EventSubscribeOptions } from "../protocol.js";
 
 export function eventSource(link: EndpointLink, event: string, outputSchema?: object): EventSource<Record<string, unknown>, unknown> {
   const check = expect(outputSchema, `data of ${link.name} ${event}`);
@@ -40,7 +40,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
       let failed: unknown;
       connection.client.onerror = error => {
         if (error.message.includes("is retried")) failed = error.cause;
-        if (error instanceof ToolError) expired.abort(error);
+        if (error instanceof FnError) expired.abort(error);
       };
       const files = await inlined(args, { label: `${link.name}.${event}`, connection, options: patient({ signal: stopSignal, ...(headers && { headers }) }), allowDefer: false });
       encoded = files.args ?? args;

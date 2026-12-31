@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate, setTimeout as pause } from "node:timers/promises";
-import { App, ToolError } from "holon-sh";
+import { App, FnError } from "holon-sh";
 import { bindApps, createApps, type AppClient, type EndpointBinding, type Untyped } from "holon-sh/runtime";
 import { connectClient, environment, openApp, start } from "./helpers.ts";
 
@@ -168,9 +168,9 @@ test("a refusal ends a watch and a failure does not, also before the first answe
   trouble = undefined;
   placed.push("sf-1");
   await until(() => seen.length === 2, "the answer after the failure");
-  trouble = new ToolError("You left this store.", { data: { code: "forbidden" } });
+  trouble = new FnError("You left this store.", { data: { code: "forbidden" } });
   shop.changed();
-  await assert.rejects(watch, { name: "ToolCallError", data: { code: "forbidden" } });
+  await assert.rejects(watch, { name: "CallError", data: { code: "forbidden" } });
 
   trouble = undefined;
   await assert.rejects((async () => { for await (const _ of client.orders.watch({ store: "sf" })) throw new RangeError("cannot draw this"); })(), RangeError);

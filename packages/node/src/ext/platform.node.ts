@@ -3,7 +3,7 @@ import type * as undici from "undici";
 import { holder, isServingOnPlatform, refuse, type Answering } from "../holder.js";
 import type { Endpoint, IdentityOverride } from "../link.js";
 import type { FileInput } from "./files.shared.js";
-import { ToolError } from "../protocol.js";
+import { FnError } from "../protocol.js";
 
 export async function encodeFile(file: Blob): Promise<Pick<FileInput, "digest" | "data">> {
   const bytes = Buffer.from(await file.arrayBuffer());
@@ -22,7 +22,7 @@ function callerHeaders(identity: IdentityOverride | undefined, request: Answerin
     return {};
   }
   if (request.expiresAt !== undefined && Date.now() / 1000 >= request.expiresAt) {
-    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them through withSubject(...).", ToolError);
+    refuse("The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them through withSubject(...).", FnError);
   }
   return { "txn-token": request.token };
 }

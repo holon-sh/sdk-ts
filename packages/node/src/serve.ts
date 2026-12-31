@@ -172,7 +172,7 @@ async function respond(handler: App["default"], platform: boolean, stopping: Abo
     const abandoned = new AbortController();
     const signal = stopping && isStream(req) ? AbortSignal.any([gone.signal, stopping]) : gone.signal;
     const request: Answering = { ...identity, ended: false, signal: gone.signal, abandoned: abandoned.signal };
-    if (stopping && (hasTracer() || TRACE_HEADERS.some(name => req.headers[name] !== undefined))) await setupPropagation();
+    if (hasTracer() || TRACE_HEADERS.some(name => req.headers[name] !== undefined)) await setupPropagation();
     if (res.closed && !res.writableEnded) return;
     const active = propagation.extract(context.active(), req.headers);
     const within = <T>(run: () => T) => holder.run(request, () => context.with(active, run));
