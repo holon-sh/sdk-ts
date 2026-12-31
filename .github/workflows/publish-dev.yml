@@ -45,7 +45,7 @@ jobs:
       - run: npm ci
       - name: Set the dev version (not committed)
         run: npm version "$VERSION" --workspaces --no-git-tag-version
-      - run: npm ci && npm run build && cp moved.html dist/index.html && cp moved.html dist/404.html
+      - run: npm ci && npm run build
         working-directory: docs
       - uses: actions/upload-pages-artifact@v5
         with:
