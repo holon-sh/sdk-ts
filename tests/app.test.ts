@@ -636,7 +636,7 @@ test("an app that cannot run is refused when it is made", async t => {
 
 const web = new URL("./fixtures/web", import.meta.url);
 const site = new App({
-  ...{ ...about, databaseUrl: "postgres://secret" },
+  ...about,
   page: web,
   instructions: "Open the page first.",
   extensions: [{ id: "com.example/more", setup() {} }],
@@ -656,18 +656,15 @@ test("an app serves the page that its directory, file or Page is, and what setup
   const served = async (app: App) => {
     const origin = await start(t, { default: app });
     const client = await connectClient(t, `${origin}/mcp`);
-    return { origin, client, home: await fetch(origin), read: () => client.readResource({ uri: "ui://page" }) };
+    return { client, home: await fetch(origin), read: () => client.readResource({ uri: "ui://page" }) };
   };
 
-  const { origin, client, ...directory } = await served(site);
+  const { client, ...directory } = await served(site);
   assert.equal(client.getInstructions(), "Open the page first.");
   assert.deepEqual(client.getServerCapabilities()!.extensions, { "io.modelcontextprotocol/ui": {}, "com.example/more": {} });
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
-  const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
-  const greeting = await (await fetch(`${origin}/mcp`, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
-  assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");
     assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
@@ -729,13 +726,13 @@ test("an app answers initialize with exactly what it declares", async t => {
     [about, { egress: [] }, { "sh.holon/app": { egress: [] } }],
     [about, {}, undefined],
   ];
+  const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
   for (const [serverInfo, declared, extensions] of cases) {
-    const origin = await start(t, { default: new App({ ...serverInfo, ...declared, setup() {} }) });
-    for (const mode of ["auto", "legacy"] as const) {
-      const client = await connectClient(t, `${origin}/mcp`, { versionNegotiation: { mode } });
-      assert.deepEqual(client.getServerVersion(), serverInfo);
-      assert.deepEqual(client.getServerCapabilities()?.extensions, extensions);
-    }
+    const endpoint = `${await start(t, { default: new App({ ...{ ...serverInfo, databaseUrl: "postgres://secret" }, ...declared, setup() {} }) })}/mcp`;
+    const client = await connectClient(t, endpoint);
+    assert.deepEqual([client.getServerVersion(), client.getServerCapabilities()?.extensions], [serverInfo, extensions]);
+    const greeting = await (await fetch(endpoint, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
+    assert.deepEqual(JSON.parse(greeting.slice(greeting.indexOf("{"))).result, { protocolVersion: params.protocolVersion, capabilities: { ...(extensions && { extensions }) }, serverInfo });
   }
   assert.throws(() => new App({ ...about, name: "  " }), { name: "TypeError", message: /App requires name/ });
 });
