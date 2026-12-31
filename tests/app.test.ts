@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, context, getContext, newTaskId, ToolError, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern, type TaskId, type TaskState } from "holon-sh";
+import { App, ask, context, getContext, ToolError, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -368,220 +368,22 @@ test("a caller accepts by typing the text asked for, and is asked nothing when c
 });
 
 const shelf = new App(about);
-const changed: string[] = [];
-let left: Promise<void> | undefined;
-let rounds = 20_000;
-const raise = () => reprice();
-const throwAway = () => discard();
-const look = () => peek();
-
-/** Change a price. */
-const reprice = shelf.fn.write((): void => void changed.push("price"));
-/** Discard everything. */
-const discard = shelf.fn.write((): void => void changed.push("everything"));
-/** Read a price. */
-const priceOf = shelf.fn.read((): { cents: number } => ({ cents: 450 }));
-/** Call one function too many. */
-const peek = shelf.fn.read(async (): Promise<void> => {
-  await setTimeout(1);
-  for (const each of [priceOf, reprice]) each();
-});
 /** Withdraw an item. */
-const withdraw = shelf.fn.write((): void => void changed.push("item"), {
-  async confirm() {
-    raise();
-    return "Withdraw?";
-  },
-});
-/** Go before the work is done. */
-const leave = shelf.fn.read(async (): Promise<void> => {
-  left = setTimeout(1).then(raise);
-  throw new Error("gone");
-});
-/** Leave work behind. */
-const watch = shelf.fn.read((): void => void leave().catch(() => {}));
-/** Call itself until there is nothing left. */
-const drain: () => Promise<void> = shelf.fn.read(async (): Promise<void> => {
-  await undefined;
-  if (rounds--) void drain();
-  else left = setTimeout(1).then(raise);
-});
-/** Wait for work that another function left behind. */
-const wait = shelf.fn.read(async (): Promise<void> => { watch(); await left; });
-/** Start only when awaited. */
-const query = shelf.fn.read((): PromiseLike<void> => ({ then: (...then) => Promise.resolve().then(raise).then(...then) }));
-/** Hide a refusal. */
-const hide = shelf.fn.read((): void => { try { raise(); } catch {} });
-/** Call a function that calls one too many. */
-const outer = shelf.fn.write(async (): Promise<void> => look());
-/** Change something while saying what was read. */
-const show = shelf.fn.read((): { ok: boolean } => ({ ok: true }), {
-  async content() {
-    raise();
-    return "Shown.";
-  },
-});
-/** Change more than was confirmed. */
-const tidy = shelf.fn.write((): void => throwAway(), { destructive: false, confirm: () => "Tidy?" });
+const withdraw = shelf.fn.write((): void => {}, { confirm: () => "Withdraw?" });
 /** Confirm for the caller. */
 const retire = shelf.fn.write((): void => {
   // @ts-expect-error
   withdraw();
 });
 
-test("a function calls only functions of its own effect or weaker", async t => {
+test("the app's own code calls a function as any other, unless it asks its caller first", async t => {
   const logged = t.mock.method(console, "error", () => {});
-  const { call } = await openApp(t, shelf);
-
-  const priceChanged = "is declared read and called reprice, which may be destructive";
-  for (const [refused, refusal] of [
-    [() => call(peek), `peek ${priceChanged}`],
-    [() => call(outer), `peek ${priceChanged}`],
-    [() => call(wait), `wait ${priceChanged}`],
-    [() => call(withdraw), `withdraw's confirm ${priceChanged}`],
-    [() => call(show), `show's content ${priceChanged}`],
-    [() => call(query), `query ${priceChanged}`],
-    [() => call(tidy, {}, { confirm: "Tidy?" }), "tidy is declared destructive: false and called discard, which may be destructive"],
-    [() => call(retire), "withdraw asks its caller first, so it runs only as a tool call"],
-  ] as const) {
-    await assert.rejects(refused(), /failed\. The app's logs have the cause/, refusal);
-    assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
-    logged.mock.resetCalls();
-  }
-  await call(hide);
-  assert.deepEqual(logged.mock.calls.map(({ arguments: [line] }) => line), [`hide ${priceChanged}`]);
-  await assert.rejects(peek(), { message: `peek ${priceChanged}` });
-  assert.deepEqual(changed, []);
-
-  await call(watch);
-  await left;
-  assert.deepEqual(changed, ["price"]);
-  assert.deepEqual(priceOf(), { cents: 450 });
-  void drain();
-  while (rounds >= 0) await setTimeout(1);
-  await left;
-  assert.deepEqual(changed, ["price", "price"]);
+  await assert.rejects((await openApp(t, shelf)).call(retire), /failed\. The app's logs have the cause/);
+  assert.equal(logged.mock.calls[0]!.arguments[0], "withdraw asks its caller first, so it runs only as a tool call");
   const unawaited = `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh"))};
 globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "[eval1]": { go: { description: "Go." } } } };
 new App(${JSON.stringify(about)}).fn.write(async () => { throw new Error("no database"); })();`;
   assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "-e", unawaited], { stdio: "pipe" }), /no database/);
-});
-
-let stock = 2;
-const stockroom = new App(about);
-/** Reserve lamps. */
-const reserve = stockroom.fn.write(({ quantity }: { quantity: number }): void => {
-  if (quantity > stock) throw new ToolError(`Only ${stock} left.`, { data: { left: stock } });
-  stock -= quantity;
-}, { destructive: false });
-/** Clear the stock. */
-const clear = stockroom.fn.write((): void => { stock = 0; });
-interface Job { job_id: TaskId; state: TaskState }
-const job = (): Job => ({ job_id: newTaskId(), state: { status: "working" } });
-/** Look at a job. */
-const findJob = stockroom.fn.read((_: { job_id: TaskId }): Job | null => null);
-/** Export stock asynchronously. */
-const exportStock = stockroom.task(stockroom.fn.write(job, { destructive: false }), { get: findJob });
-
-const stocked = (["reserve", "clear", "exportStock", "scanStock"] as const).map(name => ({ name, inputSchema: { type: "object" } }));
-const bind = ({ bindApps }: typeof import("holon-sh/runtime"), endpoint: string) => bindApps(
-  about,
-  {
-    catalog: {
-      tools: stocked,
-      tasks: { exportStock: true, scanStock: true },
-      annotations: {
-        reserve: { readOnlyHint: false, destructiveHint: false },
-        clear: { readOnlyHint: false },
-        exportStock: { readOnlyHint: false, destructiveHint: false },
-        scanStock: { readOnlyHint: true },
-      },
-    },
-    vague: { tools: stocked, annotations: { clear: { readOnlyHint: true, destructiveHint: true }, exportStock: { idempotentHint: true } } },
-  },
-  { catalog: { endpoint }, vague: { endpoint } },
-);
-let apps: ReturnType<typeof bind>;
-/** The server, which knows no such task, is asked. */
-const reached = (asked: Promise<void>): Promise<void> => assert.rejects(asked, { code: -32602 });
-const counter = new App(about);
-/** Say what an order would be. */
-const preview = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } })));
-/** Start an order. */
-const begin = counter.fn.read(async (): Promise<void> => void (await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } })));
-/** Stop a write task from a read. */
-const stopFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
-/** Answer a write task from a read. */
-const answerFromRead = counter.fn.read(async (): Promise<void> => apps.catalog.tasks.update(`exportStock:${Date.now()}:exp-1`, {}));
-/** Stop a write task via a read-task handle (foreign prefix still checked). */
-const stopForeignTask = counter.fn.read(async (): Promise<void> => apps.catalog.scanStock.task(`exportStock:${Date.now()}:exp-1`).cancel());
-/** Stop a write task by the id of a read task (never downgrades). */
-const stopDowngradedTask = counter.fn.read(async (): Promise<void> => apps.catalog.exportStock.task(`scanStock:${Date.now()}:scan-1`).cancel());
-/** Stop a read task by an id that Holon did not make, though it looks like one (reaches the server). */
-const stopOpaqueTask = counter.fn.read(async (): Promise<void> => reached(apps.catalog.scanStock.task("job:123:1").cancel()));
-/** Stop a task whose annotations omit readOnly/destructive hints (stays destructive). */
-const stopAmbiguousTask = counter.fn.write(async (): Promise<void> => apps.vague.tasks.cancel(`exportStock:${Date.now()}:exp-1`), { destructive: false });
-/** Stop a read task from a read (allowed). */
-const stopReadTask = counter.fn.read(async (): Promise<void> => reached(apps.catalog.scanStock.task(`scanStock:${Date.now()}:scan-1`).cancel()));
-/** Stop a non-destructive write task from a non-destructive write (allowed). */
-const stopWriteTask = counter.fn.write(async (): Promise<void> => reached(apps.catalog.exportStock.task(`exportStock:${Date.now()}:exp-1`).cancel()), { destructive: false });
-/** Stop a destructive task from a non-destructive write (refused). */
-const stopDestructiveTask = counter.fn.write(async (): Promise<void> => apps.catalog.tasks.cancel(`clear:${Date.now()}:1`), { destructive: false });
-/** Order everything. */
-const empty = counter.fn.write(async (): Promise<void> => void (await apps.catalog.clear()), { destructive: false });
-/** Order lamps. */
-const order = counter.fn.write(async ({ quantity }: { quantity: number }): Promise<void> => void (await apps.catalog.reserve({ quantity })), { destructive: false });
-/** Say why each way to order is refused. */
-const refusals = counter.fn.read(async (): Promise<{ heard: string[] }> => {
-  const heard: string[] = [];
-  const hear = ({ message }: Error) => { heard.push(message); };
-  await apps.catalog.tools.call({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
-  await apps.catalog.tasks.start({ name: "reserve", arguments: { quantity: 1 } }).catch(hear);
-  await apps.catalog.reserve({ quantity: 1 }).catch(hear);
-  return { heard };
-});
-/** Call what does not say that it changes anything. */
-const trust = counter.fn.read(async (): Promise<void> => {
-  await apps.vague.reserve({ quantity: 1 });
-  await apps.vague.clear();
-});
-
-test("a function calls only tools and task cancellations of its own effect or weaker", async t => {
-  const logged = t.mock.method(console, "error", () => {});
-  void [reserve, clear, exportStock];
-  const endpoint = `${await start(t, { default: stockroom })}/mcp`;
-  const root = temporary(t);
-  cpSync(join(import.meta.dirname, "../packages/node"), join(root, "copy"), { recursive: true });
-  symlinkSync(join(import.meta.dirname, "../node_modules"), join(root, "node_modules"));
-  apps = bind(await import(pathToFileURL(join(root, "copy/dist/runtime.js")).href), endpoint);
-  const { call } = await openApp(t, counter);
-
-  for (const [refused, refusal] of [
-    [preview, "preview is declared read and called catalog.reserve, which is not read-only"],
-    [begin, "begin is declared read and called catalog.reserve, which is not read-only"],
-    [stopFromRead, "stopFromRead is declared read and called catalog.exportStock, which is not read-only"],
-    [answerFromRead, "answerFromRead is declared read and called catalog.exportStock, which is not read-only"],
-    [stopForeignTask, "stopForeignTask is declared read and called catalog.exportStock, which is not read-only"],
-    [stopDowngradedTask, "stopDowngradedTask is declared read and called catalog.exportStock, which is not read-only"],
-    [stopAmbiguousTask, "stopAmbiguousTask is declared destructive: false and called vague.exportStock, which may be destructive"],
-    [stopDestructiveTask, "stopDestructiveTask is declared destructive: false and called catalog.clear, which may be destructive"],
-    [empty, "empty is declared destructive: false and called catalog.clear, which may be destructive"],
-  ] as const) {
-    await assert.rejects(call(refused), /failed\. The app's logs have the cause/, refused.name);
-    assert.equal(logged.mock.calls[0]!.arguments[0], refusal);
-    logged.mock.resetCalls();
-  }
-  const why = "refusals is declared read and called catalog.reserve, which is not read-only";
-  assert.deepEqual(await call(refusals), { heard: [why, why, why] });
-  // Cancelling a read task from a read, and a non-destructive write task from a non-destructive write, both reach the server!
-  await call(stopReadTask);
-  await call(stopOpaqueTask);
-  await call(stopWriteTask);
-  assert.equal(stock, 2);
-  await call(order, { quantity: 1 });
-  assert.equal(stock, 1);
-  await call(trust);
-  assert.equal(stock, 0);
 });
 
 const waiting = Promise.withResolvers<void>();

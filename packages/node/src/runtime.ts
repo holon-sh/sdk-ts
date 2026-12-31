@@ -13,13 +13,11 @@
  *
  * @module holon-sh/runtime
  */
-import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, ReadResourceRequest, ReadResourceResult, Tool as ListedTool, ToolAnnotations } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, CallToolRequest, CallToolRequestOptions, CallToolResult, InputRequiredResult, ReadResourceRequest, ReadResourceResult, Tool as ListedTool } from "@modelcontextprotocol/client";
 import type { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
-import { checkCall } from "#platform";
 import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
-import type { Effect } from "./holder.js";
 import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
 import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
@@ -56,8 +54,6 @@ export interface Identity { name: string; version: string }
  */
 export interface Contract {
   readonly tools: ReadonlyArray<Listed & { readonly inputSchema: object }>;
-  /** The tools' MCP annotations, by tool name. */
-  readonly annotations?: Readonly<Record<string, ToolAnnotations>>;
   /** What the server's functions return, by tool name, for those that return no object. */
   readonly returns?: Readonly<Record<string, Returns>>;
   /** The server's functions that start a task. */
@@ -175,13 +171,6 @@ async function withTasks<T>(link: EndpointLink, options: CallOptions | undefined
   return link.connected(options, (_connection, opts) => run(tasks, patient(opts)), tasks);
 }
 
-// https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
-function effectOf({ readOnlyHint, destructiveHint }: ToolAnnotations = {}): Effect {
-  return readOnlyHint ? "read" : destructiveHint === false ? "write" : "destructive";
-}
-
-const HOLON_TASK_ID = /^([^:]+):(\d{1,15}):(.+)$/s;
-
 const HEADER_MISMATCH = -32020;
 type WireToolResult = CallToolResult | InputRequiredResult | CreateTaskResult;
 const isCreateTaskResult = (value: WireToolResult): value is CreateTaskResult => "resultType" in value && value.resultType === "task";
@@ -194,9 +183,6 @@ function tools(link: Link, contract: Contract | null) {
     const label = `${name}.${request.name}`;
     const tool = definitions.get(request.name);
     if (!tool && contract) throw new Error(`Unknown tool ${label}.`);
-    const hints = contract?.annotations?.[request.name];
-    // A tool whose annotations say nothing of its effect is called without a check.
-    if ((hints?.readOnlyHint ?? hints?.destructiveHint) !== undefined) checkCall(label, effectOf(hints));
     const starting = acceptTask ? await loadTasks(given.signal) : undefined;
     const result = await link.session(given, async (client, options, connection) => {
       let inputSchema: unknown = tool?.definition.inputSchema;
@@ -237,27 +223,11 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
-  const checkTask = (method: "update" | "cancel", taskId: string, toolName?: string) => {
-    const match = HOLON_TASK_ID.exec(taskId);
-    const encoded = match && (match[2]!.length >= 13 || Boolean(contract?.annotations && Object.hasOwn(contract.annotations, match[1]!))) ? match[1] : undefined;
-    const targets = [encoded, toolName].filter(each => each !== undefined);
-    if (!targets.length) checkCall(`${name}.tasks/${method}`, "destructive");
-    for (const target of targets) checkCall(`${name}.${target}`, effectOf(contract?.annotations?.[target]));
-  };
-  const tasksOf = (link: EndpointLink, toolName?: string): Pick<Protocol<Untyped>["tasks"], "get" | "update" | "cancel"> => ({
-    get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
-    update: (taskId, inputResponses, options) => {
-      checkTask("update", taskId, toolName);
-      return withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts));
-    },
-    cancel: (taskId, options) => {
-      checkTask("cancel", taskId, toolName);
-      return withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts));
-    },
-  });
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
-    ...tasksOf(link),
+    get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
+    update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
+    cancel: (taskId, options) => withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts)),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
@@ -270,9 +240,9 @@ function tools(link: Link, contract: Contract | null) {
         default: return definition.outputSchema ? result.structuredContent : result;
       }
     };
-    const task = !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
+    const task = tasks && !link.hosted && contract?.tasks?.[toolName] && ((id: string) => taskHandle(
       link,
-      tasksOf(link, toolName),
+      tasks,
       toolName,
       id,
       result => (expectOutput(result.structuredContent), returned(result)),

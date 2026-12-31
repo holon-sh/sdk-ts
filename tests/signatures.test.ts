@@ -311,33 +311,6 @@ const refusals: [declared: string, ...why: string[]][] = [
 test("derive refuses, by place, everything that it cannot describe, including task and event effect violations", t => {
   const root = project(t, {
     "app.ts": `${imports}export const app = ${made};\n`,
-    "tools.ts": `import type { TaskId, TaskState } from "holon-sh"; import { app } from "./app.ts";
-/** Change a row. */
-export const change = app.fn.write((): void => {});
-/** Change it again. */
-export const again = app.fn.write((): void => {});
-/** Change one by another name. */
-export const peek = app.fn.read((): void => {
-  for (const each of [change, again]) each();
-  change();
-});
-/** Add a row. */
-export const add = app.fn.write((): void => change(), { destructive: false });
-interface Job { job_id: TaskId; state: TaskState }
-/** Look at a job. */
-export const look = app.fn.read((_: { job_id: TaskId }): Job | null => null);
-/** Bad task effects. */
-export const badTask = app.task(app.fn.write((): Job => { change(); throw 0; }, { destructive: false }), { get: look });
-/** Bad update effects. */
-export const badUpdate = badTask.update((_job, { ok }: { ok: boolean }): void => { if (ok) change(); });
-/** Bad result effects. */
-export const badResult = badTask.result((): string => { add(); return ""; });
-/** Bad event effects. */
-export const badEvent = app.event({
-  now: (): null => { add(); return null; },
-  poll: (): { id: number }[] => { change(); return []; },
-});
-`,
     "misplaced.ts": `import { app } from "./app.ts";
 const run = (): void => {};
 function declare() { return app.fn.read(run); }
@@ -404,16 +377,6 @@ ${refusals.map(([declared], index) => `/** Refused. */\nconst r${index} = app.fn
   });
   assert.throws(() => derive(join(root, "endless.ts")), /endless\.ts:4: endless input: a type in it nests without end; use Json/);
   for (const [file, expected] of [
-    ["tools.ts", [
-      `${join(root, "tools.ts")}:8: peek is declared read and called each, which may be destructive`,
-      `${join(root, "tools.ts")}:9: peek is declared read and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:12: add is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:17: badTask is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:19: badUpdate is declared destructive: false and called change, which may be destructive`,
-      `${join(root, "tools.ts")}:21: badResult is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:24: badEvent's now is declared read and called add, which is not read-only`,
-      `${join(root, "tools.ts")}:25: badEvent is declared read and called change, which may be destructive`,
-    ]],
     ["misplaced.ts", Array.from({ length: 12 }, (_, index) => `${join(root, "misplaced.ts")}:${index + 3}: ${misplaced}`)],
     ["server.ts", [
       "16: second: app.fn.read takes one function of (input?: { ... })",

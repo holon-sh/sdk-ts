@@ -8,7 +8,6 @@ import type * as Ast from "typescript/ast";
 import type * as Api from "typescript/sync";
 import type { Signature, Signatures } from "./index.js";
 import type { FileRules } from "./ext/files.shared.js";
-import { EFFECTS, refusal, type Effect } from "./holder.js";
 import { TAKEN } from "./protocol.js";
 
 /** The app's functions cannot be read from their types, because the app has no TypeScript 7.1 or later. */
@@ -333,24 +332,12 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const brand = checker.getTypeOfPropertyOfType(type, key);
     return brand && checker.getTypeOfPropertyOfType(brand, member);
   };
-  const effectOf = (type: Api.Type): Effect | undefined => {
-    const effect = brandOf(type, "effect");
-    return effect?.isStringLiteralType() ? EFFECTS.find(each => each === effect.value) : undefined;
-  };
   const callsIn = (body: Ast.Node): [Ast.CallExpression, Api.Type][] => {
     const calls: Ast.CallExpression[] = [];
     (function visit(node: Ast.Node) { if (ast.isCallExpression(node)) calls.push(node); node.forEachChild(visit); })(body);
     if (!calls.length) return [];
     const callees = checker.getTypeAtLocation(calls.map(({ expression }) => expression));
     return calls.map((call, index) => [call, callees[index]!]);
-  };
-  const checkCalls = (ownerName: string, effect: Effect, body: Ast.Node | undefined) => {
-    if (!body) return;
-    for (const [{ expression }, callee] of callsIn(body)) {
-      const called = effectOf(callee);
-      const why = called && refusal({ name: ownerName, effect }, expression.getText(), called);
-      if (why) refused.add(`${lineOf(expression)}: ${why}`);
-    }
   };
   const callbackOf = (type: Api.Type | undefined): Api.Signature | undefined => {
     const parts = type ? present(type) : [];
@@ -401,7 +388,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     return description ?? "";
   };
 
-  function declareSignature(name: string, kind: Kind, effect: Effect, call: Ast.CallExpression, outer: Ast.CallExpression): Signature | undefined {
+  function declareSignature(name: string, kind: Kind, isRead: boolean, call: Ast.CallExpression, outer: Ast.CallExpression): Signature | undefined {
     if (!VALID_NAME.test(name) || RESERVED_NAMES.has(name)) return void refuse(name, "is not a name a function can have");
     const arg0 = call.arguments[0]!;
     const arg0Type = checker.getTypeAtLocation(arg0);
@@ -410,8 +397,6 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       const now = memberCallback(arg0, arg0Type, "now");
       const poll = memberCallback(arg0, arg0Type, "poll");
       if (!now.sig || !poll.sig) return void refuse(name, "app.event requires now and poll functions");
-      checkCalls(`${name}'s now`, "read", now.body);
-      checkCalls(name, "read", poll.body);
       const signature: Signature = { description: describe(call, poll.expr, poll.body, name), event: true };
       const nowParams = paramsOf(now.sig), pollParams = paramsOf(poll.sig);
       if (nowParams.length > 1) refuse(name, "now takes at most one parameter (input); call context() inside the function");
@@ -430,13 +415,10 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
       return signature;
     }
 
-    const declarator = kind === "fn" ? `app.fn.${effect === "read" ? "read" : "write"}` : kind;
+    const declarator = kind === "fn" ? `app.fn.${isRead ? "read" : "write"}` : kind;
     const { sig, expr, body } = callback(arg0, arg0Type);
     if (!sig) return void refuse(name, `${declarator} takes one function of (input?: { ... }), with its type written`);
-    if (effectOf(arg0Type)) refuse(name, `${arg0.getText()} is already declared; pass ${declarator} an ordinary function`);
-    checkCalls(name, effect, body);
-    const options = call.arguments[1], optionsType = options && checker.getTypeAtLocation(options);
-    for (const hook of ["confirm", "content"] as const) checkCalls(`${name}'s ${hook}`, "read", memberCallback(options, optionsType, hook).body);
+    if (brandOf(arg0Type, "effect")) refuse(name, `${arg0.getText()} is already declared; pass ${declarator} an ordinary function`);
 
     const signature: Signature = { description: describe(outer, expr, body, name) };
     const params = paramsOf(sig), type = checker.getTypeAtLocation(call);
@@ -477,8 +459,7 @@ function read({ api, ast }: TypeScript, project: Api.Project, home: Api.Symbol, 
     const outer = ast.isCallExpression(call.parent) && checker.getTypeAtLocation(call.parent.expression) === task ? call.parent : call;
     const { parent: held } = outer;
     if (ast.isVariableDeclaration(held) && ast.isIdentifier(held.name) && held.parent.flags & ast.NodeFlags.Const && ast.isVariableStatement(held.parent.parent) && held.parent.parent.parent === source) {
-      const effect: Effect = isRead ? "read" : (effectOf(checker.getTypeAtLocation(call)) ?? "destructive");
-      const signature = declareSignature(held.name.text, kind, effect, call, outer);
+      const signature = declareSignature(held.name.text, kind, isRead, call, outer);
       if (signature) found[held.name.text] = signature;
     } else {
       refused.add(`${lineOf(call)}: a function is named by its const, so write it at the top level of the file as export const name = ${call.expression.getText()}(...)`);

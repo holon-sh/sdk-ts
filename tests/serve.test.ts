@@ -219,7 +219,7 @@ test("a malformed Holon context is a bad request", { timeout: 10000 }, async t =
     ["x-holon-caller", "reporter"],
     ["x-holon-caller", "session/reporter/extra"],
     ["x-holon-caller", "Session/reporter"],
-    ["x-holon-caller", "production/platform"],
+    ["x-holon-caller", "production/registry"],
     ["txn-token", "e30.e30=.signature"],
     ["txn-token", "e30.cGVyc29u.signature"],
     ["txn-token", token([])],
