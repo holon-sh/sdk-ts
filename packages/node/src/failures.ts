@@ -9,10 +9,22 @@ export type Outcome =
   | { readonly kind: "aborted"; readonly error: ProtocolError }
   | { readonly kind: "crash"; readonly error: ProtocolError };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value, function (this: Record<string, unknown>, key, member) {
+  if (!key.isWellFormed()) throw new Error("object key contains a lone UTF-16 surrogate, which is not JSON");
+  if (typeof member === "string" && !member.isWellFormed()) throw new Error(`${key} contains a lone UTF-16 surrogate, which is not JSON`);
   if (typeof member === "number" && !Number.isFinite(member)) throw new Error(`${key} is ${member}, which is not JSON`);
   if (member === null && this[key] instanceof Date) throw new Error(`${key} is an invalid Date, which is not JSON`);
+  if (typeof member === "function" || typeof member === "symbol") throw new Error(`${key} is a ${typeof member}, which is not JSON`);
   if (member === undefined && Array.isArray(this)) throw new Error(`${key} is undefined, which is not JSON`);
+  if (typeof member === "object" && member !== null && !Array.isArray(member) && !isPlainObject(member)) {
+    throw new TypeError(`${key} is not a plain JSON object`);
+  }
   return member;
 }));
 
@@ -36,7 +48,7 @@ function activeTraceId(): string | undefined {
 function wireObject(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new TypeError(`${label} must be a JSON object`);
   const wired = wire(value);
-  if (!isRecord(wired)) throw new TypeError(`${label} must be a JSON object`);
+  if (!isPlainObject(wired)) throw new TypeError(`${label} must be a JSON object`);
   return wired;
 }
 
@@ -57,6 +69,11 @@ function safeInspect(value: unknown): string {
   }
 }
 
+function requireString(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new TypeError(`${label} must be a string`);
+  return value;
+}
+
 function crashed(name: string, error: unknown): ProtocolError {
   const reference = activeTraceId() ?? crypto.randomUUID();
   console.error(`${name} failed (${reference})\n  ${safeInspect(error)}`);
@@ -73,26 +90,26 @@ export function classify(name: string, error: unknown, signal?: AbortSignal): Ou
     return { kind: "refusal", message, data };
   };
 
-  if (error instanceof FnError) {
-    let data: Record<string, unknown> | undefined;
-    if (error.data !== undefined) {
-      try {
-        data = wireObject(error.data, `${name}'s FnError data`);
-      } catch (invalid) {
-        return { kind: "crash", error: crashed(name, new Error(invalid instanceof Error ? invalid.message : String(invalid), { cause: error })) };
-      }
+  try {
+    if (error instanceof FnError) {
+      const rawData = error.data;
+      const data = rawData !== undefined ? wireObject(rawData, `${name}'s FnError data`) : undefined;
+      return refuse(requireString(error.message, `${name}'s FnError message`), data, { cause: error.cause });
     }
-    return refuse(error.message, data, { cause: error.cause });
-  }
-  if (error instanceof CallError) {
-    return refuse(error.message, optionalWireObject(error.data), { peer: `${error.app}.${error.tool}` });
-  }
-  const problem = ProtocolError.isInstance(error) ? readHolonProblem(error.data) : undefined;
-  if (problem) {
-    return refuse((error as ProtocolError).message, optionalWireObject(problem.data), { cause: error });
-  }
-  if (signal?.aborted && (error === signal.reason || (error instanceof Error && error.name === "AbortError"))) {
-    return { kind: "aborted", error: new ProtocolError(ProtocolErrorCode.InternalError, `${name} was cancelled.`) };
+    if (error instanceof CallError) {
+      const message = requireString(error.message, `${name}'s CallError message`);
+      const peer = `${requireString(error.app, `${name}'s CallError app`)}.${requireString(error.tool, `${name}'s CallError tool`)}`;
+      return refuse(message, optionalWireObject(error.data), { peer });
+    }
+    const problem = ProtocolError.isInstance(error) ? readHolonProblem(error.data) : undefined;
+    if (problem) {
+      return refuse(requireString((error as ProtocolError).message, `${name}'s ProtocolError message`), optionalWireObject(problem.data), { cause: error });
+    }
+    if (signal?.aborted && (error === signal.reason || (error instanceof Error && error.name === "AbortError"))) {
+      return { kind: "aborted", error: new ProtocolError(ProtocolErrorCode.InternalError, `${name} was cancelled.`) };
+    }
+  } catch (broken) {
+    return { kind: "crash", error: crashed(name, broken === error ? broken : new Error(safeInspect(broken), { cause: error })) };
   }
   return { kind: "crash", error: crashed(name, error) };
 }

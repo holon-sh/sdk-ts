@@ -48,6 +48,7 @@ const app = new App({
 });
 
 let badData: unknown = undefined;
+let customThrow: unknown = undefined;
 let abortAction: "abort-reason" | "abort-error" | "crash" | "unaborted-abort-error" = "abort-reason";
 let waiting = Promise.withResolvers<void>();
 
@@ -77,6 +78,11 @@ const refuseWithData = app.fn.read((): void => {
 /** Crash unconditionally. */
 const explode = app.fn.read((): void => {
   throw new Error("SELECT secret FROM creds");
+});
+
+/** Throw a dynamically chosen error (for boundary crash-safety tests). */
+const throwCustom = app.fn.read((): void => {
+  throw customThrow;
 });
 
 /** Relay a peer CallError without catching it. */
@@ -170,19 +176,109 @@ test("FnError logs cause server-side without leaking it on the wire, and non-obj
   assert.ok(rest.every(line => line.startsWith("  ")), warnText);
   assert.match(rest.join("\n"), /cause: Error: pg_lock_timeout 55P03/);
 
-  for (const invalid of [[1, 2], "text", null, new Date(), { n: Number.NaN }] as unknown[]) {
+  class CustomData {
+    toJSON() { return { code: "custom", count: 2 }; }
+  }
+  for (const [data, expected] of [
+    [new CustomData(), { code: "custom", count: 2 }],
+    [{ nested: new CustomData() }, { nested: { code: "custom", count: 2 } }],
+  ] as const) {
+    badData = data;
+    warned.mock.resetCalls();
+    errored.mock.resetCalls();
+    await assert.rejects(client.call(refuseWithData), error => {
+      assert.ok(error instanceof CallError);
+      assert.equal(error.message, "Should not leak.");
+      assert.deepEqual(error.data, expected);
+      return true;
+    });
+    assert.equal(warned.mock.callCount(), 1);
+    assert.equal(errored.mock.callCount(), 0);
+  }
+
+  const invalidDataCases: unknown[] = [
+    [1, 2],
+    "text",
+    null,
+    new Date(),
+    { n: Number.NaN },
+    { bad: "\uD800" },
+    { bad: "\uDC00" },
+    { "\uD800": 1 },
+    new Map([["k", "v"]]),
+    new Set([1, 2]),
+    /abc/,
+    new Error("secret-error-data"),
+    new Uint8Array([1, 2]),
+    { nested: new Map([["k", "v"]]) },
+    { fn: () => {} },
+    { sym: Symbol("s") },
+    { arr: [() => {}] },
+    { arr: [Symbol("s")] },
+    { toJSON() { throw Object.create(null); } },
+    { toJSON() { throw { get toString() { throw new Error("secret-tostring"); } }; } },
+  ];
+  for (const invalid of invalidDataCases) {
     badData = invalid;
     warned.mock.resetCalls();
     errored.mock.resetCalls();
     await assert.rejects(client.call(refuseWithData), error =>
       ProtocolError.isInstance(error)
       && error.code === -32603
+      && !/secret-tostring|secret-error-data|Cannot convert/.test(error.message)
       && /^refuseWithData failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
     assert.equal(warned.mock.callCount(), 0);
     assert.equal(errored.mock.callCount(), 1);
     const logged = String(errored.mock.calls[0]!.arguments[0]);
     assert.match(logged, /Should not leak\./);
     assert.match(logged, /invalid-data-original-cause/);
+  }
+});
+
+test("boundary classification redacts throwing getters/non-string messages and drops invalid CallError data", async t => {
+  const warned = t.mock.method(console, "warn", () => {});
+  const errored = t.mock.method(console, "error", () => {});
+  const client = await openApp(t, app);
+
+  const withGetter = <T extends object>(obj: T, prop: PropertyKey, get: () => unknown): T =>
+    Object.defineProperty(obj, prop, { get, configurable: true });
+  const baseResult: CallError["result"] = { resultType: "complete", isError: true, content: [{ type: "text", text: "Peer refused." }] };
+
+  for (const badCallData of [{ bad: "\uD800" }, { "\uD800": 1 }, new Map([["k", "v"]]), new Set([1]), { arr: [Symbol("s")] }]) {
+    customThrow = new CallError("peer", "op", { ...baseResult, structuredContent: badCallData });
+    warned.mock.resetCalls();
+    errored.mock.resetCalls();
+    await assert.rejects(client.call(throwCustom), error =>
+      error instanceof CallError && error.message === "Peer refused." && error.data === undefined);
+    assert.equal(warned.mock.callCount(), 1);
+    assert.equal(errored.mock.callCount(), 0);
+  }
+
+  const secret = "LEAKED_BOUNDARY_GETTER_SECRET";
+  const brokenErrors: unknown[] = [
+    withGetter(new FnError("Refused."), "data", () => { throw new Error(secret); }),
+    withGetter(new FnError("Refused."), "message", () => { throw new Error(secret); }),
+    withGetter(new FnError("Refused."), "cause", () => { throw new Error(secret); }),
+    withGetter(new FnError("Refused."), "message", () => 12345),
+    withGetter(new CallError("peer", "op", baseResult), "message", () => { throw new Error(secret); }),
+    withGetter(new CallError("peer", "op", baseResult), "data", () => { throw new Error(secret); }),
+    withGetter(new CallError("peer", "op", baseResult), "app", () => { throw new Error(secret); }),
+    withGetter(new ProtocolError(1001, "Connect"), "data", () => { throw new Error(secret); }),
+    withGetter(new ProtocolError(1001, "Connect", { type: "https://holonlabs.ai/problems/connect-required" }), "message", () => { throw new Error(secret); }),
+  ];
+
+  for (const broken of brokenErrors) {
+    customThrow = broken;
+    warned.mock.resetCalls();
+    errored.mock.resetCalls();
+    await assert.rejects(client.call(throwCustom), error =>
+      ProtocolError.isInstance(error)
+      && error.code === -32603
+      && !error.message.includes(secret)
+      && !error.message.includes("slice")
+      && /^throwCustom failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/.test(error.message));
+    assert.equal(warned.mock.callCount(), 0);
+    assert.equal(errored.mock.callCount(), 1);
   }
 });
 
