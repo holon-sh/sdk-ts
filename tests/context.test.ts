@@ -85,6 +85,6 @@ test("context().owner identifies signed-in users and apps, refuses anonymous cal
 
   assert.equal(await user.call(whoOwns), "user:https://auth.example:ada");
   assert.equal(await appOnly.call(whoOwns), "app_shop");
-  await assert.rejects(anon.call(whoOwns), { name: "ToolCallError", text: "Sign in first." });
+  await assert.rejects(anon.call(whoOwns), { name: "CallError", text: "Sign in first." });
   assert.equal(await anon.call(maybe), "guest");
 });

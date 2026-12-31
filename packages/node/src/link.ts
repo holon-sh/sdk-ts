@@ -1,5 +1,5 @@
 import { context, propagation } from "@opentelemetry/api";
-import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, PriorDiscovery, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { CacheableRequestOptions, Client, ClientExtension, JsonSchemaValidator, PriorDiscovery, ProtocolError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import { fetchEndpoint, peerAccess } from "#platform";
 import { filesExtension } from "./ext/files.client.js";
@@ -57,8 +57,11 @@ const loadClient = () => (clientRuntime ??= import("@modelcontextprotocol/client
   throw error;
 }));
 
-export const isProtocolError = (error: unknown, ...codes: number[]): boolean =>
+export const isProtocolError = (error: unknown, ...codes: number[]): error is ProtocolError =>
   Boolean(loadedClient?.ProtocolError.isInstance(error) && codes.includes(error.code));
+
+export const createProtocolError = (code: number, message: string, data?: unknown): ProtocolError =>
+  new loadedClient!.ProtocolError(code, message, data);
 
 /** Where an app's environment says the server `name` is. On Holon, which serves its events, `events` asks for Holon's own endpoint for that server. */
 export function environment(name: string, identity?: IdentityOverride, events = false): Endpoint {
@@ -127,6 +130,11 @@ export function endpointLink(identity: Identity, name: string, endpoint: Endpoin
     const active = await open(resolved, options.signal, extension);
     try {
       return await run(active, options);
+    } catch (error) {
+      if (options.signal?.aborted && loadedClient?.SdkError.isInstance(error) && error.code === loadedClient.SdkErrorCode.RequestTimeout) {
+        throw options.signal.reason;
+      }
+      throw error;
     } finally {
       await active.close();
     }

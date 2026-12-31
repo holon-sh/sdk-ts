@@ -1,5 +1,5 @@
-import { App, ask, context, inputRequired, newTaskId, type Accept, type Format, type Integer, type Json, type Maximum, type MaxSize, type Minimum, type Sent, type TaskId, type TaskState } from "holon-sh";
-import { testApp } from "holon-sh/testing";
+import { App, ask, CallError, context, FnError, inputRequired, newTaskId, type Accept, type Format, type Integer, type Json, type Maximum, type MaxSize, type Minimum, type Sent, type TaskId, type TaskState } from "holon-sh";
+import { CallError as TestingCallError, testApp } from "holon-sh/testing";
 
 interface Order {
   id: string & { readonly __brand: "OrderId" };
@@ -129,3 +129,8 @@ export const found: { run_id: string; workflow: string } | null = await client.c
 await client.call(shipping, { run_id, question_id: "1", question: "Ship it?", yes: true });
 export const { placedAt }: { placedAt: string } = await client.call(reporting, { run_id });
 export const json: Json = [1, "x", null, { a: true }] as Sent<Json>;
+export const fnErr = new FnError("nope", { data: { code: "nope" }, cause: new Error("db") });
+export const callErrChecks = (error: CallError): [string, string, boolean, string | undefined, unknown, TestingCallError] =>
+  [error.app, error.tool, error.cancelled, error.text, error.data, error];
+// @ts-expect-error
+new FnError("nope", { data: [1, 2] });

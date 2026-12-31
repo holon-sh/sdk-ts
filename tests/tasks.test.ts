@@ -1,11 +1,11 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import type { CallToolResult as ToolAnswer } from "@modelcontextprotocol/client";
+import { ProtocolError, type CallToolResult as ToolAnswer } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler, McpServer, type CallToolResult, type ClientCapabilities } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { App, inputRequired, newTaskId, ToolError, type MaxLength, type TaskId, type TaskState } from "holon-sh";
-import { bindApps, createApps, ToolCallError, type AppClient, type ElicitHandler, type Untyped } from "holon-sh/runtime";
+import { App, FnError, inputRequired, newTaskId, type MaxLength, type TaskId, type TaskState } from "holon-sh";
+import { bindApps, CallError, createApps, type AppClient, type ElicitHandler, type Untyped } from "holon-sh/runtime";
 import { connectClient, environment, openApp, serve } from "./helpers.ts";
 
 // https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#extension-identifier
@@ -90,8 +90,8 @@ const get_export = reports.fn.read(({ export_id }: { export_id: TaskId }): Expor
 /** Export a store's orders. */
 const export_orders = reports.task(
   reports.fn.write(async ({ store }: { store: string }): Promise<Export> => {
-    if (store === "none") throw new ToolError("No such store.", { data: { code: "none" } });
-    const job: Export = { export_id: newTaskId(), store, state: store === "quick" ? { status: "completed" } : { status: "working" } };
+    if (store === "none") throw new FnError("No such store.", { data: { code: "none" } });
+    const job: Export = { export_id: newTaskId(), store, state: store === "quick" ? { status: "completed" } : store === "cancelled" ? { status: "cancelled" } : { status: "working" } };
     if (store !== "unsaved") save(job);
     return job;
   }, { destructive: false, confirm: ({ store }) => (store === "all" ? "All?" : null) }),
@@ -106,14 +106,14 @@ const stop_export = export_orders.cancel(job => save({ ...job, state: { status: 
 
 /** Get the address of an export that is ready. */
 const find_export = export_orders.result(({ store, drive }): { url: string } => {
-  if (drive === "gone") throw new ToolError("The drive is gone.", { data: { code: "gone" } });
+  if (drive === "gone") throw new FnError("The drive is gone.", { data: { code: "gone" } });
   return { url: drive ?? store };
 });
 
 /** Look at an audit. */
 const get_audit = reports.fn.read(({ audit_id }: { audit_id: TaskId }): Audit & { stores: number } => {
   const audit = audits.get(audit_id);
-  if (!audit) throw new ToolError("No such audit.");
+  if (!audit) throw new FnError("No such audit.");
   return { ...audit, stores: exported.size };
 });
 
@@ -183,18 +183,19 @@ test("a task starts, tells how it is, and stops", { timeout: 20_000 }, async t =
   for (const [task, called] of [[await client.export_orders.start({ store: "la" }), "export_orders"], [await client.audit.start(), "audit"]] as const) {
     await task.cancel();
     assert.deepEqual(await task.status(), { status: "cancelled" });
-    await assert.rejects(task.result(), { name: "ToolCallError", message: `reports.${called}: the task was cancelled` });
+    await assert.rejects(task.result(), { name: "CallError", app: "reports", tool: called, cancelled: true, message: `reports.${called} was cancelled.` });
   }
   assert.equal(changed.mock.callCount(), 2);
   assert.deepEqual(await person.call(export_orders, { store: "quick" }), { url: "quick" });
   assert.deepEqual((await person.call(get_export, { export_id: only().export_id }))?.store, "quick");
+  await assert.rejects(person.call(export_orders, { store: "cancelled" }), { name: "CallError", app: "app", tool: "export_orders", cancelled: true, message: "app.export_orders was cancelled." });
 });
 
 test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   const logged = t.mock.method(console, "error", () => {});
   const { client } = await serving(t);
-  await assert.rejects(client.export_orders.start({ store: "none" }), { name: "ToolCallError", text: "No such store.", data: { code: "none" } });
-  await assert.rejects(client.export_orders.start({ store: "all" }), { name: "ToolCallError", message: /additional input required: All\?/ });
+  await assert.rejects(client.export_orders.start({ store: "none" }), { name: "CallError", app: "reports", tool: "export_orders", cancelled: false, text: "No such store.", data: { code: "none" } });
+  await assert.rejects(client.export_orders.start({ store: "all" }), { name: "CallError", message: /additional input required: All\?/ });
   for (const [store, why] of [["unsaved", /You have no such export_id/], ["forgetful", /get_export asks a new question each time it is called/]] as const) {
     await assert.rejects(client.export_orders.start({ store }), { code: -32603, message: /export_orders failed/ });
     assert.match(String(logged.mock.calls.at(-1)!.arguments[0]), why);
@@ -203,10 +204,10 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   const run = await client.export_orders.start({ store: "sf" });
   become({ status: "failed", message: "The store closed." });
   assert.deepEqual(await run.status(), { status: "failed", message: "The store closed." });
-  await assert.rejects(run.result(), { name: "ToolCallError", text: "The store closed." });
+  await assert.rejects(run.result(), { name: "CallError", text: "The store closed." });
   become({ status: "completed" }, { drive: "gone" });
   assert.deepEqual(await run.status(), { status: "failed", message: "The drive is gone." });
-  await assert.rejects(run.result(), { name: "ToolCallError", text: "The drive is gone.", data: { code: "gone" } });
+  await assert.rejects(run.result(), { name: "CallError", text: "The drive is gone.", data: { code: "gone" } });
   become({ status: "done" } as unknown as TaskState);
   await assert.rejects(run.status(), { code: -32603, message: /logs have the cause/ });
   become({ status: "working" });
@@ -214,9 +215,9 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   const checking = await client.audit.start();
   const [checked] = audits.values();
   audits.set(checked!.audit_id, { ...checked!, state: inputRequired("Go on?", { url: "https://example.com/audit" }) });
-  await assert.rejects(checking.cancel(), { code: -32603, message: /audit's task failed/ });
+  await assert.rejects(checking.cancel(), { code: -32603, message: /stop_audit failed/ });
   audits.clear();
-  await assert.rejects(checking.status(), { code: -32602, message: /No such audit\./ });
+  await assert.rejects(checking.status(), { name: "CallError", tool: "audit", message: /No such audit\./ });
 
   const id = only().export_id;
   for (const unknown of [`export_orders:${checked!.audit_id}`, `get_export:${id}`, id, `${run.id}0`]) {
@@ -230,8 +231,11 @@ test("a task belongs to whoever started it", { timeout: 20_000 }, async t => {
   await assert.rejects(nobody.call(export_orders, { store: "sf" }), { text: "Sign in first." });
   const { id } = await client.export_orders.start({ store: "sf" });
   const { export_id } = only();
+  for (const ask of ["get", "cancel"] as const) {
+    await assert.rejects(other.tasks[ask](id), { code: -32602, message: /Task not found/ });
+    await assert.rejects(nobody.tasks[ask](id), { name: "CallError", tool: "export_orders", message: /Sign in first/ });
+  }
   for (const stranger of [other, nobody]) {
-    for (const ask of ["get", "cancel"] as const) await assert.rejects(stranger.tasks[ask](id), { code: -32602, message: /Task not found|Sign in first/ });
     for (const fn of [get_export, stop_export, find_export]) await assert.rejects(stranger.call(fn, { export_id }), { text: /You have none with this id\.|Sign in first\./ });
   }
   assert.deepEqual(only().state, { status: "working" });
@@ -300,11 +304,11 @@ test("a person answers what a task asks", { timeout: 20_000 }, async t => {
     message: "Which drive?",
     inputRequests: { [key]: { method: "elicitation/create", params: { mode: "form", message: "Which drive?", requestedSchema: { type: "object", properties: { drive: { type: "string", maxLength: 5 } }, required: ["drive"] } } } },
   });
-  await assert.rejects(run.result(), { name: "ToolCallError", message: /Which drive\?/ });
+  await assert.rejects(run.result(), { name: "CallError", message: /Which drive\?/ });
 
   await update(run.id, { [old]: { action: "accept", content: { drive: "A" } } });
   await update(run.id, { [key]: { action: "cancel" } });
-  for (const [content, why] of [[{}, /drive/], [{ drive: "too long" }, /too long/]] as const) await assert.rejects(update(run.id, { [key]: { action: "accept", content } }), { code: -32602, message: why });
+  for (const [content, why] of [[{}, /drive/], [{ drive: "too long" }, /too long/]] as const) await assert.rejects(update(run.id, { [key]: { action: "accept", content } }), { name: "CallError", tool: "export_orders", message: why });
   assert.deepEqual(await run.status(), waiting);
   await update(run.id, { [key]: { action: "accept", content: { drive: "C" } } });
   assert.deepEqual(await run.result(), { url: "C" });
@@ -324,7 +328,7 @@ test("the clients of a person who can be asked put a task's question to them", {
   const asked: string[] = [];
   const answer: ElicitHandler = question => (asked.push(question.message), { action: "accept", content: { drive: "C" } });
   become(inputRequired("Which drive?"));
-  await assert.rejects(run.result({ elicit: () => ({ action: "cancel" }) }), { name: "ToolCallError", message: /Which drive\?/ });
+  await assert.rejects(run.result({ elicit: () => ({ action: "cancel" }) }), { name: "CallError", message: /Which drive\?/ });
   await assert.rejects(run.result({ signal: AbortSignal.timeout(50), elicit: () => new Promise(() => {}) }), { name: "TimeoutError" });
   assert.deepEqual(await run.result({ elicit: answer }), { url: "C" });
   assert.deepEqual(asked, ["Which drive?"]);
@@ -376,6 +380,7 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
     () => ({ result: { resultType: "complete", ...task, status: "completed", result: packed } }),
     () => new Response(null, { status: 403 }),
     () => ({ result: { resultType: "complete", ...task, status: "failed", error: { code: -32001, message: "It ended.", data: { by: "a restart" } } } }),
+    () => ({ result: { resultType: "complete", ...task, status: "failed", error: { code: -32001, message: "It ended.", data: { by: "a restart" } } } }),
     () => ({ result: { resultType: "complete", ...packed } }),
   ];
   const fetch: typeof globalThis.fetch = async (_, init) => {
@@ -386,7 +391,9 @@ test("a wait for a task outlasts a server that is away for a while, and a start 
   const { packer: { pack } } = bindApps(shop, { packer: { tools: [{ name: "pack", inputSchema: {}, outputSchema: {} }], tasks: { pack: true } } }, { packer: { endpoint: "http://packer.localhost/mcp", fetch } });
   assert.deepEqual(await pack.task("786512e2").result(), { size: "small" });
   await assert.rejects(pack.task("786512e2").result(), { status: 403 });
-  await assert.rejects(pack.task("786512e2").result(), { name: "ToolCallError", text: "It ended.", data: { by: "a restart" } });
+  assert.deepEqual(await pack.task("786512e2").status(), { status: "failed", message: "It ended." });
+  await assert.rejects(pack.task("786512e2").result(), error =>
+    ProtocolError.isInstance(error) && !(error instanceof CallError) && error.code === -32001 && error.message === "It ended." && (error.data as { by?: string })?.by === "a restart");
   const atOnce = await pack.start({});
   assert.deepEqual([await atOnce.status(), await atOnce.result()], [{ status: "completed", value: { size: "small" } }, { size: "small" }]);
 });

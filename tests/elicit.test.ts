@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { acceptedContent, inputRequired, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { bindApps, ToolCallError } from "holon-sh/runtime";
+import { bindApps, CallError } from "holon-sh/runtime";
 import { serve } from "./helpers.ts";
 
 test("elicitation forwards declines, bounds repeated questions, and reports unanswered URL questions", { timeout: 10000 }, async t => {
@@ -23,15 +23,15 @@ test("elicitation forwards declines, bounds repeated questions, and reports unan
     return server;
   });
   const app = bindApps({ name: "checkout", version: "1" }, { orders: { tools: [{ name: "ship", inputSchema: z.toJSONSchema(input), outputSchema: { type: "object" } }] } as const }, { orders: { endpoint } }).orders;
-  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "decline" }) }), thrown => thrown instanceof ToolCallError && /Nothing shipped/.test(thrown.message));
-  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "M" } }) }), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
+  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "decline" }) }), thrown => thrown instanceof CallError && thrown.app === "orders" && thrown.tool === "ship" && !thrown.cancelled && /Nothing shipped/.test(thrown.message));
+  await assert.rejects(app.ship({ id: "A-1" }, { elicit: () => ({ action: "accept", content: { size: "M" } }) }), thrown => thrown instanceof CallError && thrown.result.resultType === "input_required" && thrown.message.includes(question));
   const caller = new AbortController();
   const gone = t.mock.fn(() => { caller.abort(new Error("gone")); return { action: "decline" as const }; });
   await assert.rejects(app.ship({ id: "both" }, { elicit: gone, signal: caller.signal }), /gone/);
   assert.equal(gone.mock.callCount(), 1);
   const elicit = t.mock.fn(() => undefined);
   for (const options of [{}, { elicit }]) {
-    await assert.rejects(app.ship({ id: "connect" }, options), thrown => thrown instanceof ToolCallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");
+    await assert.rejects(app.ship({ id: "connect" }, options), thrown => thrown instanceof CallError && thrown.result.resultType === "input_required" && thrown.message === "orders.ship: additional input required: Connect your account. https://orders.example/connect");
   }
   assert.equal(elicit.mock.callCount(), 1);
 });

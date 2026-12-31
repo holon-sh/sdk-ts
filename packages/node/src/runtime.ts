@@ -8,7 +8,7 @@
  * const { cents } = await apps.shop.price_of({ item: "tea" });
  * ```
  *
- * Import from here what such code needs beside `apps`, such as {@link ToolCallError}, and {@link bindApps} for a client
+ * Import from here what such code needs beside `apps`, such as {@link CallError}, and {@link bindApps} for a client
  * of a server at an address of your own.
  *
  * @module holon-sh/runtime
@@ -19,11 +19,11 @@ import { eventSource } from "./ext/events.client.js";
 import { inlined, written } from "./ext/files.client.js";
 import { answersTo, taskHandle } from "./ext/tasks.client.js";
 import { endpointLink, environment, expect, hostedLink, isProtocolError, patient, untilAborted, type EndpointLink, type IdentityOverride, type Link } from "./link.js";
-import { CHANGES, TAKEN, ToolCallError, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
+import { CallError, CHANGES, FN_ERROR_PROBLEM, readHolonProblem, TAKEN, type AppClient, type AuthProvider, type CallMetadata, type CallOptions, type CreateTaskResult, type DetailedTask, type EventSource, type HolonApps, type OwnApp, type Protocol, type Returns, type SessionClient, type Startable, type Tool, type ToolCall, type ToolCallOptions, type ToolResult, type Untyped, type Watchable } from "./protocol.js";
 import { watching } from "./watch.js";
 
 export { downloads } from "./ext/files.shared.js";
-export { ToolCallError } from "./protocol.js";
+export { CallError } from "./protocol.js";
 export type { AppClient, AsData, AuthProvider, CallOptions, CallMetadata, CompleteResult, CreateTaskResult, DetailedTask, ElicitHandler, Event, EventSource, EventSubscribeOptions, HolonApps, OwnApp, Preparable, Protocol, Returned, Returns, Server, SessionClient, Startable, Task, TaskProgress, Tool, ToolCall, ToolCallOptions, ToolResult, Tools, Untyped, Watchable } from "./protocol.js";
 
 /**
@@ -223,17 +223,35 @@ function tools(link: Link, contract: Contract | null) {
     return { ...result, resultType: "complete" } as ToolResult<unknown>;
   };
   const call = ((request, options) => invoke(request, options)) as Protocol<Untyped>["tools"]["call"];
+  const decodeTaskRefusal = (method: "get" | "update" | "cancel", taskId: string, toolName?: string) => (error: unknown): never => {
+    if (isProtocolError(error, -32602)) {
+      const problem = readHolonProblem(error.data);
+      if (problem?.type === FN_ERROR_PROBLEM) {
+        const tool = toolName ?? /^([^:]+):/.exec(taskId)?.[1] ?? `tasks/${method}`;
+        throw new CallError(name, tool, {
+          resultType: "complete",
+          isError: true,
+          content: [{ type: "text", text: error.message }],
+          ...(problem.data !== undefined && { structuredContent: problem.data }),
+        });
+      }
+    }
+    throw error;
+  };
+  const tasksOf = (link: EndpointLink, toolName?: string): Pick<Protocol<Untyped>["tasks"], "get" | "update" | "cancel"> => ({
+    get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>).catch(decodeTaskRefusal("get", taskId, toolName)),
+    update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)).catch(decodeTaskRefusal("update", taskId, toolName)),
+    cancel: (taskId, options) => withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts)).catch(decodeTaskRefusal("cancel", taskId, toolName)),
+  });
   const tasks: Protocol<Untyped>["tasks"] | undefined = link.hosted ? undefined : Object.freeze<Protocol<Untyped>["tasks"]>({
     start: ((request, options) => invoke(request, options, true)) as Protocol<Untyped>["tasks"]["start"],
-    get: (taskId, options) => withTasks(link, options, (ext, opts) => ext.get(taskId, opts) as Promise<DetailedTask>),
-    update: (taskId, inputResponses, options) => withTasks(link, options, (ext, opts) => ext.update(taskId, inputResponses, opts)),
-    cancel: (taskId, options) => withTasks(link, options, (ext, opts) => ext.cancel(taskId, opts)),
+    ...tasksOf(link),
   });
   const watch = link.hosted ? undefined : watching(link, CHANGES);
   const functions: Record<string, Tool<Record<string, unknown>, unknown> & Partial<Startable<Record<string, unknown>, unknown> & Watchable<Record<string, unknown>, unknown>>> = Object.create(null);
   for (const [toolName, { definition, expectOutput }] of definitions) if (!Object.hasOwn(TAKEN, toolName)) {
     const returned = (result: ToolResult<unknown>): unknown => {
-      if (result.resultType === "input_required" || result.isError) throw new ToolCallError(name, toolName, result);
+      if (result.resultType === "input_required" || result.isError) throw new CallError(name, toolName, result);
       switch (contract?.returns?.[toolName]) {
         case "void": return undefined;
         case "value": return (result.structuredContent as { result: unknown }).result;

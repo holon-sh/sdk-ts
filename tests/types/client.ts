@@ -1,4 +1,4 @@
-import type { AppClient, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskProgress, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
+import type { AppClient, CallError, CompleteResult, CreateTaskResult, HolonApps, OwnApp, SessionClient, Task, TaskProgress, ToolCall, ToolResult, Tools, Untyped } from "holon-sh/runtime";
 
 interface Mail {
   inputs: { search: { query: string; limit?: number }; refresh: {}; archive: { id: string }; tasks: { list: string }; then: { after: string }; status: { folder: string } };
@@ -73,6 +73,7 @@ export const awaited: { url: string } = await apps.reports.exportOrders({ store:
 const relayed: SessionClient<Reports> = apps.reports;
 await relayed.pack({ id: "1" });
 
+export const relayedCallError = (error: CallError): [string, string, boolean] => [error.app, error.tool, error.cancelled];
 // @ts-expect-error
 apps.mail.events;
 // @ts-expect-error

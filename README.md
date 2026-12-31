@@ -10,7 +10,7 @@ Holon allows functions to be usable by both agents (e.g. Claude, ChatGPT) *and* 
 
 ```ts
 // server.ts
-import { App, ToolError } from "holon-sh";
+import { App, FnError } from "holon-sh";
 
 const app = new App({ name: "com.example/shop", version: "0.1.0", description: "A shop" });
 export default app;
@@ -20,13 +20,13 @@ const prices = new Map([["tea", 450]]);
 /** Look up what an item costs, in cents. */
 export const price_of = app.fn.read(({ item }: { item: string }): number => {
   const cents = prices.get(item);
-  if (cents === undefined) throw new ToolError(`${item} is not on sale.`);
+  if (cents === undefined) throw new FnError(`${item} is not on sale.`);
   return cents;
 });
 
 /** Order an item. */
 export const order = app.fn(({ item }: { item: string }): void => {
-  if (!prices.has(item)) throw new ToolError(`${item} is not on sale.`);
+  if (!prices.has(item)) throw new FnError(`${item} is not on sale.`);
   console.log(`New order: ${item}`);
 });
 ```

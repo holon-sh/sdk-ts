@@ -28,8 +28,11 @@ import type { HolonFn, Sent, Signature, TaskFn } from "./index.js";
 import { callerIdentifier, type Caller, type Principal } from "./context.js";
 import { downloads } from "./ext/files.shared.js";
 import { taskHandle } from "./ext/tasks.client.js";
-import { bindApps, ToolCallError, type AppClient, type ToolCallOptions, type ToolResult, type Untyped } from "./runtime.js";
+import { CallError, type CompleteResult } from "./protocol.js";
+import { bindApps, type AppClient, type ToolCallOptions, type Untyped } from "./runtime.js";
 import { handle, type App } from "./serve.js";
+
+export { CallError };
 
 /** Whose calls a test makes. */
 export interface TestOptions {
@@ -61,7 +64,7 @@ export interface TestApp extends Pick<AppClient<Untyped>, "tools" | "tasks">, As
   readonly url: string;
   /**
    * Calls one of the app's functions over MCP, or runs one of its tasks to its end. Returns what the caller gets, and
-   * throws a {@link ToolCallError} when the function refuses.
+   * throws a {@link CallError} when the function refuses.
    */
   call<F extends HolonFn>(fn: F, ...args: Arguments<F["~holon.fn"]["input"]>): Promise<Output<F>>;
   /** Stops serving the app. */
@@ -107,18 +110,27 @@ export async function testApp(app: App["default"], { principal, caller }: TestOp
       asked = message;
       return message === confirm ? { action: "accept", ...(typed !== undefined && { content: { confirmation: typed } }) } : { action: "decline" };
     };
-    const started = await client.tasks.start({ name, arguments: input }, options);
-    const result = started.resultType === "task"
-      ? await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, done => done, 0).result(options).catch((error: unknown) => {
-          if (error instanceof ToolCallError) return error.result;
-          throw error;
-        }) as ToolResult<unknown>
-      : started;
-    const unexpected = asked !== confirm && `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`;
-    if (result.resultType === "input_required" || result.isError) {
-      const failed = new ToolCallError("app", name, result);
-      throw unexpected ? new Error(unexpected, { cause: failed }) : failed;
+    const mismatch = () => asked !== confirm
+      ? `${name} was expected to ask ${JSON.stringify(confirm)}, and ${asked === undefined ? "did not ask" : `asked ${JSON.stringify(asked)}`}`
+      : undefined;
+    let result: CompleteResult<unknown>;
+    try {
+      const started = await client.tasks.start({ name, arguments: input }, options);
+      if (started.resultType === "task") {
+        result = await taskHandle({ name: "app", endpoint: () => ({ endpoint: url }) }, client.tasks, name, started.taskId, done => done, 0).result(options) as CompleteResult<unknown>;
+      } else if (started.resultType === "input_required" || started.isError) {
+        throw new CallError("app", name, started);
+      } else {
+        result = started;
+      }
+    } catch (error) {
+      if (error instanceof CallError) {
+        const unexpected = mismatch();
+        if (unexpected && (asked !== undefined || error.result.resultType === "input_required")) throw new Error(unexpected, { cause: error });
+      }
+      throw error;
     }
+    const unexpected = mismatch();
     if (unexpected) throw new Error(unexpected);
     if (signature?.file) return downloads(result)[0];
     return signature?.value ? (result.structuredContent as { result?: unknown }).result : signature?.outputSchema && result.structuredContent;
