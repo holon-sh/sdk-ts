@@ -4,7 +4,6 @@ import { getCallSites } from "node:util";
 import { CLIENT_CAPABILITIES_META_KEY, inputRequired as ask } from "@modelcontextprotocol/server";
 import type { CallToolResult, ClientCapabilities, InputRequest, InputResponseView, McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { context } from "./context.js";
-import type { Effect } from "./holder.js";
 import type { HolonFn, Signature } from "./index.js";
 import { ToolError, type Constraint } from "./protocol.js";
 
@@ -103,15 +102,15 @@ export interface Asked {
  *
  * @category Types of declarations
  */
-export interface TaskFn<Job, Id, E extends Effect = Effect> {
+export interface TaskFn<Job, Id> {
   /**
    * Declares the function that saves a person's answer to {@link inputRequired}. It takes the job and one named answer: a
    * `boolean`, or a type or `null`, which it is when the person declines. Where the client can show a form, the person
    * fills in the answer, and the agent can't. A task may have several, for questions of several kinds.
    */
-  update<F extends (job: Readonly<Job> & { readonly state: Waits }, answer: never) => Awaitable<void>>(run: F): F & HolonFn<Id & Asked & Parameters<F>[1], string, E>;
+  update<F extends (job: Readonly<Job> & { readonly state: Waits }, answer: never) => Awaitable<void>>(run: F): F & HolonFn<Id & Asked & Parameters<F>[1], string>;
   /** Declares the function that stops the work of a job. It runs only for a job that has not ended. */
-  cancel<F extends (job: Readonly<Job>) => Awaitable<void>>(run: F): F & HolonFn<Id, string, E>;
+  cancel<F extends (job: Readonly<Job>) => Awaitable<void>>(run: F): F & HolonFn<Id, string>;
   /** Declares the function that returns what a completed job made, where that is not the job itself. */
   result<F extends (job: Readonly<Job>) => unknown>(run: F): F & HolonFn<Id, F extends (...args: never[]) => infer R ? Awaited<R> : never, "read">;
 }

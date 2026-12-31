@@ -16,43 +16,10 @@ const globals = globalThis as unknown as Record<symbol, unknown>;
 export const sharedStorage = <T>(name: string): AsyncLocalStorage<T> => (globals[Symbol.for(name)] ??= new AsyncLocalStorage()) as AsyncLocalStorage<T>;
 
 export const holder: AsyncLocalStorage<Answering> = sharedStorage("holon.request");
-export const EFFECTS = ["read", "write", "destructive"] as const;
-export type Effect = (typeof EFFECTS)[number];
-
-interface Running { name: string; effect: Effect; ended: boolean; within?: Running }
-
-const running: AsyncLocalStorage<Running> = sharedStorage("holon.running");
-const live = (call: Running | undefined): Running | undefined => (call?.ended ? live(call.within) : call);
-
-export const refusal = (caller: Pick<Running, "name" | "effect">, called: string, effect: Effect): string | undefined =>
-  EFFECTS.indexOf(effect) > EFFECTS.indexOf(caller.effect)
-    ? `${caller.name} is declared ${caller.effect === "read" ? "read" : "destructive: false"} and called ${called}, which ${effect === "write" ? "is not read-only" : "may be destructive"}`
-    : undefined;
 
 export function refuse(why: string, Thrown: new (why: string) => Error = Error): never {
   console.error(why);
   throw new Thrown(why);
-}
-
-export function checkCall(called: string, effect: Effect): void {
-  const caller = live(running.getStore());
-  const why = caller && refusal(caller, called, effect);
-  if (why) refuse(why);
-}
-
-function after<T>(run: () => T, done: () => void): T {
-  let returned: T | undefined;
-  try {
-    returned = run();
-    return (returned instanceof Promise ? returned.finally(done) : returned) as T;
-  } finally {
-    if (!(returned instanceof Promise)) done();
-  }
-}
-
-export function runAs<T>(name: string, effect: Effect, run: () => T, changed?: () => void): T {
-  const call: Running = { name, effect, ended: false, within: live(running.getStore()) };
-  return after(() => running.run(call, run), () => { call.ended = true; call.within = live(call.within); if (effect !== "read") changed?.(); });
 }
 
 const serving = (): number => (globals[SERVING_KEY] as number | undefined) ?? 0;

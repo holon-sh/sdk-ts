@@ -14,8 +14,6 @@ const remove = ({ id }: { id: string }): { ok: true; removed: string } => ({ ok:
 const purge = (): void => {};
 const app = new App({ name: "com.example/orders", version: "0.1.0", description: "Customer orders" });
 
-declare const order: Order;
-
 // @ts-expect-error
 app.fn.read(count, { confirm: () => "Sure?" });
 // @ts-expect-error
@@ -68,8 +66,8 @@ const running = app.task(app.fn.write(begin, { destructive: false, confirm: ({ w
 const shipping = running.update((run, { yes }: { yes: boolean }) => save({ ...run, workflow: run.state.question, state: { status: yes ? "completed" : "cancelled" } }));
 const stopping = running.cancel(run => save({ ...run, state: { status: "cancelled" } }));
 const reporting = running.result(({ workflow }): { placedAt: Date } => ({ placedAt: new Date(workflow) }));
-export const updates: { "~holon.fn": { input: { run_id: TaskId; question_id: string; question: string; yes: boolean }; effect: "write" } } = shipping;
-export const cancels: { "~holon.fn": { input: { run_id: TaskId }; effect: "write" } } = stopping;
+export const updates: { "~holon.fn": { input: { run_id: TaskId; question_id: string; question: string; yes: boolean } } } = shipping;
+export const cancels: { "~holon.fn": { input: { run_id: TaskId } } } = stopping;
 export const reads: { "~holon.fn": { input: { run_id: TaskId }; output: { placedAt: Date }; effect: "read" } } = reporting;
 running.update((run, { region }: { region: "eu" | "us" | null }) => save({ ...run, region }));
 // @ts-expect-error
@@ -107,9 +105,6 @@ const mining = app.fn.read(mine, { content: ({ orders: [first] }) => first?.plac
 const removing = app.fn.write(remove, { confirm: ({ id }) => (context().principal ? ask(`Remove ${id} of ${context().principal!.subject}?`, { typed: id }) : null) });
 const purging = app.fn(purge, { title: "Purge", confirm: () => `Purge everything of ${context().principal?.subject}?` });
 const renaming = app.fn.write(remove, { title: "Rename", confirm: ({ id }) => `Rename ${id}?`, content: ({ removed }: { removed: string }) => removed });
-export const clearing: { "~holon.fn": { effect: "destructive" } } = app.fn(count, { destructive: order.totalCents > 0 });
-// @ts-expect-error
-export const destroying: { "~holon.fn": { effect: "write" } } = app.fn.write(count, { destructive: order.totalCents > 0 });
 
 const client = await testApp(app);
 // @ts-expect-error
