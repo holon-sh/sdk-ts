@@ -501,17 +501,11 @@ type EventDeclaration = {
 
 const START = "start";
 
-function calledFrom() {
-  const { scriptName = "", lineNumber, columnNumber } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url) ?? {};
-  return { file: scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName, line: columnNumber ? `${lineNumber}:${columnNumber}` : undefined };
-}
-
-const givenBundle = (): DerivedBundle | undefined => Reflect.get(globalThis, Symbol.for("holon.signatures"));
 const frozen = new Map<string, { text: string; signatures: Signatures }>();
 const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
 function signaturesOf(file: string): Signatures {
-  const given = givenBundle();
+  const given: DerivedBundle | undefined = Reflect.get(globalThis, Symbol.for("holon.signatures"));
   if (given) return given.files[keyOf(process.cwd(), file)] ?? {};
   const text = readFileSync(file, "utf8");
   const held = frozen.get(file);
@@ -525,7 +519,9 @@ function signaturesOf(file: string): Signatures {
 }
 
 function signatureHere(): [name: string, signature: Signature] {
-  const { file, line } = calledFrom();
+  const { scriptName = "", lineNumber, columnNumber } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url) ?? {};
+  const file = scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName;
+  const line = columnNumber ? `${lineNumber}:${columnNumber}` : undefined;
   const signatures = signaturesOf(file);
   const places = placesOf.get(signatures) ?? [];
   placesOf.set(signatures, places);
