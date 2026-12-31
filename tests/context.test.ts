@@ -5,8 +5,7 @@ import { openApp } from "./helpers.ts";
 
 const reservedApps = [
   "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
-  "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
-  "identity", "mcpb", "v0.1", "llms.txt",
+  "sessions", "identity", "mcpb", "llms.txt",
 ] as const;
 const reservedSessions = ["dev", "admin", "console"] as const;
 const withCaller = (caller: Record<string, unknown>) => ({ authInfo: { clientId: "", scopes: [], extra: { caller } } });

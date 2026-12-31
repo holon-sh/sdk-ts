@@ -98,8 +98,7 @@ const appName = /^[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?$/;
 const sessionName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const reservedApps = new Set([
   "api", "default", "auth", "connections", "mcp", "v2", "registry", ".well-known",
-  "me", "upload-grants", "values", "config", "sessions", "platform", "egress",
-  "identity", "mcpb", "v0.1", "llms.txt",
+  "sessions", "identity", "mcpb", "llms.txt",
 ]);
 const reservedSessions = new Set(["dev", "admin", "console"]);
 
