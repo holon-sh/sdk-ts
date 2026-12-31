@@ -35,20 +35,41 @@ const clear = shop.fn.write((): PromiseLike<void> => ({
   },
 }));
 
+// An app of its own, because a notice of an earlier test's change can come late.
+const tally = new App({ name: "com.example/tally", version: "1.0.0", description: "Counts" });
+const marks: string[] = [];
+
+/** Add a mark. */
+const mark = tally.fn.write(async ({ by }: { by: string }): Promise<void> => void marks.push(by));
+
+/** Count the marks, and add some while counting, later, and while saying how many. */
+const recount = tally.fn.read(async (): Promise<{ count: number }> => {
+  await mark({ by: "read" });
+  void pause(1).then(() => mark({ by: "later" }));
+  return { count: marks.length };
+}, {
+  async content({ count }) {
+    await mark({ by: "content" });
+    return `${count} marks`;
+  },
+});
+
 const contract = {
   tools: [
     { name: "orders", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { ids: { type: "array" } }, required: ["ids"] } },
     { name: "total", inputSchema: { type: "object" } },
     { name: "place", inputSchema: { type: "object" } },
+    { name: "mark", inputSchema: { type: "object" } },
+    { name: "recount", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { count: { type: "number" } } } },
   ],
-  returns: { total: "value", place: "void" },
-  reads: { orders: true, total: true },
+  returns: { total: "value", place: "void", mark: "void" },
+  reads: { orders: true, total: true, recount: true },
 } as const;
 interface Shop extends Omit<Untyped, "inputs" | "outputs"> {
-  inputs: { orders: { store: string }; total: {}; place: { id: string } };
-  outputs: { orders: { ids: string[] }; total: { result: string } };
-  returns: { total: "value"; place: "void" };
-  reads: { orders: true; total: true };
+  inputs: { orders: { store: string }; total: {}; place: { id: string }; mark: { by: string }; recount: {} };
+  outputs: { orders: { ids: string[] }; total: { result: string }; recount: { count: number } };
+  returns: { total: "value"; place: "void"; mark: "void" };
+  reads: { orders: true; total: true; recount: true };
 }
 const identity = { name: "page", version: "1" };
 
@@ -149,6 +170,18 @@ test("an app sends the first notice of a change at once, the last always, and on
   assert.equal(placed.length, 1, "a query that nothing awaits");
   await unsent;
   assert.equal(placed.length, 0);
+});
+
+test("a read that writes does not wake its own watch", { timeout: 20_000 }, async t => {
+  const { signal } = fresh(t);
+  const { client } = inProcess((input, init) => tally.fetch(new Request(input, init)));
+  const watched = client.recount.watch({}, { signal })[Symbol.asyncIterator]();
+  assert.deepEqual((await watched.next()).value, { count: 1 });
+  const next = watched.next();
+  await pause(600);
+  assert.deepEqual(marks.toSorted(), ["content", "later", "read"]);
+  await client.mark({ by: "caller" });
+  assert.deepEqual((await next).value, { count: 5 });
 });
 
 test("a refusal ends a watch and a failure does not, also before the first answer", { timeout: 20_000 }, async t => {

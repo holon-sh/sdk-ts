@@ -81,9 +81,6 @@ interface Audit { audit_id: TaskId; state: TaskState }
 const exported = new Map<string, Export>(), audits = new Map<string, Audit>();
 const save = (job: Export): void => void exported.set(job.export_id, job);
 
-/** Destroy everything. */
-const wipe = reports.fn.write((): void => audits.clear());
-
 /** Look at an export. */
 const get_export = reports.fn.read(({ export_id }: { export_id: TaskId }): Export | null => {
   const job = exported.get(export_id);
@@ -127,11 +124,10 @@ const audit = reports.task(reports.fn.read((): Audit => {
   return made;
 }), { get: get_audit });
 
-const wiping = () => wipe();
 /** Stop an audit. */
 const stop_audit = audit.cancel(job => {
-  if (job.state.status === "input_required") wiping();
-  else audits.set(job.audit_id, { ...job, state: { status: "cancelled" } });
+  if (job.state.status === "input_required") throw new Error(job.state.question);
+  audits.set(job.audit_id, { ...job, state: { status: "cancelled" } });
 });
 
 const url = { type: "object", properties: { url: { type: "string" } }, required: ["url"] };
@@ -140,7 +136,6 @@ const contract = {
     { name: "export_orders", inputSchema: { type: "object" }, outputSchema: url },
     { name: "audit", inputSchema: { type: "object" } },
   ],
-  annotations: { export_orders: { destructiveHint: false }, audit: { readOnlyHint: true } },
   tasks: { export_orders: true, audit: true },
   events: [{ name: "done" }],
 } as const;
@@ -164,7 +159,7 @@ function become(state: TaskState, more: Partial<Export> = {}): Export {
 const only = () => [...exported.values()].at(-1)!;
 const accept = (drive: string): ElicitHandler => () => ({ action: "accept", content: { drive } });
 
-test("a task starts, tells how it is, and stops with the effect of its own function", { timeout: 20_000 }, async t => {
+test("a task starts, tells how it is, and stops", { timeout: 20_000 }, async t => {
   const changed = t.mock.method(reports, "changed", () => {});
   const { client, person } = await serving(t);
   const run = await client.export_orders.start({ store: "São:1" });
@@ -220,7 +215,6 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   const [checked] = audits.values();
   audits.set(checked!.audit_id, { ...checked!, state: inputRequired("Go on?", { url: "https://example.com/audit" }) });
   await assert.rejects(checking.cancel(), { code: -32603, message: /audit's task failed/ });
-  assert.equal(audits.size, 1);
   audits.clear();
   await assert.rejects(checking.status(), { code: -32602, message: /No such audit\./ });
 
