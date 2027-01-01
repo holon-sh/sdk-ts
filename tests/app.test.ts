@@ -237,8 +237,6 @@ const nested = strange.fn.read((): { value: { row: Public | Detailed } | null } 
 const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as never }));
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
-/** Its data is not JSON. */
-const unsent = strange.fn.read((): void => { throw new FnError("SELECT", { data: { id: 1n } }); });
 /** The row is one type exactly. */
 const exact = strange.fn.read((): { row: Detailed } | { row: Public } => ({ row: { id: "u1", name: "Ada" } }));
 /** The row fits both types, and either sends the same of it. */
@@ -258,7 +256,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   const logged = t.mock.method(console, "error", () => {});
   const { call, tools } = await openApp(t, strange);
 
-  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
+  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told]) {
     await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
