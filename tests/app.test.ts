@@ -429,6 +429,7 @@ test("an app that cannot run is refused when it is made", async t => {
   // @ts-expect-error
   assert.throws(() => new App({ ...about, page: "./dist" }), /page must be a file URL/);
   assert.throws(() => new App({ ...about, page: new URL("https://example.com/") }), /file: protocol/);
+  assert.throws(() => new App({ ...about, title: "\ud800" }), /title contains a lone UTF-16 surrogate/);
   assert.throws(() => new App({ ...about, setup() { throw new Error("no database"); } }), /no database/);
   assert.throws(() => new App({ ...about, async setup() {} }), /setup cannot be async/);
   assert.throws(() => new App(about).createServer(), /has no functions/);

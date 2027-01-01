@@ -847,7 +847,7 @@ export class App implements McpHttpHandler {
     if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...)`);
     const unknown = Object.keys(options).find(key => !Object.hasOwn(SERVER_OPTIONS, key));
     if (unknown) throw new TypeError(`App has no option ${unknown}`);
-    const needs = wire({ settings, egress, requires, bindings, wellKnown }) as JSONObject;
+    const { needs } = wire({ ...identity, instructions: options.instructions, needs: { settings, egress, requires, bindings, wellKnown } }) as { needs: JSONObject };
     const needing: ServerExtension[] = Object.keys(needs).length ? [{ id: "sh.holon/app", setup: ctx => ctx.capability(needs) }] : [];
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
