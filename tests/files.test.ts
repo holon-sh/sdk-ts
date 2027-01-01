@@ -187,54 +187,25 @@ test("a function receives genuine platform Files at any depth, and confirm sees 
 
 test("a returned file is embedded in the result, and its caller takes it out as a genuine File", async t => {
   const client = await openApp(t, album);
-  const copied = await client.tools.call({ name: "copy", arguments: { file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) } });
-  assert.deepEqual(copied.content, [
-    { type: "text", text: "q3 orders.csv (text/csv, 3 bytes)" },
-    { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } },
-  ]);
+  for (const [name, type, body, part] of [
+    ["q3 orders.csv", "text/csv", "a,b", { type: "resource", resource: { uri: "file:///q3%20orders.csv", mimeType: "text/csv", blob: btoa("a,b") } }],
+    ["diagram.svg", "image/svg+xml", "<svg/>", { type: "resource", resource: { uri: "file:///diagram.svg", mimeType: "image/svg+xml", blob: btoa("<svg/>") } }],
+    ["", "image/png", "raw", { type: "image", mimeType: "image/png", data: btoa("raw") }],
+    ...(["image/png", "image/png; charset=binary", "image/jpeg", "image/gif", "image/webp"] as const).map(
+      sent => ["shot.png", sent, "raw", { type: "image", mimeType: sent.split(";")[0]!, data: btoa("raw"), _meta: { "sh.holon/name": "shot.png" } }] as const,
+    ),
+  ] as const) {
+    const copied = await client.tools.call({ name: "copy", arguments: { file: new File([body], name, { type }) } });
+    assert.deepEqual(copied.content, [{ type: "text", text: `${name || "file"} (${part.type === "image" ? part.mimeType : type}, ${body.length} bytes)` }, part]);
+  }
   const typed = bindApps({ name: "shop", version: "1" }, { album: { tools: [{ name: "copy", inputSchema: { type: "object" } }] } }, { album: { endpoint: client.url } }).album;
   const [returned] = downloads(await typed.copy({ file: new File(["a,b"], "q3 orders.csv", { type: "text/csv" }) }) as CallToolResult);
   assert.ok(returned instanceof File);
   assert.deepEqual([returned.name, returned.type, await returned.text()], ["q3 orders.csv", "text/csv", "a,b"]);
 
-  const printed = await client.call(print, { bytes: 9_000_000 });
-  assert.ok(printed instanceof File);
-  assert.deepEqual([printed.type, printed.size, (await printed.bytes()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
-  t.mock.method(console, "error", () => {});
-  await assert.rejects(client.call(print, { bytes: 0 }), /print failed\. The app's logs have the cause/);
-});
-
-test("a returned raster image is sent as image content, and downloads reads images and audio", async t => {
-  const client = await openApp(t, album);
-  for (const [sent, expected] of [
-    ["image/png", "image/png"],
-    ["image/png; charset=binary", "image/png"],
-    ["image/jpeg", "image/jpeg"],
-    ["image/gif", "image/gif"],
-    ["image/webp", "image/webp"],
-  ] as const) {
-    const named = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "shot.png", { type: sent }) } });
-    assert.deepEqual(named.content, [
-      { type: "text", text: `shot.png (${expected}, 3 bytes)` },
-      { type: "image", mimeType: expected, data: btoa("raw"), _meta: { "sh.holon/name": "shot.png" } },
-    ]);
-    const got = await client.call(copy, { file: new File(["raw"], "shot.png", { type: sent }) });
-    assert.ok(got instanceof File);
-    assert.deepEqual([got.name, got.type, await got.text()], ["shot.png", expected, "raw"]);
-  }
-  const unnamed = await client.tools.call({ name: "copy", arguments: { file: new File(["raw"], "", { type: "image/png" }) } });
-  assert.deepEqual(unnamed.content, [
-    { type: "text", text: "file (image/png, 3 bytes)" },
-    { type: "image", mimeType: "image/png", data: btoa("raw") },
-  ]);
-  const [unnamedFile] = downloads(unnamed as CallToolResult);
-  assert.deepEqual([unnamedFile!.name, unnamedFile!.type, await unnamedFile!.text()], ["", "image/png", "raw"]);
-
-  const svg = await client.tools.call({ name: "copy", arguments: { file: new File(["<svg/>"], "diagram.svg", { type: "image/svg+xml" }) } });
-  assert.deepEqual(svg.content, [
-    { type: "text", text: "diagram.svg (image/svg+xml, 6 bytes)" },
-    { type: "resource", resource: { uri: "file:///diagram.svg", mimeType: "image/svg+xml", blob: btoa("<svg/>") } },
-  ]);
+  const got = await client.call(copy, { file: new File(["raw"], "shot.png", { type: "image/png; charset=binary" }) });
+  assert.ok(got instanceof File);
+  assert.deepEqual([got.name, got.type, await got.text()], ["shot.png", "image/png", "raw"]);
 
   const found = downloads({
     content: [
@@ -248,6 +219,12 @@ test("a returned raster image is sent as image content, and downloads reads imag
     await Promise.all(found.map(async file => [file.name, file.type, await file.text()])),
     [["", "image/png", "png"], ["shot.webp", "image/webp", "webp"], ["", "image/gif", ""], ["clip.mp3", "audio/mpeg", "ID3"]],
   );
+
+  const printed = await client.call(print, { bytes: 9_000_000 });
+  assert.ok(printed instanceof File);
+  assert.deepEqual([printed.type, printed.size, (await printed.bytes()).byteLength], ["application/octet-stream", 9_000_000, 9_000_000]);
+  t.mock.method(console, "error", () => {});
+  await assert.rejects(client.call(print, { bytes: 0 }), /print failed\. The app's logs have the cause/);
 });
 
 test("an app takes the most bytes of files that one of its functions declares, beside the other arguments, and no more", async t => {

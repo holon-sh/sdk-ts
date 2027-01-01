@@ -17,11 +17,6 @@ function decodeBase64(data: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(data), character => character.charCodeAt(0));
 }
 
-function metaName(meta: Record<string, unknown> | undefined): string | undefined {
-  const name = meta?.[NAME_META];
-  return typeof name === "string" ? baseName(name) : undefined;
-}
-
 /**
  * The files in a tool's result: its embedded resources, images, and audio.
  *
@@ -37,7 +32,8 @@ export function downloads({ content = [] }: Partial<Pick<CallToolResult, "conten
       return [new globalThis.File([bytes], baseName(nameIn(resource.uri)) ?? "", { type: resource.mimeType || type })];
     }
     if (part.type === "image" || part.type === "audio") {
-      return [new globalThis.File([decodeBase64(part.data)], metaName(part._meta) ?? "", { type: part.mimeType || "application/octet-stream" })];
+      const raw = part._meta?.[NAME_META];
+      return [new globalThis.File([decodeBase64(part.data)], baseName(typeof raw === "string" ? raw : undefined) ?? "", { type: part.mimeType || "application/octet-stream" })];
     }
     return [];
   });

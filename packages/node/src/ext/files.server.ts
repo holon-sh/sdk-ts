@@ -41,10 +41,12 @@ export const filesExtension = (taking: ReadonlyMap<string, number>): ServerExten
   },
 });
 
+const mediaType = (mimeType: string) => mimeType.split(";")[0]!.trim().toLowerCase();
+
 function accepts(accept: string[], { name = "", mimeType }: FileInput): boolean {
-  const type = mimeType.split(";")[0]!.trim().toLowerCase();
+  const [type, lower] = [mediaType(mimeType), name.toLowerCase()];
   return accept.map(rule => rule.toLowerCase()).some(rule =>
-    rule.startsWith(".") ? name.toLowerCase().endsWith(rule) : rule.endsWith("/*") ? type.startsWith(rule.slice(0, -1)) : type === rule);
+    rule.startsWith(".") ? lower.endsWith(rule) : rule.endsWith("/*") ? type.startsWith(rule.slice(0, -1)) : type === rule);
 }
 
 export function refusal(files: [FileInput, FileRules][]): string | undefined {
@@ -97,12 +99,11 @@ export async function embedded(file: File): Promise<CallToolResult> {
   const name = baseName(file.name);
   const label = name || "file";
   const mimeType = file.type || "application/octet-stream";
-  const media = mimeType.split(";")[0]!.trim().toLowerCase();
-  const data = bytes.toString("base64");
+  const media = mediaType(mimeType);
   const isImage = IMAGES.has(media);
-  const shown = isImage ? media : mimeType;
+  const data = bytes.toString("base64");
   return { content: [
-    { type: "text", text: `${label} (${shown}, ${bytes.length} bytes)` },
+    { type: "text", text: `${label} (${isImage ? media : mimeType}, ${bytes.length} bytes)` },
     isImage
       ? { type: "image", mimeType: media, data, ...(name && { _meta: { [NAME_META]: name } }) }
       : { type: "resource", resource: { uri: `file:///${encodeURIComponent(label)}`, mimeType, blob: data } },
