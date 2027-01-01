@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AuthInfo } from "@modelcontextprotocol/client";
 import type { ServerContext } from "@modelcontextprotocol/server";
 import { sharedStorage } from "./holder.js";
-import { isRecord, ToolError } from "./protocol.js";
+import { FnError, isRecord } from "./protocol.js";
 
 /**
  * Standard OpenID Connect address claims.
@@ -83,7 +83,7 @@ export interface RequestContext {
 export interface Context extends Readonly<RequestContext> {
   /**
    * A stable key for data that belongs to the caller: `user:<issuer>:<subject>` for a person, or else the calling app's
-   * `identifier`. Reading it throws `ToolError("Sign in first.")` when the caller is neither.
+   * `identifier`. Reading it throws `FnError("Sign in first.")` when the caller is neither.
    */
   readonly owner: string;
   /** Aborted when the caller cancels the call or goes away. */
@@ -178,7 +178,7 @@ export function withContext<T>(raw: ServerContext, run: () => T): T {
     get owner(): string {
       if (principal) return `user:${principal.issuer}:${principal.subject}`;
       if (caller) return caller.identifier;
-      throw new ToolError("Sign in first.");
+      throw new FnError("Sign in first.");
     },
   }, run);
 }
@@ -190,7 +190,7 @@ export function withContext<T>(raw: ServerContext, run: () => T): T {
  * /** Greet the caller by name. *\/
  * export const greet = app.fn.read((): string => {
  *   const { principal } = context();
- *   if (!principal) throw new ToolError("Sign in first.");
+ *   if (!principal) throw new FnError("Sign in first.");
  *   return `Hello, ${principal.claims.name ?? "you"}!`;
  * });
  * ```

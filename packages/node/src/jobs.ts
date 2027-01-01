@@ -6,7 +6,7 @@ import type { CallToolResult, ClientCapabilities, InputRequest, InputResponseVie
 import { context } from "./context.js";
 import type { Effect } from "./holder.js";
 import type { HolonFn, Signature } from "./index.js";
-import { ToolError, type Constraint } from "./protocol.js";
+import { FnError, type Constraint } from "./protocol.js";
 
 declare const made: unique symbol;
 
@@ -46,7 +46,7 @@ interface Asking {
  * {@link inputRequired} makes that state. A `get` that works the state out from another system writes it itself, with a new
  * `id` each time the job asks. Other words, or another `url`, are another question.
  *
- * The `message` of working work says how far it is, and that of failed work why, as a {@link ToolError} does.
+ * The `message` of working work says how far it is, and that of failed work why, as a {@link FnError} does.
  *
  * @category Tasks
  */
@@ -131,7 +131,7 @@ export interface Offered {
 
 export type Job = { state: TaskState } & Record<string, unknown>;
 
-export class NoJob extends ToolError {}
+export class NoJob extends FnError {}
 
 export function checkTaskId(id: string): void {
   if (id !== marked(id.slice(0, -16), context().owner)) throw new NoJob("You have none with this id.");
@@ -163,8 +163,8 @@ export class Jobs {
   }
 
   asked(update: string, { state }: Job, given?: Asked): Waits {
-    if (state.status !== "input_required" || state.url !== undefined) throw new ToolError("It waits for no answer.");
-    if (this.updateFor(state).name !== update || (given && (state.id !== given.question_id || state.question !== given.question))) throw new ToolError(`It asks another question now. Look at it with ${this.get.name}.`);
+    if (state.status !== "input_required" || state.url !== undefined) throw new FnError("It waits for no answer.");
+    if (this.updateFor(state).name !== update || (given && (state.id !== given.question_id || state.question !== given.question))) throw new FnError(`It asks another question now. Look at it with ${this.get.name}.`);
     return state;
   }
 

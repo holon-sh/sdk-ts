@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, context, getContext, ToolError, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh";
+import { App, ask, CallError, context, FnError, getContext, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -39,7 +39,7 @@ const orders = new Map<string, StoredOrder>();
 
 function own(id: string): StoredOrder {
   const order = orders.get(id);
-  if (order?.owner !== context().principal?.subject || !order) throw new ToolError(`You have no order ${id}.`, { data: { code: "not_found" } });
+  if (order?.owner !== context().principal?.subject || !order) throw new FnError(`You have no order ${id}.`, { data: { code: "not_found" } });
   return order;
 }
 
@@ -179,8 +179,14 @@ test("an app's functions are MCP tools that their types describe", async t => {
   await assert.rejects(ada.call(clearCache, { dryRun: true } as never), /Unexpected argument "dryRun"$/);
   assert.deepEqual(await ada.call(clearCache), { cleared: 7 });
 
-  await assert.rejects(eve.call(remove, { id: "ada-1" }), { name: "ToolCallError", text: "You have no order ada-1.", data: { code: "not_found" } });
-  await assert.rejects(ada.call(remove, { id: "ada-1" }, { confirm: "Cancel everything?" }), /expected to ask "Cancel everything\?", and asked "Cancel the order for a desk lamp\?"/);
+  await assert.rejects(eve.call(remove, { id: "ada-1" }), { name: "CallError", app: "app", tool: "remove", cancelled: false, text: "You have no order ada-1.", data: { code: "not_found" } });
+  await assert.rejects(eve.call(remove, { id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), error =>
+    error instanceof CallError && error.text === "You have no order ada-1." && (error.data as { code?: string })?.code === "not_found");
+  await assert.rejects(ada.call(remove, { id: "ada-1" }, { confirm: "Cancel everything?" }), error =>
+    error instanceof Error
+    && !(error instanceof CallError)
+    && /expected to ask "Cancel everything\?", and asked "Cancel the order for a desk lamp\?"/.test(error.message)
+    && error.cause instanceof CallError);
   await assert.rejects(ada.call(clearCache, {}, { confirm: "Sure?" }), /did not ask/);
   assert.deepEqual(await ada.call(remove, { id: "ada-1" }, { confirm: "Cancel the order for a desk lamp?" }), { removed: "ada-1" });
 
@@ -232,7 +238,7 @@ const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as nev
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
 /** Its data is not JSON. */
-const unsent = strange.fn.read((): void => { throw new ToolError("SELECT", { data: { id: 1n } }); });
+const unsent = strange.fn.read((): void => { throw new FnError("SELECT", { data: { id: 1n } }); });
 /** The row is one type exactly. */
 const exact = strange.fn.read((): { row: Detailed } | { row: Public } => ({ row: { id: "u1", name: "Ada" } }));
 /** The row fits both types, and either sends the same of it. */

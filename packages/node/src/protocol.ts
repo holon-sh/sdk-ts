@@ -17,7 +17,7 @@ export type AuthProvider = BearerAuthProvider | OAuthClientProvider;
 /**
  * Answers a question that a function asks while it is called, such as that of its `confirm`, so that the call can complete.
  * `params.message` is the question, and `params.mode` tells a form from a URL to open. Returning nothing leaves the
- * question unanswered, and the call throws a `ToolCallError`.
+ * question unanswered, and the call throws a {@link CallError}.
  *
  * ```ts
  * await apps.shop.remove({ item: "tea" }, {
@@ -107,63 +107,76 @@ export type DetailedTask = TaskFields & (
  */
 export type CreateTaskResult = TaskFields & { resultType: "task"; status: DetailedTask["status"] };
 
-export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const textOf = (content: CallToolResult["content"]): string => content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
+const HOLON_PROBLEM_PREFIX = "https://holonlabs.ai/problems/";
+export const FN_ERROR_PROBLEM: string = `${HOLON_PROBLEM_PREFIX}fn-error`;
 
-function parseJson(text: string): unknown {
-  try { return JSON.parse(text); } catch { return undefined; }
-}
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+export const readHolonProblem = (data: unknown): { type: string; data?: Record<string, unknown> } | undefined => {
+  if (!isRecord(data) || typeof data.type !== "string" || !data.type.startsWith(HOLON_PROBLEM_PREFIX)) return undefined;
+  const payload = data.type === FN_ERROR_PROBLEM ? data.structuredContent : data;
+  return { type: data.type, ...(isRecord(payload) && { data: payload }) };
+};
+const textOf = (content: CallToolResult["content"]): string => content.flatMap(part => part.type === "text" ? part.text : []).join("\n");
 
 /**
  * What a call throws when the function refused it, with the function's own message, or asked something that nobody
- * answered. A task's `result()` throws it too when the task failed or was cancelled. A function that lets it pass refuses
- * its own caller with the same message.
+ * answered. A task's `result()` throws it too when the task refused or was cancelled. A function that lets it pass
+ * refuses its own caller with the same message and structured data.
  *
  * ```ts
  * try {
  *   await apps.shop.order({ item: "tea" });
  * } catch (error) {
- *   if (!(error instanceof ToolCallError)) throw error;
+ *   if (!(error instanceof CallError)) throw error;
  *   console.log(error.message); // tea is not on sale.
  * }
  * ```
  *
  * @category Errors
  */
-export class ToolCallError extends Error {
-  override name: string = "ToolCallError";
+export class CallError extends Error {
+  override name: string = "CallError";
+  /** The name of the called app. */
+  readonly app: string;
+  /** The name of the called tool or function. */
+  readonly tool: string;
   /** The whole MCP result that said so. */
   readonly result: Extract<ToolResult<unknown>, { isError: true } | { resultType: "input_required" }>;
   /** The failure's text content, its text blocks joined by newlines. Undefined for questions left unanswered. */
   readonly text?: string;
-  /** The failure's structured content, or else its text parsed as JSON when that text is JSON. Its shape is the server's own. */
+  /** The failure's structured content, if the server sent one. Its shape is the server's own. */
   readonly data?: unknown;
-  constructor(app: string, tool: string, result: ToolCallError["result"]) {
+  /** Whether the call ended because a task was cancelled. */
+  readonly cancelled: boolean;
+  constructor(app: string, tool: string, result: CallError["result"], { cancelled = false }: { cancelled?: boolean } = {}) {
     const asking = result.resultType === "input_required";
     const text = (asking ? undefined : textOf(result.content)) || undefined;
     const asked = asking && Object.values(result.inputRequests ?? {}).flatMap(question => question.method === "elicitation/create"
       ? [question.params.message, question.params.mode === "url" ? question.params.url : undefined]
       : []).filter(Boolean).join(" ");
     super(text?.trim() ? text : `${app}.${tool}: ${asking ? "additional input required" : "tool failed"}${asked ? `: ${asked}` : ""}`);
+    this.app = app;
+    this.tool = tool;
     this.result = result;
     this.text = text;
-    this.data = result.structuredContent ?? (text !== undefined ? parseJson(text) : undefined);
+    this.data = asking ? undefined : result.structuredContent;
+    this.cancelled = cancelled;
   }
 }
 
 /**
- * The error to throw for what a caller should read, such as `new ToolError("tea is not on sale.")`. The message of any
- * other error stays in the app's logs, except a `ToolCallError` of an app that the function called. `data` is sent with
- * the message, as JSON, and `cause` is not sent.
+ * The error to throw for what a caller should read, such as `new FnError("tea is not on sale.")`. The message of any
+ * other error stays in the app's logs, except a {@link CallError} of an app that the function called. `data` is sent with
+ * the message as a JSON object, and `cause` is logged on the server and not sent.
  *
  * @category Declarations
  */
-export class ToolError extends Error {
-  override name: string = "ToolError";
-  /** What callers get with the message, as the `data` of their {@link ToolCallError}. */
+export class FnError extends Error {
+  override name: string = "FnError";
+  /** What callers get with the message, as the `data` of their {@link CallError}. */
   readonly data?: Record<string, unknown>;
   constructor(message: string, { data, cause }: { data?: Record<string, unknown>; cause?: unknown } = {}) {
-    super(message, { cause });
+    super(message, cause === undefined ? undefined : { cause });
     this.data = data;
   }
 }
@@ -194,7 +207,8 @@ export interface Task<Out> {
   readonly status: (options?: CallOptions) => Promise<TaskProgress<Out>>;
   /**
    * Waits for the task to end and resolves to its result. `elicit` answers what the task asks until then. Throws
-   * `ToolCallError` when failed or cancelled, or when it asks what nobody answers, and MCP's `ProtocolError` when unknown.
+   * {@link CallError} when refused or cancelled, or when it asks what nobody answers, and MCP's `ProtocolError` when
+   * failed or unknown.
    */
   readonly result: (options?: ToolCallOptions) => Promise<Out>;
   /** Asks the app to stop the work, which it may do later or not at all. */
@@ -337,7 +351,7 @@ export interface Preparable<I> {
 /**
  * A function of another app, or a tool of any MCP server, as `apps.<app>.<function>(input, options)`. It resolves to what
  * the app's function returned, to the structured output of any other server's tool, or to the whole MCP result of a tool
- * that states no output. It throws a {@link ToolCallError} when the function refuses.
+ * that states no output. It throws a {@link CallError} when the function refuses.
  *
  * @category Calling other apps
  */

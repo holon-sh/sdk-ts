@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EVENTS_EXTENSION_ID, EventsExtension, type ListEventsResult, type PollEventsResult } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
-import { App, context, ToolError, type MaxSize } from "holon-sh";
-import { bindApps, ToolCallError } from "holon-sh/runtime";
+import { App, context, FnError, type MaxSize } from "holon-sh";
+import { bindApps, CallError } from "holon-sh/runtime";
 import { connectClient, start } from "./helpers.ts";
 
 interface Order { id: number; store: string; note?: string }
@@ -19,11 +19,11 @@ let newest: unknown = null;
 const orderPlaced = shop.event({
   now: ({ store }: { store: string }): number | null => {
     assert.ok(!context().signal.aborted);
-    if (store === "closed") throw new ToolError("The store is closed.");
+    if (store === "closed") throw new FnError("The store is closed.");
     return newest as number | null;
   },
   poll: ({ store }, since): Order[] => {
-    if (store === "closed") throw new ToolCallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is closed." }] });
+    if (store === "closed") throw new CallError("stores", "open", { resultType: "complete", isError: true, content: [{ type: "text", text: "The store is closed." }] });
     return rows.filter(row => row.store === store && (since === null || row.id > Number(since)));
   },
 });

@@ -1,12 +1,9 @@
 import type { InputRequests, InputResponses } from "@modelcontextprotocol/client";
-import { isPassing, retryDelay, scopedSignal, sleep, untilAborted, type EndpointLink } from "../link.js";
-import { ToolCallError, type CallOptions, type DetailedTask, type Protocol, type ElicitHandler, type Task, type TaskProgress, type ToolCallOptions, type ToolResult, type Untyped } from "../protocol.js";
+import { createProtocolError, isPassing, retryDelay, scopedSignal, sleep, untilAborted, type EndpointLink } from "../link.js";
+import { CallError, type CallOptions, type DetailedTask, type Protocol, type ElicitHandler, type Task, type TaskProgress, type ToolCallOptions, type ToolResult, type Untyped } from "../protocol.js";
 
 // Growing waits of one and a half to three minutes in all, which outlast a restart of the app.
 const MOST_FAILURES = 10;
-
-const failedCall = (app: string, tool: string, message: string, data?: unknown): ToolCallError =>
-  new ToolCallError(app, tool, { resultType: "complete", isError: true, content: [{ type: "text", text: message }], ...(data !== undefined && { structuredContent: data }) });
 
 /** What `elicit` answers to the questions, or undefined when it can't answer all of them. */
 export async function answersTo(questions: InputRequests, elicit: ElicitHandler, signal?: AbortSignal): Promise<InputResponses | undefined> {
@@ -29,20 +26,25 @@ export function taskHandle(
   finished: (result: ToolResult<unknown>) => unknown,
   patience: number = MOST_FAILURES,
 ): Task<unknown> {
-  const read = (task: DetailedTask): { state: TaskProgress<unknown>; error?: ToolCallError } => {
+  const read = (task: DetailedTask): { state: TaskProgress<unknown>; error?: Error } => {
     if (task.status === "completed") {
       if (task.result.isError) {
-        const error = new ToolCallError(link.name, tool, { ...task.result, resultType: "complete", isError: true });
+        const error = new CallError(link.name, tool, { ...task.result, resultType: "complete", isError: true });
         return { state: { status: "failed", message: error.message }, error };
       }
       return { state: { status: "completed", value: finished({ ...task.result, resultType: "complete" } as ToolResult<unknown>) } };
     }
-    if (task.status === "failed") return { state: { status: "failed", message: task.error.message }, error: failedCall(link.name, tool, task.error.message, task.error.data) };
-    if (task.status === "cancelled") return { state: { status: "cancelled" }, error: failedCall(link.name, tool, `${link.name}.${tool}: the task was cancelled`) };
+    if (task.status === "failed") return { state: { status: "failed", message: task.error.message }, error: createProtocolError(task.error.code, task.error.message, task.error.data) };
+    if (task.status === "cancelled") {
+      return {
+        state: { status: "cancelled" },
+        error: new CallError(link.name, tool, { resultType: "complete", isError: true, content: [{ type: "text", text: `${link.name}.${tool} was cancelled.` }] }, { cancelled: true }),
+      };
+    }
     const message = task.statusMessage !== undefined && { message: task.statusMessage };
     if (task.status === "input_required") {
       const { inputRequests } = task;
-      return { state: { status: "input_required", inputRequests, ...message }, error: new ToolCallError(link.name, tool, { resultType: "input_required", inputRequests }) };
+      return { state: { status: "input_required", inputRequests, ...message }, error: new CallError(link.name, tool, { resultType: "input_required", inputRequests }) };
     }
     return { state: { status: "working", ...message } };
   };

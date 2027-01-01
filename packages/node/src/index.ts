@@ -3,7 +3,7 @@
  * which says who is calling, and the types that limit what a function takes.
  *
  * ```ts
- * import { App, ToolError, ask, type MaxLength } from "holon-sh";
+ * import { App, FnError, ask, type MaxLength } from "holon-sh";
  *
  * const app = new App({ name: "com.example/shop", version: "0.1.0", description: "A shop" });
  * export default app;
@@ -14,7 +14,7 @@
  * export const price_of = app.fn.read(
  *   ({ item }: { item: string & MaxLength<80> }): { cents: number } => {
  *     const cents = prices.get(item);
- *     if (!cents) throw new ToolError(`${item} is not on sale.`);
+ *     if (!cents) throw new FnError(`${item} is not on sale.`);
  *     return { cents };
  *   },
  * );
@@ -38,22 +38,22 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired as requireInput, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JSONObject, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ServerExtension, ToolErrorResult } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JSONObject, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
 import { embedded, filesExtension, received, refusal, unread } from "./ext/files.server.js";
 import { downloads, type FileInput, type FileRules } from "./ext/files.shared.js";
 import { tasksExtension } from "./ext/tasks.server.js";
-import { crashed, failure, indented, wire } from "./failures.js";
+import { classify, failure, fnErrorData, safeInspect, wire } from "./failures.js";
 import { refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
-import { CHANGES, ToolCallError, ToolError, isRecord, type Constraint } from "./protocol.js";
+import { CallError, CHANGES, FnError, isRecord, type Constraint } from "./protocol.js";
 import { derive, findUp, hashOf, keyOf, TASK_ID, type DerivedBundle } from "./signatures.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 
-export { context, downloads, getContext, inputRequired, newTaskId, ToolError };
+export { CallError, context, downloads, FnError, getContext, inputRequired, newTaskId };
 export type { AddressClaims, Caller, Context, IdentityClaims, Principal, RequestContext, TaskFn, TaskId, TaskState, Waits };
 
 /**
@@ -312,7 +312,7 @@ interface WriteFn {
  *
  * `app.fn(...)` is short for `app.fn.write(...)`.
  *
- * What a function throws reaches its caller only as a {@link ToolError}. Any other error goes to the app's logs, and the
+ * What a function throws reaches its caller only as a {@link FnError}. Any other error goes to the app's logs, and the
  * caller gets a reference to look it up by.
  *
  * @category Declarations
@@ -638,18 +638,6 @@ const NOTHING: JsonSchemaType = { type: "object", properties: { result: { type: 
 
 const blocks = (value: string | ContentBlock[]): ContentBlock[] => (typeof value === "string" ? [{ type: "text", text: value }] : value);
 
-function failed(name: string, error: unknown, raw: ServerContext): ToolErrorResult {
-  try {
-    if (error instanceof ToolError) return failure(error.message, error.data);
-    if (error instanceof ToolCallError) return failure(error.message);
-  } catch (unsent) {
-    error = unsent;
-  }
-  const crash = crashed(name, error);
-  Reflect.get(raw.mcpReq, crashing).error = crash;
-  return failure(crash.message);
-}
-
 const isPosition = (id: unknown): boolean => (typeof id === "string" ? id !== "" : Number.isSafeInteger(id));
 
 function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
@@ -662,7 +650,7 @@ function takes(name: string, { inputSchema, maxInlineBytes }: Signature) {
     const files: [FileInput, FileRules][] = [];
     replaced(input, taking, "x-mcp-file", (...each) => files.push(each as [FileInput, FileRules]));
     const refused = refusal(files);
-    if (refused) throw new ToolError(`${name} did nothing: ${refused}.`);
+    if (refused) throw new FnError(`${name} did nothing: ${refused}.`);
   };
   return { given, check, schema: fromJsonSchema<Record<string, unknown>>(listed(inputSchema) ?? { type: "object", properties: {}, additionalProperties: false }, explaining) };
 }
@@ -721,7 +709,7 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
   };
   const checked = async (input: unknown): Promise<unknown> => {
     const read = await schema["~standard"].validate(input);
-    if (read.issues) throw new ToolError(`Input validation error: Invalid arguments for tool ${name}: ${read.issues[0]?.message}`);
+    if (read.issues) throw new FnError(`Input validation error: Invalid arguments for tool ${name}: ${read.issues[0]?.message}`);
     check(read.value);
     return read.value;
   };
@@ -750,7 +738,10 @@ function tool({ name, effect, run, options, signature, jobs, told, answering }: 
       }
       return await answer(input);
     } catch (error) {
-      return raw.mcpReq.signal.aborted ? failure(`${name} was cancelled.`) : failed(name, error, raw);
+      const outcome = classify(name, error, raw.mcpReq.signal);
+      if (outcome.kind === "refusal") return failure(outcome.message, outcome.data);
+      if (outcome.kind === "crash") Reflect.get(raw.mcpReq, crashing).error = outcome.error;
+      return failure(outcome.error.message);
     }
   }));
   return { name, signature, jobs, render, call: async (input, job) => answer(await checked(input), job), register };
@@ -793,8 +784,9 @@ function registerEvent(name: string, spec: EventDeclaration, signature: Signatur
         const last = String(validated.at(-1)?.id ?? cursor);
         return { events: validated.map(row => ({ eventId: String(row.id), data: row })), cursor: last, hasMore };
       } catch (error) {
-        context().signal.throwIfAborted();
-        throw error instanceof ToolError || error instanceof ToolCallError ? new EventsError("forbidden", error.message) : crashed(name, error);
+        const outcome = classify(name, error, context().signal);
+        if (outcome.kind === "refusal") throw new EventsError("forbidden", outcome.message, fnErrorData(outcome.data));
+        throw outcome.error;
       }
     },
   });
@@ -981,14 +973,14 @@ export class App implements McpHttpHandler {
           return direct;
         },
         cancel: (run: Run) => only("cancel", effect, run, async job => {
-          if (job.state.status !== "working" && job.state.status !== "input_required") throw new ToolError("It has already ended.");
+          if (job.state.status !== "working" && job.state.status !== "input_required") throw new FnError("It has already ended.");
           await run(job);
           return jobs.taken;
         }),
         result: (run: Run) => only("result", "read", run, async job => {
           const { state } = job;
           if (state.status === "completed") return run(job);
-          throw new ToolError(jobs.waits(state) ?? (state.status === "failed" ? state.message : "It was cancelled."));
+          throw new FnError(jobs.waits(state) ?? (state.status === "failed" ? state.message : "It was cancelled."));
         }),
       });
     };
@@ -1005,7 +997,7 @@ export class App implements McpHttpHandler {
     this.fn = Object.freeze(Object.assign(declareFn.bind(undefined, false), { read: declareFn.bind(undefined, true), write: declareFn.bind(undefined, false) })) as FnDeclarator;
     this.task = declareTask as unknown as TaskDeclarator;
     this.event = declareEvent as EventDeclarator;
-    const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${indented(inspect(error))}`), ...serving, ...raised });
+    const served = (raised: CreateMcpHandlerOptions = {}) => createMcpHandler(this.createServer, { onerror: error => console.error(`${identity.name}: ${safeInspect(error)}`), ...serving, ...raised });
     const handlers: [McpHttpHandler, ...McpHttpHandler[]] = [served()];
     ({ notify: this.notify, bus: this.bus } = handlers[0]);
     this.close = async () => void await Promise.all(handlers.map(handler => handler.close()));

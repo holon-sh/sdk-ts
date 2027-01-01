@@ -14,10 +14,10 @@ npm install holon-sh
 | Say that something changed, to those who watch | {@link "holon-sh".App.changed | app.changed} |
 | Ask before a function runs | {@link "holon-sh".ask | ask} |
 | Know who is calling | {@link "holon-sh".context | context} |
-| Tell the caller what went wrong | {@link "holon-sh".ToolError | ToolError} |
+| Tell the caller what went wrong | {@link "holon-sh".FnError | FnError} |
 | Limit what a function takes | {@link "holon-sh".MaxLength | MaxLength}, {@link "holon-sh".MaxSize | MaxSize} and others |
 | Call another app, or watch it | {@link "holon-sh/runtime".HolonApps | apps}, {@link "holon-sh/runtime".AppClient | AppClient}, from the generated `#holon-sh` |
-| Handle a call that was refused | {@link "holon-sh/runtime".ToolCallError | ToolCallError}, from `holon-sh/runtime` |
+| Handle a call that was refused | {@link "holon-sh".CallError | CallError}, from `holon-sh`, `holon-sh/runtime`, or `holon-sh/testing` |
 | Call an app's functions in a test | {@link "holon-sh/testing".testApp | testApp}, from `holon-sh/testing` |
 | Run an app without Holon | {@link "holon-sh/serve".serve | serve}, from `holon-sh/serve` |
 

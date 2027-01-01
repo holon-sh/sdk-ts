@@ -21,6 +21,10 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
       identities.push((ctx.mcpReq.envelope as Record<string, { name: string }>)[CLIENT_INFO_META_KEY].name);
       if (args.id === "error") return { isError: true, content: [{ type: "text", text: "Unavailable" }], structuredContent: "failure" };
       if (args.id === "conflict") return { isError: true, content: [{ type: "text", text: '{"status":409}' }] };
+      if (args.id === "number") return { isError: true, content: [{ type: "text", text: "404" }] };
+      if (args.id === "bool") return { isError: true, content: [{ type: "text", text: "true" }] };
+      if (args.id === "nil") return { isError: true, content: [{ type: "text", text: "null" }] };
+      if (args.id === "structured") return { isError: true, content: [{ type: "text", text: "Conflict" }], structuredContent: { status: 409 } };
       if (args.id === "unstructured") return { content: [{ type: "text", text: "Order" }] };
       return { content: [{ type: "text", text: "Order" }], structuredContent: args.id === "bad" ? "invalid" : args.limit };
     });
@@ -32,7 +36,11 @@ test("tools.call sends its app's identity, returns error results, and rejects ou
   await Promise.all([first.get_order({ id: "valid" }), second.tools.call({ name: "get_order", arguments: { id: "valid", limit: 2 } })]);
   assert.deepEqual(identities.sort(), ["first", "second"]);
   assert.equal((await first.tools.call({ name: "get_order", arguments: { id: "error" } })).structuredContent, "failure");
-  await assert.rejects(first.get_order({ id: "conflict" }), { name: "ToolCallError", message: '{"status":409}', text: '{"status":409}', data: { status: 409 } });
+  await assert.rejects(first.get_order({ id: "conflict" }), { name: "CallError", app: "orders", tool: "get_order", cancelled: false, message: '{"status":409}', text: '{"status":409}', data: undefined });
+  for (const [id, text] of [["number", "404"], ["bool", "true"], ["nil", "null"]] as const) {
+    await assert.rejects(first.get_order({ id }), { name: "CallError", app: "orders", tool: "get_order", text, data: undefined });
+  }
+  await assert.rejects(first.get_order({ id: "structured" }), { name: "CallError", app: "orders", tool: "get_order", text: "Conflict", data: { status: 409 } });
   for (const [id, pattern] of [["bad", /Invalid/], ["unstructured", /missing structuredContent/]] as const) {
     await assert.rejects(first.tools.call({ name: "get_order", arguments: { id } }), pattern);
   }

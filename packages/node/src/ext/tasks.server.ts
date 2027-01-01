@@ -1,29 +1,44 @@
 // Server side of https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md
-import { inputResponse, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
-import type { ListToolsResult, ServerExtensionContext, Tool } from "@modelcontextprotocol/server";
+import { inputResponse } from "@modelcontextprotocol/server";
+import type { CallToolResult, ListToolsResult, ServerExtensionContext, Tool } from "@modelcontextprotocol/server";
 import { declaresTasksExtension, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context } from "../context.js";
-import { crashed, failure } from "../failures.js";
+import { classify, failure, problemError, type Outcome } from "../failures.js";
 import { keyOf, NoJob, shows, type Job, type Jobs, type Offered } from "../jobs.js";
-import { ToolCallError, ToolError } from "../protocol.js";
 
 const taskOf = (taskId: string) => ({ taskId, createdAt: new Date(Number(taskId.split(":")[1])).toISOString(), lastUpdatedAt: new Date().toISOString(), ttlMs: null });
 
-type Asked = { jobs: Jobs; start: Offered; job: Job; ref: Record<string, string> };
+type Asked = { jobs: Jobs; start: Offered; job: Job; as: (label: string) => void; call: (fn?: Offered) => Promise<CallToolResult> | undefined };
 
 export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtension {
-  const find = async <T>(taskId: string, run: (asked: Asked) => Promise<T>) => {
+  const run = async <T>(
+    taskId: string,
+    missing: T,
+    body: (asked: Asked) => Promise<T>,
+    onRefusal?: (outcome: Extract<Outcome, { kind: "refusal" }>, job: Job) => T | undefined,
+  ): Promise<T> => {
     const [, name = "", id = ""] = /^([^:]+):(.+)$/s.exec(taskId) ?? [];
     const start = tools.get(name);
-    if (!start?.jobs) return undefined;
+    if (!start?.jobs) return missing;
     const { jobs } = start;
+    let label = `${name}'s task`;
+    let job: Job | undefined;
     try {
-      const told = await run({ jobs, start, job: await jobs.find(id), ref: { [jobs.id]: id } });
-      return { ...taskOf(taskId), ...told };
+      job = await jobs.find(id);
+      const found = job;
+      return await body({
+        jobs,
+        start,
+        job: found,
+        as: next => { label = next; },
+        call: fn => fn && (label = fn.name, fn.call({ [jobs.id]: id }, found)),
+      });
     } catch (error) {
-      if (error instanceof NoJob) return undefined;
-      if (error instanceof ToolError || error instanceof ToolCallError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
-      throw crashed(`${name}'s task`, error);
+      if (!job && error instanceof NoJob) return missing;
+      const outcome = classify(label, error, context().signal);
+      const handled = job && outcome.kind === "refusal" ? onRefusal?.(outcome, job) : undefined;
+      if (handled !== undefined) return handled;
+      throw problemError(outcome);
     }
   };
 
@@ -45,34 +60,41 @@ export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtens
     }
   }({
     create: async ({ context: made }) => ({ status: "working", ...taskOf(String(made?.taskId)) }),
-    get: taskId => find(taskId, async ({ jobs, start, job, job: { state }, ref }) => {
-      switch (state.status) {
-        case "working": return { status: "working", ...(state.message && { statusMessage: state.message }) };
-        case "input_required":
-          if (!shows(state.url === undefined ? "form" : "url", context().mcp)) return { status: "working", statusMessage: jobs.waits(state) };
-          return { status: "input_required", inputRequests: { [keyOf(state)]: jobs.asks(state) }, statusMessage: state.question };
-        case "completed": return {
-          status: "completed",
-          result: await (jobs.result?.call(ref, job) ?? start.render(job)).catch((error: unknown) => {
-            if (error instanceof ToolError) return failure(error.message, error.data);
-            if (error instanceof ToolCallError) return failure(error.message);
-            throw error;
-          }),
+    get: taskId => run(
+      taskId,
+      undefined,
+      async ({ jobs, start, job, job: { state }, call }) => {
+        const reply = async () => {
+          switch (state.status) {
+            case "working": return { status: "working" as const, ...(state.message && { statusMessage: state.message }) };
+            case "input_required":
+              if (!shows(state.url === undefined ? "form" : "url", context().mcp)) return { status: "working" as const, statusMessage: jobs.waits(state) };
+              return { status: "input_required" as const, inputRequests: { [keyOf(state)]: jobs.asks(state) }, statusMessage: state.question };
+            case "completed": return { status: "completed" as const, result: await (call(jobs.result) ?? start.render(job)) };
+            case "failed": return { status: "completed" as const, result: failure(state.message) };
+            case "cancelled": return { status: "cancelled" as const };
+            default: throw new Error(`a job has the state ${JSON.stringify(state)}, which is no TaskState`);
+          }
         };
-        case "failed": return { status: "completed", result: failure(state.message) };
-        case "cancelled": return { status: "cancelled" };
-        default: throw new Error(`a job has the state ${JSON.stringify(state)}, which is no TaskState`);
-      }
+        return { ...taskOf(taskId), ...await reply() };
+      },
+      (outcome, job) => job.state.status === "completed" ? { ...taskOf(taskId), status: "completed" as const, result: failure(outcome.message, outcome.data) } : undefined,
+    ),
+    cancel: taskId => run(taskId, false, async ({ jobs, job: { state }, call }) => {
+      if (state.status === "working" || state.status === "input_required") await call(jobs.cancel);
+      return true;
     }),
-    cancel: async taskId => Boolean(await find(taskId, async ({ jobs, job, job: { state }, ref }) => {
-      if (state.status === "working" || state.status === "input_required") await jobs.cancel?.call(ref, job);
-    })),
-    update: async (taskId, responses) => Boolean(await find(taskId, async ({ jobs, job, job: { state }, ref }) => {
-      if (state.status !== "input_required") return;
+    update: (taskId, responses) => run(taskId, false, async ({ jobs, job, job: { state }, as, call }) => {
+      if (state.status !== "input_required") return true;
       const given = inputResponse(responses, keyOf(state));
-      if (given.kind !== "elicit") return;
-      if (state.url === undefined) await jobs.answer(job, state, given);
-      else if (given.action === "decline") await jobs.cancel?.call(ref, job);
-    })),
+      if (given.kind !== "elicit") return true;
+      if (state.url === undefined) {
+        as(jobs.updateFor(state).name);
+        await jobs.answer(job, state, given);
+      } else if (given.action === "decline") {
+        await call(jobs.cancel);
+      }
+      return true;
+    }),
   });
 }
