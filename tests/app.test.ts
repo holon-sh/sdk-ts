@@ -440,6 +440,14 @@ test("an app that cannot run is refused when it is made", async t => {
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /^com\.example\/orders: Error: no database\n {6}at /);
 });
 
+test("an app takes the options of the MCP SDK's server and refuses any other", async t => {
+  const app = new App({ ...about, setup() {}, instructions: "Prices are in cents.", capabilities: { logging: {} } });
+  const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
+  assert.deepEqual([client.getInstructions(), client.getServerCapabilities()], ["Prices are in cents.", { logging: {} }]);
+  const misspelt = { egres: [{ host: "api.payments.example" }] };
+  assert.throws(() => new App({ ...about, ...misspelt }), { name: "TypeError", message: "App has no option egres" });
+});
+
 const web = new URL("./fixtures/web", import.meta.url);
 const site = new App({
   ...about,
@@ -534,7 +542,7 @@ test("an app answers initialize with exactly what it declares", async t => {
   ];
   const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
   for (const [serverInfo, declared, extensions] of cases) {
-    const endpoint = `${await start(t, { default: new App({ ...{ ...serverInfo, databaseUrl: "postgres://secret" }, ...declared, setup() {} }) })}/mcp`;
+    const endpoint = `${await start(t, { default: new App({ ...serverInfo, ...declared, setup() {} }) })}/mcp`;
     const client = await connectClient(t, endpoint);
     assert.deepEqual([client.getServerVersion(), client.getServerCapabilities()?.extensions], [serverInfo, extensions]);
     const greeting = await (await fetch(endpoint, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();

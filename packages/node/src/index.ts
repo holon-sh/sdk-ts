@@ -501,6 +501,12 @@ type EventDeclaration = {
 
 const START = "start";
 
+const SERVER_OPTIONS = {
+  supportedProtocolVersions: true, enforceStrictCapabilities: true, debouncedNotificationMethods: true, openTelemetry: true,
+  capabilities: true, instructions: true, jsonSchemaValidator: true, cacheHints: true, inputRequired: true, requestState: true,
+  extensions: true, logger: true, maxToolInputElements: true,
+} satisfies Record<keyof McpServerOptions, true>;
+
 const frozen = new Map<string, { text: string; signatures: Signatures }>();
 const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
@@ -839,6 +845,8 @@ export class App implements McpHttpHandler {
     const identity = { name, version, description, title, websiteUrl, icons };
     const missing = (["name", "version", "description"] as const).filter(key => !identity[key]?.trim());
     if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...)`);
+    const unknown = Object.keys(options).find(key => !Object.hasOwn(SERVER_OPTIONS, key));
+    if (unknown) throw new TypeError(`App has no option ${unknown}`);
     const needs = wire({ settings, egress, requires, bindings, wellKnown }) as JSONObject;
     const needing: ServerExtension[] = Object.keys(needs).length ? [{ id: "sh.holon/app", setup: ctx => ctx.capability(needs) }] : [];
     const { page, frontend } = resolvePage(shown);
