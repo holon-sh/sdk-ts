@@ -132,6 +132,7 @@ export function callerOf(app: string, session: string): Caller | undefined {
  *
  * ```ts
  * const app = new App({
+ *   name: "com.example/shop", version: "0.1.0", description: "A shop",
  *   setup: server => {
  *     server.registerResource("Me", "shop://me", {}, async (uri, ctx) => {
  *       const { principal } = getContext(ctx.http ?? {});

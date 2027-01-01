@@ -38,7 +38,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites, inspect, isDeepStrictEqual } from "node:util";
 import { createMcpHandler, createRequestStateCodec, DEFAULT_MAX_REQUEST_BODY_SIZE, fromJsonSchema, inputRequired as requireInput, inputResponse, isCallToolResult, McpServer } from "@modelcontextprotocol/server";
-import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext } from "@modelcontextprotocol/server";
+import type { CallToolResult, ContentBlock, CreateMcpHandlerOptions, ElicitRequestFormParams, Implementation, InputRequiredResult, JSONObject, JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator, McpHttpHandler, McpRequestContext, McpServerOptions, RequestStateCodec, ServerContext, ServerExtension } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { context, getContext, withContext, type AddressClaims, type Caller, type Context, type IdentityClaims, type Principal, type RequestContext } from "./context.js";
@@ -50,7 +50,7 @@ import { refuse, type Effect } from "./holder.js";
 import { checkTaskId, inputRequired, Jobs, keyOf as questionKey, newTaskId, shows, type Asked, type Awaitable, type Job, type Offered, type TaskFn, type TaskId, type TaskState, type Waits } from "./jobs.js";
 import { createPage, type Page } from "./page.js";
 import { CallError, CHANGES, FnError, isRecord, type Constraint } from "./protocol.js";
-import { derive, findUp, hashOf, keyOf, readServerDefaults, TASK_ID, type DerivedBundle } from "./signatures.js";
+import { derive, findUp, hashOf, keyOf, TASK_ID, type DerivedBundle } from "./signatures.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
 
 export { CallError, context, downloads, FnError, getContext, inputRequired, newTaskId };
@@ -92,7 +92,7 @@ export type Accept<T extends string> = Constraint<"accept", T>;
 export type MaxSize<N extends number> = Constraint<"maxSize", N>;
 
 /**
- * An outbound TCP destination a bound app may reach, which a `bind` function returns under `egress`.
+ * An outbound TCP destination an app may reach, which {@link AppConfig} takes and a `bind` function returns under `egress`.
  *
  * @category Bindings
  */
@@ -442,22 +442,45 @@ export interface Signature {
 export type Signatures = Readonly<Record<string, Signature>>;
 
 /**
- * What an app is, and what its MCP server offers besides functions:
+ * What an app is and needs, and what its MCP server offers besides functions:
  *
- * - `name`, `version`, `description`, `title`, `websiteUrl`: what callers see of the app. What is left out comes from the
- *   `server.json` in the directory of the file that makes the app, or else in the nearest one above.
+ * - `name`, `version`, `description`, `title`, `websiteUrl`: what callers see of the app.
  * - `icons`: pictures of the app, as `{ src, mimeType, sizes }`.
  * - `instructions`: what an agent should know before it uses any of the app's functions.
  * - every other option of the MCP SDK's
  *   [`McpServer`](https://ts.sdk.modelcontextprotocol.io/v2/api/@modelcontextprotocol/server/server/mcp.html#mcpserveroptions).
  *
  * ```ts
- * const app = new App({ instructions: "Prices are in cents.", page: new URL("./dist/", import.meta.url) });
+ * const app = new App({
+ *   name: "com.example/shop", version: "0.1.0", description: "A shop",
+ *   instructions: "Prices are in cents.",
+ *   page: new URL("./dist/", import.meta.url),
+ *   settings: [{ name: "PAYMENTS_KEY", description: "The key of the payments API.", isRequired: true, isSecret: true }],
+ *   egress: [{ host: "api.payments.example", ports: [443] }],
+ * });
  * ```
  *
  * @category Declarations
  */
-export interface AppConfig extends Partial<Implementation>, McpServerOptions {
+export interface AppConfig extends Implementation, McpServerOptions {
+  description: string;
+  /** The environment variables that the app reads, for whoever runs it to set. */
+  settings?: { name: string; description?: string; isRequired?: boolean; isSecret?: boolean; default?: string }[];
+  /**
+   * The destinations that the app may reach. `{NAME}` in a host stands for a setting that is not secret. Without `egress`
+   * the app may reach any public host, and with `[]` none.
+   */
+  egress?: EgressDestination[];
+  /**
+   * The apps that this one calls, by the name that `#holon-sh` gives their clients: `{}` for an app of the project or the
+   * installation, a `name` and `version` of the MCP Registry, or the `url` of an MCP server. One with `mayAct` may make
+   * calls for this app.
+   */
+  requires?: Record<string, { name?: string; version?: string; registry?: string; url?: string; mayAct?: boolean }>;
+  /** The names of the apps whose `bind` gives this one its credentials and egress. */
+  bindings?: string[];
+  /** The well-known URIs that the app answers itself, such as `oauth-protected-resource`, when it is mounted at `/`. */
+  wellKnown?: string[];
   /**
    * The app's page: the directory of its files or its one HTML file, as a file URL, or a `Page` of
    * {@link "holon-sh/page".createPage | createPage}. A directory's files are served on the app's own address too.
@@ -478,17 +501,17 @@ type EventDeclaration = {
 
 const START = "start";
 
-function calledFrom() {
-  const { scriptName = "", lineNumber, columnNumber } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url) ?? {};
-  return { file: scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName, line: columnNumber ? `${lineNumber}:${columnNumber}` : undefined };
-}
+const SERVER_OPTIONS = {
+  supportedProtocolVersions: true, enforceStrictCapabilities: true, debouncedNotificationMethods: true, openTelemetry: true,
+  capabilities: true, instructions: true, jsonSchemaValidator: true, cacheHints: true, inputRequired: true, requestState: true,
+  extensions: true, logger: true, maxToolInputElements: true,
+} satisfies Record<keyof McpServerOptions, true>;
 
-const givenBundle = (): DerivedBundle | undefined => Reflect.get(globalThis, Symbol.for("holon.signatures"));
 const frozen = new Map<string, { text: string; signatures: Signatures }>();
 const placesOf = new WeakMap<Signatures, (string | undefined)[]>();
 
 function signaturesOf(file: string): Signatures {
-  const given = givenBundle();
+  const given: DerivedBundle | undefined = Reflect.get(globalThis, Symbol.for("holon.signatures"));
   if (given) return given.files[keyOf(process.cwd(), file)] ?? {};
   const text = readFileSync(file, "utf8");
   const held = frozen.get(file);
@@ -502,7 +525,9 @@ function signaturesOf(file: string): Signatures {
 }
 
 function signatureHere(): [name: string, signature: Signature] {
-  const { file, line } = calledFrom();
+  const { scriptName = "", lineNumber, columnNumber } = getCallSites({ sourceMap: false }).find(({ scriptName }) => scriptName && scriptName !== import.meta.url) ?? {};
+  const file = scriptName.startsWith("file:") ? fileURLToPath(scriptName) : scriptName;
+  const line = columnNumber ? `${lineNumber}:${columnNumber}` : undefined;
   const signatures = signaturesOf(file);
   const places = placesOf.get(signatures) ?? [];
   placesOf.set(signatures, places);
@@ -815,17 +840,15 @@ export class App implements McpHttpHandler {
   /** Makes the MCP SDK's server for one request, with everything the app declares. */
   readonly createServer: (request?: McpRequestContext) => McpServer;
 
-  /** @param config - What the app is. All of it may come from its `server.json`. */
-  constructor({ name, version, description, title, websiteUrl, icons, page: shown, extensions = [], setup, handler: serving = {}, requestState, ...options }: AppConfig = {}) {
-    const { file } = calledFrom();
-    const given = givenBundle();
-    const written = given ? given.servers?.[keyOf(process.cwd(), file)] : readServerDefaults(file);
-    const identity = {
-      name: name ?? written?.name ?? "", version: version ?? written?.version ?? "", description: description ?? written?.description ?? "",
-      title: title ?? written?.title, websiteUrl: websiteUrl ?? written?.websiteUrl, icons,
-    };
-    const missing = (["name", "version", "description"] as const).filter(key => !identity[key].trim());
-    if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...) or declare them in server.json`);
+  /** @param config - What the app is and needs. */
+  constructor({ name, version, description, title, websiteUrl, icons, settings, egress, requires, bindings, wellKnown, page: shown, extensions = [], setup, handler: serving = {}, requestState, ...options }: AppConfig) {
+    const identity = { name, version, description, title, websiteUrl, icons };
+    const missing = (["name", "version", "description"] as const).filter(key => !identity[key]?.trim());
+    if (missing.length) throw new TypeError(`App requires ${missing.join(", ")}: pass them to new App(...)`);
+    const unknown = Object.keys(options).find(key => !Object.hasOwn(SERVER_OPTIONS, key));
+    if (unknown) throw new TypeError(`App has no option ${unknown}`);
+    const { needs } = wire({ ...identity, instructions: options.instructions, needs: { settings, egress, requires, bindings, wellKnown } }) as { needs: JSONObject };
+    const needing: ServerExtension[] = Object.keys(needs).length ? [{ id: "sh.holon/app", setup: ctx => ctx.capability(needs) }] : [];
     const { page, frontend } = resolvePage(shown);
     const confirmed = confirmations();
     const tools = new Map<string, Offered>(), declared = new WeakMap<Run, Made>(), kinds = new WeakMap<Run, Jobs>();
@@ -838,7 +861,7 @@ export class App implements McpHttpHandler {
     this.frontend = frontend;
     const serve = (request?: McpRequestContext): McpServer => {
       const capabilities = subscribable ? { ...options.capabilities, resources: { ...options.capabilities?.resources, subscribe: true } } : options.capabilities;
-      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasked ? [tasks] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
+      const server = new McpServer(identity, { openTelemetry: true, ...options, capabilities, requestState: hook, extensions: [...needing, ...(page ? [page] : []), ...(taking.size ? [filesExtension(taking)] : []), ...(tasked ? [tasks] : []), ...new Set([...(sources ? [events] : []), ...extensions])] });
       const added: unknown = setup?.(server, { page, request });
       if (added instanceof Promise) throw new TypeError("setup cannot be async; await what it needs before new App(...)");
       for (const { register } of tools.values()) register(server);

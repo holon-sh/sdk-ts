@@ -486,7 +486,7 @@ export type OwnApp<S extends Server> = { readonly [K in keyof S["inputs"] as Too
 export type SessionClient<S extends Server> = Tools<S> & { readonly tools: Pick<Protocol<S>["tools"], "call" | "prepare">; readonly resources: { readonly [U in keyof S["resources"]]: Pick<Protocol<S>["resources"][U], "read"> } };
 
 /**
- * The `apps` of a generated `#holon-sh` module: one client for each app that `server.json` requires.
+ * The `apps` of a generated `#holon-sh` module: one client for each app that `new App(...)` requires.
  *
  * A call made while the app answers a request carries that request's caller: the called app sees the same person, and this
  * app as its `caller`. That lasts until the request ends, and no longer than its identity, which Holon issues for five
@@ -504,7 +504,7 @@ export type HolonApps<Apps> = Apps & {
    * for (const subject of subscribers) await apps.withSubject(subject).crm.list_accounts();
    * ```
    *
-   * `actor` names another app to make the call for, one that lets this app act for it with `mayAct` in its `server.json`.
+   * `actor` names another app to make the call for, one that lets this app act for it with `mayAct` in its `requires`.
    *
    * With no argument, they call as this app itself, for nobody: outside a request, such as to watch or subscribe in the
    * background, and inside one, for an answer that is the same for everyone or work that goes on after the request.

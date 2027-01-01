@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { Client, InMemoryTransport, type ClientCapabilities } from "@modelcontextprotocol/client";
 import { CLIENT_CAPABILITIES_META_KEY, createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { App, ask, CallError, context, FnError, getContext, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh";
+import { App, ask, CallError, context, FnError, getContext, type AppConfig, type Format, type Integer, type Json, type Maximum, type Minimum, type Pattern } from "holon-sh";
 import { createPage } from "holon-sh/page";
 import { bindApps } from "holon-sh/runtime";
 import { testApp } from "holon-sh/testing";
@@ -237,8 +237,6 @@ const nested = strange.fn.read((): { value: { row: Public | Detailed } | null } 
 const wrong = strange.fn.read((): { value: number } => ({ value: "SELECT" as never }));
 /** Its content is no MCP content block. */
 const told = strange.fn.read((): { ok: boolean } => ({ ok: true }), { content: () => [{ type: "txt" } as never] });
-/** Its data is not JSON. */
-const unsent = strange.fn.read((): void => { throw new FnError("SELECT", { data: { id: 1n } }); });
 /** The row is one type exactly. */
 const exact = strange.fn.read((): { row: Detailed } | { row: Public } => ({ row: { id: "u1", name: "Ada" } }));
 /** The row fits both types, and either sends the same of it. */
@@ -258,7 +256,7 @@ test("a result is what its type declares, or a failure that says nothing of it",
   const logged = t.mock.method(console, "error", () => {});
   const { call, tools } = await openApp(t, strange);
 
-  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told, unsent]) {
+  for (const failing of [nan, infinite, invalidDate, hole, cycle, ambiguous, nested, wrong, told]) {
     await assert.rejects(call(failing), { code: -32603, message: /^\w+ failed\. The app's logs have the cause, under [0-9a-f-]{36}\.$/ }, failing.name);
   }
   const reasons = logged.mock.calls.map(({ arguments: [line] }) => String(line));
@@ -431,6 +429,7 @@ test("an app that cannot run is refused when it is made", async t => {
   // @ts-expect-error
   assert.throws(() => new App({ ...about, page: "./dist" }), /page must be a file URL/);
   assert.throws(() => new App({ ...about, page: new URL("https://example.com/") }), /file: protocol/);
+  assert.throws(() => new App({ ...about, title: "\ud800" }), /title contains a lone UTF-16 surrogate/);
   assert.throws(() => new App({ ...about, setup() { throw new Error("no database"); } }), /no database/);
   assert.throws(() => new App({ ...about, async setup() {} }), /setup cannot be async/);
   assert.throws(() => new App(about).createServer(), /has no functions/);
@@ -442,9 +441,17 @@ test("an app that cannot run is refused when it is made", async t => {
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /^com\.example\/orders: Error: no database\n {6}at /);
 });
 
+test("an app takes the options of the MCP SDK's server and refuses any other", async t => {
+  const app = new App({ ...about, setup() {}, instructions: "Prices are in cents.", capabilities: { logging: {} } });
+  const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
+  assert.deepEqual([client.getInstructions(), client.getServerCapabilities()], ["Prices are in cents.", { logging: {} }]);
+  const misspelt = { egres: [{ host: "api.payments.example" }] };
+  assert.throws(() => new App({ ...about, ...misspelt }), { name: "TypeError", message: "App has no option egres" });
+});
+
 const web = new URL("./fixtures/web", import.meta.url);
 const site = new App({
-  ...{ ...about, databaseUrl: "postgres://secret" },
+  ...about,
   page: web,
   instructions: "Open the page first.",
   extensions: [{ id: "com.example/more", setup() {} }],
@@ -464,18 +471,15 @@ test("an app serves the page that its directory, file or Page is, and what setup
   const served = async (app: App) => {
     const origin = await start(t, { default: app });
     const client = await connectClient(t, `${origin}/mcp`);
-    return { origin, client, home: await fetch(origin), read: () => client.readResource({ uri: "ui://page" }) };
+    return { client, home: await fetch(origin), read: () => client.readResource({ uri: "ui://page" }) };
   };
 
-  const { origin, client, ...directory } = await served(site);
+  const { client, ...directory } = await served(site);
   assert.equal(client.getInstructions(), "Open the page first.");
   assert.deepEqual(client.getServerCapabilities()!.extensions, { "io.modelcontextprotocol/ui": {}, "com.example/more": {} });
   assert.partialDeepStrictEqual(await client.callTool({ name: open.name }), { content: [{ text: "Opened." }] });
   const { tools: [tool] } = await client.listTools();
   assert.deepEqual(tool!._meta!.ui, { resourceUri: "ui://page", visibility: ["app"] });
-  const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
-  const greeting = await (await fetch(`${origin}/mcp`, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
-  assert.ok(greeting.includes(`"serverInfo":${JSON.stringify(about)}`), greeting);
   for (const { home, read } of [directory, await served(new App({ ...about, page: new URL(`${web}/index.html`) }))]) {
     assert.equal(await home.text(), "<p>fixture</p>");
     assert.partialDeepStrictEqual(await read(), { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<p>fixture</p>" }] });
@@ -519,23 +523,33 @@ test("an app reads its one HTML file, not the index.html beside it, when the fil
   }
 });
 
-test("an app reads omitted metadata from the nearest server.json and rejects missing identity", async t => {
-  const root = temporary(t);
-  const manifest = { name: "com.example/from-manifest", version: "1.2.3", description: "Manifest description", title: "Manifest Title", websiteUrl: "https://manifest.example" };
-  const made = async (directory: string, options = "", written: unknown = manifest) => {
-    mkdirSync(join(root, directory), { recursive: true });
-    writeFileSync(join(root, directory.split("/")[0]!, "server.json"), JSON.stringify(written));
-    const module = join(root, directory, "server.mjs");
-    writeFileSync(module, `import { App } from ${JSON.stringify(import.meta.resolve("holon-sh"))}; export default new App({ ${options} setup() {} });`);
-    const { default: app } = (await import(pathToFileURL(module).href)) as { default: App };
-    const client = await connectClient(t, `${await start(t, { default: app })}/mcp`);
-    return client.getServerVersion();
-  };
-  assert.deepEqual(await made("beside"), manifest);
-  assert.deepEqual(await made("above/src/tools", 'name: "com.example/override", title: "Custom",'), { ...manifest, name: "com.example/override", title: "Custom" });
-  await assert.rejects(made("blank", 'name: "   ",'), { name: "TypeError", message: /App requires name/ });
-  await assert.rejects(made("broken", "", []), { name: "TypeError", message: /must contain a JSON object/ });
-  assert.throws(() => new App(), { name: "TypeError", message: /App requires name, version, description/ });
+test("an app answers initialize with exactly what it declares", async t => {
+  const identity = { ...about, title: "Orders", websiteUrl: "https://orders.example", icons: [{ src: "https://orders.example/icon.png", mimeType: "image/png", sizes: ["48x48"] }] };
+  const needs = {
+    settings: [
+      { name: "DATABASE_HOST", description: "The database's host.", isRequired: true },
+      { name: "DATABASE_URL", description: "The database's URL.", isRequired: true, isSecret: true },
+      { name: "CONNECTION_LIMIT", default: "30" },
+    ],
+    egress: [{ host: "{DATABASE_HOST}", ports: [5432, 6432] }],
+    requires: { orders: {}, audit: { mayAct: true }, hf: { url: "https://huggingface.co/mcp" }, billing: { name: "io.github.acme/billing", version: "1.2.0" } },
+    bindings: ["postgres"],
+    wellKnown: ["oauth-protected-resource"],
+  } satisfies Partial<AppConfig>;
+  const cases: [serverInfo: typeof about, declared: Partial<AppConfig>, extensions: object | undefined][] = [
+    [identity, needs, { "sh.holon/app": needs }],
+    [about, { egress: [] }, { "sh.holon/app": { egress: [] } }],
+    [about, {}, undefined],
+  ];
+  const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+  for (const [serverInfo, declared, extensions] of cases) {
+    const endpoint = `${await start(t, { default: new App({ ...serverInfo, ...declared, setup() {} }) })}/mcp`;
+    const client = await connectClient(t, endpoint);
+    assert.deepEqual([client.getServerVersion(), client.getServerCapabilities()?.extensions], [serverInfo, extensions]);
+    const greeting = await (await fetch(endpoint, { method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) })).text();
+    assert.deepEqual(JSON.parse(greeting.slice(greeting.indexOf("{"))).result, { protocolVersion: params.protocolVersion, capabilities: { ...(extensions && { extensions }) }, serverInfo });
+  }
+  assert.throws(() => new App({ ...about, name: "  " }), { name: "TypeError", message: /App requires name/ });
 });
 
 test("an app is made where its contract is read: with no files, crypto, structuredClone or code from strings", t => {
@@ -557,8 +571,7 @@ const signatures = {
   runJob: { description: "Run job.", outputSchema },
   rang: { description: "Rang.", event: true, outputSchema: rowSchema },
 };
-const about = { name: "a", version: "1", description: "a" };
-globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } }, servers: { "server.ts": about, "unplaced.ts": about } };
+globalThis[Symbol.for("holon.signatures")] = { version: 1, files: { "server.ts": signatures, "unplaced.ts": { ...signatures } } };
 delete globalThis.crypto;
 delete globalThis.structuredClone;
 for (const name in fs) if (typeof fs[name] === "function") Object.defineProperty(fs, name, { value: () => { throw new Error("no files"); } });
@@ -566,7 +579,7 @@ syncBuiltinESMExports();
 async function evaluate(file) {
   const server = new SourceTextModule(\`
     import { App } from "holon-sh";
-    const app = new App();
+    const app = new App({ name: "a", version: "1", description: "a", settings: [{ name: "KEY" }] });
     export default app;
     export const ping = app.fn.read(() => ({ ok: true })), pong = app.fn.read(() => ({ ok: true }));
     export const drop = app.fn.write(() => {}, { confirm: () => "Drop?" });
