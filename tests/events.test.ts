@@ -101,13 +101,10 @@ test("breaking early saves a cursor that resumes without skipping events, and ab
 
   const controller = new AbortController();
   const stopped: string[] = [];
-  const loop = (async () => {
-    for await (const e of roomSaid.subscribe({ room: "a" }, { since: pollStart, delivery: "poll", signal: controller.signal })) {
-      stopped.push(e.id);
-      controller.abort();
-    }
-  })();
-  await loop;
+  for await (const e of roomSaid.subscribe({ room: "a" }, { since: pollStart, delivery: "poll", signal: controller.signal })) {
+    stopped.push(e.id);
+    controller.abort();
+  }
   assert.deepEqual(stopped, ["q1"]);
   assert.throws(() => roomSaid.subscribe({ room: "a" }, { since: "" }), TypeError);
 });
