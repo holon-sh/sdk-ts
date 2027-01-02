@@ -48,7 +48,7 @@ export function tasksExtension(tools: ReadonlyMap<string, Offered>): TasksExtens
       ctx.use("tools/list", async (request, raw, next) => {
         const listed = await next(request, raw) as ListToolsResult;
         const asks = shows("form", raw, ctx.mcp), starts = declaresTasksExtension(raw);
-        return { ...listed, tools: listed.tools.map((tool: Tool): Tool => {
+        return { ...listed, cacheScope: "private", tools: listed.tools.map((tool: Tool): Tool => {
           const { jobs, signature } = tools.get(tool.name) ?? {};
           if (starts && jobs?.result) return { ...tool, outputSchema: listed.tools.find(({ name }) => name === jobs.result!.name)?.outputSchema };
           const answer = signature?.answer?.name;

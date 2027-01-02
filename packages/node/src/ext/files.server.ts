@@ -36,7 +36,7 @@ export const filesExtension = (taking: ReadonlyMap<string, number>): ServerExten
     ctx.capability({ maxInlineBytes: Math.max(...taking.values()) });
     ctx.use("tools/list", async (request, raw, next) => {
       const listed = await next(request, raw) as ListToolsResult;
-      return declares(raw) ? listed : { ...listed, tools: listed.tools.flatMap(tool => taking.has(tool.name) ? withoutFiles(tool) : tool) };
+      return { ...listed, cacheScope: "private", tools: declares(raw) ? listed.tools : listed.tools.flatMap(tool => taking.has(tool.name) ? withoutFiles(tool) : tool) };
     });
   },
 });

@@ -75,7 +75,7 @@ test("a task and a call send the x-mcp-header arguments their contract declares,
   assert.equal(untyped.tenantHeaders.at(-1), "beta");
 });
 
-const reports = new App({ name: "com.example/reports", version: "1.0.0", description: "Reports" });
+const reports = new App({ name: "com.example/reports", version: "1.0.0", description: "Reports", cacheHints: { "tools/list": { cacheScope: "public" } } });
 interface Export { export_id: TaskId; store: string; state: TaskState; drive?: string | null }
 interface Audit { audit_id: TaskId; state: TaskState }
 const exported = new Map<string, Export>(), audits = new Map<string, Audit>();
@@ -210,7 +210,6 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
   await assert.rejects(run.result(), { name: "CallError", text: "The drive is gone.", data: { code: "gone" } });
   become({ status: "done" } as unknown as TaskState);
   await assert.rejects(run.status(), { code: -32603, message: /logs have the cause/ });
-  become({ status: "working" });
 
   const checking = await client.audit.start();
   const [checked] = audits.values();
@@ -245,7 +244,9 @@ test("a client without tasks gets the job, and goes on with plain functions", { 
   const { person } = await serving(t);
   const plain = await connectClient(t, person.url);
   assert.deepEqual(plain.getServerCapabilities()?.extensions?.[TASKS], {});
-  const listed = Object.fromEntries((await plain.listTools()).tools.map(tool => [tool.name, tool]));
+  const { tools, cacheScope } = await plain.listTools();
+  assert.equal(cacheScope, "private");
+  const listed = Object.fromEntries(tools.map(tool => [tool.name, tool]));
   assert.deepEqual(Object.keys(listed.export_orders!.outputSchema!.properties!), ["export_id", "store", "state", "drive"]);
   assert.deepEqual(Object.keys(listed.pick_drive!.inputSchema.properties!), ["export_id", "question_id", "question", "drive"]);
   assert.deepEqual([export_orders, pick_drive, stop_export, find_export, audit, stop_audit].map(({ name }) => {

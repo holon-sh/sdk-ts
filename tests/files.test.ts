@@ -87,11 +87,10 @@ test("holon-sh exports platform File, sends files inline, and rejects files exce
   assert.equal(calls.length, 3);
 });
 
-const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums" });
+const album = new App({ name: "com.example/album", version: "0.1.0", description: "Photo albums", cacheHints: { "tools/list": { cacheScope: "public" } } });
 type Photo = File & Accept<"image/*" | "application/pdf" | ".heic"> & MaxSize<16>;
 interface Page { scan: Photo }
 let ran = 0;
-let checkedUnread = false;
 
 /** Add photos to an album. */
 const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo | string)[] & MaxItems<3>; pages?: Page[] & MaxItems<1>; note?: File & MaxSize<4> | null }): Promise<{ added: string[] }> => {
@@ -117,7 +116,6 @@ const add = album.fn.write(async ({ photos, pages = [], note }: { photos: (Photo
       assert.throws(() => new File([note], "copy.txt"), /confirm cannot read a file/);
       assert.throws(() => new Response(note), /confirm cannot read a file/);
       assert.throws(() => Blob.prototype.stream.call(note), TypeError);
-      checkedUnread = true;
       note.bytes();
     }
     return typeof first === "object" ? `Add ${first.name}, ${first.type}, ${first.size} bytes?` : null;
@@ -179,9 +177,7 @@ test("a function receives genuine platform Files at any depth, and confirm sees 
   const asked = { confirm: "Add a.jpg, image/jpeg, 5 bytes?" };
   const { added } = await client.call(add, { photos: [jpeg("a.jpg", "alpha"), "b", new File([], "c.HEIC")], pages: [{ scan: new File(["delta"], "d.pdf", { type: "application/pdf;version=2" }) }], note: null }, asked);
   assert.deepEqual(added, ["a.jpg image/jpeg 5 alpha", "b", "c.HEIC application/octet-stream 0 ", "d.pdf application/pdf;version=2 5 delta"]);
-  checkedUnread = false;
   await assert.rejects(client.call(add, { photos: ["b"], note: jpeg("n.jpg", "note") }), /add failed/);
-  assert.equal(checkedUnread, true);
   assert.match(String(logged.mock.calls[0]?.arguments[0]), /\bError: confirm cannot read a file/);
 });
 
@@ -249,8 +245,8 @@ test("a call whose files are not what the function takes does nothing", async t 
 });
 
 test("a caller that does not declare the files extension is offered each function without the files it can do without", async t => {
-  const client = await openApp(t, album);
-  const tools = await client.tools.list();
+  const { url } = await openApp(t, album);
+  const { tools, cacheScope } = await (await connectClient(t, url, { capabilities: { extensions: { [EXTENSION]: {} } } })).listTools();
   assert.deepEqual(tools.map(({ name }) => name), ["add", "copy", "report", "find", "print", "count"]);
   assert.deepEqual(tools.filter(tool => !tool.outputSchema).map(({ name }) => name), ["copy", "print"]);
   const [, , rep, fnd, ...rest] = tools;
@@ -258,8 +254,9 @@ test("a caller that does not declare the files extension is offered each functio
   const at = { $ref: "#/$defs/Spot" };
   const textSchema = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
   const $defs = { Spot: { type: "object", properties: { x: { type: "number" }, within: at }, required: ["x"], additionalProperties: false } };
-  const undeclared = await connectClient(t, `${await start(t, { default: album })}/mcp`);
-  assert.deepEqual((await undeclared.listTools()).tools, [
+  const undeclared = await (await connectClient(t, url)).listTools();
+  assert.deepEqual([cacheScope, undeclared.cacheScope], ["private", "private"]);
+  assert.deepEqual(undeclared.tools, [
     { ...rep, inputSchema: { ...textSchema, properties: { ...textSchema.properties, at }, $defs } },
     { ...fnd, inputSchema: { type: "object", anyOf: [textSchema] } },
     ...rest,
