@@ -43,7 +43,7 @@ export function eventSource(link: EndpointLink, event: string, outputSchema?: ob
         if (error instanceof FnError) expired.abort(error);
       };
       const files = await inlined(args, { label: `${link.name}.${event}`, connection, options: patient({ signal: stopSignal, ...(headers && { headers }) }), allowDefer: false });
-      encoded = files.args ?? args;
+      encoded = files.args;
       sub = await untilAborted(ext.subscribe({ name: event, arguments: encoded, delivery, cursor, onGap: () => onGap?.() }), stopSignal);
       if (failed && sub.cursor === null) throw failed;
     } catch (error) {
