@@ -489,7 +489,7 @@ test("an app serves the page that its directory, file or Page is, and what setup
   assert.partialDeepStrictEqual(await read(), { contents: [{ text: "<p>fixture</p>" }] });
 });
 
-test("an app serves holon-ui dist/mcp for ui://page and dist/web over HTTP even when built after construction", async t => {
+test("an app serves @holon-sh/ui dist/mcp for ui://page and dist/web over HTTP even when built after construction", async t => {
   const root = temporary(t);
   const dist = join(root, "dist");
   const app = new App({ ...about, page: new URL("./dist/", pathToFileURL(`${root}/`)) });
