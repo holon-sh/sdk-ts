@@ -226,7 +226,7 @@ test("what a task does not come to is thrown", { timeout: 20_000 }, async t => {
 });
 
 test("a task belongs to whoever started it", { timeout: 20_000 }, async t => {
-  const { client, person } = await serving(t);
+  const { client } = await serving(t);
   const nobody = await openApp(t, reports), other = await openApp(t, reports, { principal: bob });
   await assert.rejects(nobody.call(export_orders, { store: "sf" }), { text: "Sign in first." });
   const { id } = await client.export_orders.start({ store: "sf" });
